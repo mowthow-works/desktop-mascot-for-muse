@@ -75,6 +75,8 @@ let unreadCount = 0;
 // マスコット吹き出し要素
 const mascotBubble = document.getElementById('mascot-bubble');
 const mascotBubbleTitle = mascotBubble ? mascotBubble.querySelector('.mascot-bubble-title') : null;
+const mascotTtsStatusEl = document.getElementById('mascot-tts-status');
+const mascotTtsLabelEl = document.getElementById('mascot-tts-label');
 const mascotBubbleText = document.getElementById('mascot-bubble-text');
 const mascotBubbleCursor = document.getElementById('mascot-bubble-cursor');
 const btnBubbleClose = document.getElementById('btn-bubble-close');
@@ -375,6 +377,40 @@ function isTtsBusy() {
   return Boolean(ttsDebounceTimer || isTtsPipelineActive || isTtsSynthesizing || currentTtsAudio);
 }
 
+function setMascotTtsStatus(state, label = '', title = '') {
+  if (!mascotTtsStatusEl) return;
+  const ttsEnabled = Boolean(pluginSettings && pluginSettings.tts && pluginSettings.tts.enabled === true);
+  mascotTtsStatusEl.classList.remove('is-preparing', 'is-playing', 'is-skipped', 'is-error');
+
+  if (!ttsEnabled || !state || state === 'idle') {
+    mascotTtsStatusEl.classList.add('hidden');
+    mascotTtsStatusEl.dataset.ttsState = 'idle';
+    if (mascotTtsLabelEl) mascotTtsLabelEl.textContent = '';
+    mascotTtsStatusEl.title = '音声読み上げ状態';
+    return;
+  }
+
+  mascotTtsStatusEl.classList.remove('hidden');
+  mascotTtsStatusEl.classList.add(`is-${state}`);
+  mascotTtsStatusEl.dataset.ttsState = state;
+  if (mascotTtsLabelEl) mascotTtsLabelEl.textContent = label;
+  mascotTtsStatusEl.title = title || label;
+}
+
+function classifyTtsError(err) {
+  const msg = String(err?.message || err || '');
+  if (/timed?\s*out|timeout|status\s*28|exit\s*code:\s*28|\(28\)/i.test(msg)) {
+    return {
+      label: 'TTSタイムアウト',
+      title: 'TTS サーバーの応答がタイムアウトしました（無音で継続）',
+    };
+  }
+  return {
+    label: 'TTS未接続',
+    title: 'TTS サーバーへ接続できませんでした（無音で継続）',
+  };
+}
+
 function scheduleDeferredAutoHideIfNeeded() {
   if (!deferredAutoHidePending || isTtsBusy()) return;
   deferredAutoHidePending = false;
@@ -419,6 +455,7 @@ function stopTtsPlayback() {
       cancelFn();
     } catch (_) {}
   }
+  setMascotTtsStatus('idle');
 }
 
 function splitLongSentenceByComma(sentence, maxChars = TTS_CHUNK_SOFT_MAX_CHARS) {
@@ -539,12 +576,15 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
   const chunks = splitTextIntoTtsChunks(cleaned);
   if (chunks.length === 0) {
     if (mySeq === ttsRequestSeq) {
+      setMascotTtsStatus('idle');
       scheduleDeferredAutoHideIfNeeded();
     }
     return;
   }
 
   isTtsPipelineActive = true;
+  let playedAnyChunk = false;
+  let lastErrorInfo = null;
 
   const requestChunk = (chunkText) => {
     isTtsSynthesizing = true;
@@ -557,31 +597,36 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
     )
       .then((dataUrl) => {
         if (mySeq === ttsRequestSeq) isTtsSynthesizing = false;
-        return typeof dataUrl === 'string' && dataUrl.startsWith('data:audio/') ? dataUrl : null;
+        if (typeof dataUrl === 'string' && dataUrl.startsWith('data:audio/')) {
+          return { dataUrl, error: null };
+        }
+        return { dataUrl: null, error: new Error('Invalid TTS audio payload') };
       })
       .catch((err) => {
         console.warn('[TTS] Chunk synthesis failed (fallback to silent):', err);
         if (mySeq === ttsRequestSeq) isTtsSynthesizing = false;
-        return null;
+        return { dataUrl: null, error: err };
       });
   };
 
   const playChunkAudio = (dataUrl) =>
     new Promise((resolve) => {
       if (mySeq !== ttsRequestSeq || !pluginSettings.tts || pluginSettings.tts.enabled !== true) {
-        resolve();
+        resolve(false);
         return;
       }
       if (!dataUrl || typeof Audio === 'undefined') {
-        resolve();
+        resolve(false);
         return;
       }
 
       const audio = new Audio(dataUrl);
       audio.volume = volumeRatio;
       currentTtsAudio = audio;
+      setMascotTtsStatus('playing', '再生中', '音声を再生中（クリックで停止）');
 
       let settled = false;
+      let playedOk = true;
       const finish = () => {
         if (settled) return;
         settled = true;
@@ -591,16 +636,20 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         if (currentTtsAudioCancel === finish) {
           currentTtsAudioCancel = null;
         }
-        resolve();
+        resolve(playedOk);
       };
       currentTtsAudioCancel = finish;
       audio.addEventListener('ended', finish);
-      audio.addEventListener('error', finish);
+      audio.addEventListener('error', () => {
+        playedOk = false;
+        finish();
+      });
 
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch((err) => {
           console.warn('[TTS] Audio play failed (fallback to silent):', err);
+          playedOk = false;
           finish();
         });
       }
@@ -611,7 +660,10 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
     let nextSynthPromise = requestChunk(chunks[0]);
 
     for (let i = 0; i < chunks.length; i++) {
-      const dataUrl = await nextSynthPromise;
+      if (!currentTtsAudio && mySeq === ttsRequestSeq) {
+        setMascotTtsStatus('preparing', '準備中…', '音声を準備中（クリックで停止）');
+      }
+      const res = await nextSynthPromise;
       if (mySeq !== ttsRequestSeq || !pluginSettings.tts || pluginSettings.tts.enabled !== true) {
         return;
       }
@@ -622,35 +674,71 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         nextSynthPromise = null;
       }
 
-      if (dataUrl) {
-        await playChunkAudio(dataUrl);
+      if (res && res.dataUrl) {
+        const played = await playChunkAudio(res.dataUrl);
+        if (played) playedAnyChunk = true;
         if (mySeq !== ttsRequestSeq) return;
+      } else if (res && res.error) {
+        lastErrorInfo = classifyTtsError(res.error);
       }
     }
   } finally {
     if (mySeq === ttsRequestSeq) {
       isTtsPipelineActive = false;
       isTtsSynthesizing = false;
+      if (!playedAnyChunk && lastErrorInfo) {
+        setMascotTtsStatus('error', lastErrorInfo.label, lastErrorInfo.title);
+      } else {
+        setMascotTtsStatus('idle');
+      }
       scheduleDeferredAutoHideIfNeeded();
     }
   }
 }
 
 function speakBubbleText(text, kind = 'message') {
-  if (!shouldSpeakBubbleText(text, kind)) return;
+  const ttsCfg = pluginSettings && pluginSettings.tts;
+  if (!ttsCfg || ttsCfg.enabled !== true) {
+    setMascotTtsStatus('idle');
+    return;
+  }
 
-  const ttsCfg = pluginSettings.tts;
-  const sanitized = sanitizeTextForTts(text);
-  if (!sanitized) return;
-  const endpointUrl = ttsCfg.endpoint_url.trim();
+  const cleaned = cleanMascotMessageText(text);
+  if (!cleaned || kind === 'update' || cleaned.startsWith('送信エラー:') || cleaned.endsWith('」を送信中…')) {
+    setMascotTtsStatus('idle');
+    return;
+  }
+
+  const endpointUrl = typeof ttsCfg.endpoint_url === 'string' ? ttsCfg.endpoint_url.trim() : '';
+  if (!endpointUrl) {
+    setMascotTtsStatus('error', 'TTS未設定', 'TTS エンドポイント URL が未設定です');
+    return;
+  }
+
+  const sanitized = sanitizeTextForTts(cleaned);
+  if (!sanitized) {
+    stopTtsPlayback();
+    setMascotTtsStatus('skipped', '対象外', 'コード・URL のみのため読み上げ対象外です');
+    return;
+  }
+  if (sanitized.length > TTS_MAX_CHARS) {
+    stopTtsPlayback();
+    setMascotTtsStatus('skipped', '対象外', `${TTS_MAX_CHARS}文字を超える長文のため読み上げ対象外です`);
+    return;
+  }
+
   const timeoutSec = Math.max(2, Math.min(60, Number(ttsCfg.timeout_sec) || 30));
   const volumeRatio = Math.max(0, Math.min(100, Number(ttsCfg.volume ?? 80))) / 100;
 
   // 割り込み: 再生中の音声を止め、古い非同期生成リクエストも世代番号で無効化
   stopTtsPlayback();
-  if (volumeRatio <= 0) return;
+  if (volumeRatio <= 0) {
+    setMascotTtsStatus('skipped', 'ミュート', 'TTS 音量が 0% のため無音です');
+    return;
+  }
 
   const mySeq = ttsRequestSeq;
+  setMascotTtsStatus('preparing', '準備中…', '音声を準備中（クリックで停止）');
 
   // ひとりごと（quote）は全文確定済みのため即時送信
   if (kind === 'quote') {
@@ -956,9 +1044,13 @@ function playLupinTyping(text, options = [], meta = {}) {
   mascotBubble.classList.remove('hidden');
   scheduleSyncMascotHitRects();
 
-  // ひとりごと（quote）および明示的確定トリガー時は非同期でTTS読み上げ (Issue #72)
+  // ひとりごと（quote）および明示的確定トリガー時は非同期でTTS読み上げ (Issue #72, #74)
   if (!(meta && meta.skipTts) && (kind === 'quote' || (meta && meta.speakOnCommit))) {
     speakBubbleText(cleanedText, kind);
+  } else if (meta && meta.skipTts && kind === 'message' && pluginSettings?.tts?.enabled === true) {
+    setMascotTtsStatus('preparing', '準備中…', '返信の確定を待機中…');
+  } else {
+    setMascotTtsStatus('idle');
   }
 
   startTypingLoop(cleanedText);
@@ -3038,7 +3130,11 @@ window.addEventListener('DOMContentLoaded', async () => {
   // 吹き出しクリック（アップデート通知時は配布ページを開く、通常時は通常画面へ復帰）
   if (mascotBubble) {
     mascotBubble.addEventListener('click', (e) => {
-      if (e.target?.closest?.('#btn-bubble-close') || e.target?.closest?.('#mascot-bubble-options')) return;
+      if (
+        e.target?.closest?.('#btn-bubble-close') ||
+        e.target?.closest?.('#mascot-bubble-options') ||
+        e.target?.closest?.('#mascot-tts-status')
+      ) return;
       if (currentBubbleKind === 'update') {
         const ver = currentUpdateBubbleVersion || currentUpdateInfo?.latest_version || null;
         hideMascotBubble();
@@ -3046,6 +3142,17 @@ window.addEventListener('DOMContentLoaded', async () => {
         return;
       }
       restoreFromMascot();
+    });
+  }
+
+  // TTS ステータスバッジクリック（準備中・再生中なら吹き出しを残したまま音声のみ停止）(Issue #74)
+  if (mascotTtsStatusEl) {
+    mascotTtsStatusEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const st = mascotTtsStatusEl.dataset.ttsState;
+      if (st === 'preparing' || st === 'playing') {
+        stopTtsPlayback();
+      }
     });
   }
 
