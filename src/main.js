@@ -356,21 +356,23 @@ function playTouchReactionSound() {
 }
 
 // ==========================================
-// 外部 TTS ブリッジ音声読み上げ制御 (Issue #72)
+// 外部 TTS ブリッジ音声読み上げ制御 (Issue #72, #73)
 // ==========================================
 const TTS_DEFAULT_ENDPOINT_URL = 'http://127.0.0.1:8080/tts';
-const TTS_SHORT_MESSAGE_MAX_CHARS = 160;
-const TTS_QUOTE_MAX_CHARS = 200;
-const TTS_SHORT_MESSAGE_MAX_NEWLINES = 4;
+const TTS_MAX_CHARS = 1000;
+const TTS_CHUNK_MIN_CHARS = 10;
+const TTS_CHUNK_SOFT_MAX_CHARS = 50;
 
 let currentTtsAudio = null;
+let currentTtsAudioCancel = null;
 let ttsRequestSeq = 0;
 let ttsDebounceTimer = null;
+let isTtsPipelineActive = false;
 let isTtsSynthesizing = false;
 let deferredAutoHidePending = false;
 
 function isTtsBusy() {
-  return Boolean(ttsDebounceTimer || isTtsSynthesizing || currentTtsAudio);
+  return Boolean(ttsDebounceTimer || isTtsPipelineActive || isTtsSynthesizing || currentTtsAudio);
 }
 
 function scheduleDeferredAutoHideIfNeeded() {
@@ -399,6 +401,7 @@ function cancelPendingTtsDebounce() {
 
 function stopTtsPlayback() {
   cancelPendingTtsDebounce();
+  isTtsPipelineActive = false;
   isTtsSynthesizing = false;
   deferredAutoHidePending = false;
   ttsRequestSeq++;
@@ -409,6 +412,105 @@ function stopTtsPlayback() {
     } catch (_) {}
     currentTtsAudio = null;
   }
+  if (currentTtsAudioCancel) {
+    const cancelFn = currentTtsAudioCancel;
+    currentTtsAudioCancel = null;
+    try {
+      cancelFn();
+    } catch (_) {}
+  }
+}
+
+function splitLongSentenceByComma(sentence, maxChars = TTS_CHUNK_SOFT_MAX_CHARS) {
+  if (sentence.length <= maxChars) return [sentence];
+  const parts = sentence.match(/[^、,]+[、,]*/g) || [sentence];
+  const merged = [];
+  let buf = '';
+  for (const part of parts) {
+    if (!buf) {
+      buf = part;
+    } else if ((buf + part).length <= maxChars || buf.length < TTS_CHUNK_MIN_CHARS) {
+      buf += part;
+    } else {
+      merged.push(buf.trim());
+      buf = part;
+    }
+  }
+  if (buf.trim()) merged.push(buf.trim());
+  return merged.length > 0 ? merged : [sentence];
+}
+
+function splitTextIntoTtsChunks(text) {
+  const cleaned = cleanMascotMessageText(text);
+  if (!cleaned) return [];
+
+  // 1. 改行ごとに段落分割し、各段落を句点・感嘆符・疑問符（直後の閉じ括弧含む）で文分割
+  const rawSentences = [];
+  const paragraphs = cleaned.split(/\r?\n+/).map((p) => p.trim()).filter(Boolean);
+  for (const para of paragraphs) {
+    const matches = para.match(/[^。！？!?]+(?:[。！？!?]+[」』）\)]*)?|[。！？!?]+[」』）\)]*/g);
+    if (matches) {
+      for (const m of matches) {
+        const s = m.trim();
+        if (s) rawSentences.push(s);
+      }
+    } else {
+      rawSentences.push(para);
+    }
+  }
+
+  // 2. 長い単文（50文字超）は読点で自然に分割
+  const splitParts = [];
+  for (const s of rawSentences) {
+    for (const piece of splitLongSentenceByComma(s, TTS_CHUNK_SOFT_MAX_CHARS)) {
+      if (piece) splitParts.push(piece);
+    }
+  }
+
+  // 3. 極端に短い断片（10文字未満）はハルシネーション防止のため隣接チャンクと結合
+  const chunks = [];
+  for (let i = 0; i < splitParts.length; i++) {
+    let cur = splitParts[i];
+    while (cur.length < TTS_CHUNK_MIN_CHARS && i + 1 < splitParts.length) {
+      const next = splitParts[i + 1];
+      if ((cur + next).length <= TTS_CHUNK_SOFT_MAX_CHARS + 15) {
+        cur += next;
+        i++;
+      } else {
+        break;
+      }
+    }
+    if (cur.length < TTS_CHUNK_MIN_CHARS && chunks.length > 0) {
+      chunks[chunks.length - 1] += cur;
+    } else {
+      chunks.push(cur);
+    }
+  }
+
+  return chunks;
+}
+
+function sanitizeTextForTts(text) {
+  const cleaned = cleanMascotMessageText(text);
+  if (!cleaned) return '';
+
+  return cleaned
+    // フェンスコードブロック（```...```）を除外
+    .replace(/```[\s\S]*?```/g, '\n')
+    // Markdown リンク [ラベル](URL) はラベルだけ残す
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    // 生の URL を除外
+    .replace(/https?:\/\/\S+/g, '')
+    // インラインコードのバッククォートを除去
+    .replace(/`([^`]+)`/g, '$1')
+    // 太字・斜体・打ち消し記号を除去
+    .replace(/(\*\*|__|~~)/g, '')
+    // 行頭の見出し・引用・箇条書き記号を除去
+    .replace(/^[ \t]*(?:#{1,6}\s+|>\s*|[-*+]\s+)/gm, '')
+    // 連続する空白・空行を整理
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function shouldSpeakBubbleText(text, kind) {
@@ -426,38 +528,52 @@ function shouldSpeakBubbleText(text, kind) {
     return false;
   }
 
-  if (kind === 'quote') {
-    return cleaned.length <= TTS_QUOTE_MAX_CHARS;
-  }
-
-  // message（Muse からの返信）は短文の一言のみを対象とし、長文チャット本文・コードブロックは除外
-  if (cleaned.length > TTS_SHORT_MESSAGE_MAX_CHARS) return false;
-  if (cleaned.includes('```')) return false;
-  const newlineCount = (cleaned.match(/\r?\n/g) || []).length;
-  if (newlineCount > TTS_SHORT_MESSAGE_MAX_NEWLINES) return false;
+  const sanitized = sanitizeTextForTts(cleaned);
+  if (!sanitized) return false;
+  if (sanitized.length > TTS_MAX_CHARS) return false;
 
   return true;
 }
 
-function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySeq) {
-  isTtsSynthesizing = true;
-  // 非同期実行（吹き出し表示を一切ブロックしない・失敗時は無音フォールバック）
-  Promise.resolve(
-    invoke('synthesize_tts_audio', {
-      text: cleaned,
-      endpointUrl,
-      timeoutSec,
-    })
-  )
-    .then((dataUrl) => {
-      if (mySeq !== ttsRequestSeq) return;
-      isTtsSynthesizing = false;
-      if (!pluginSettings.tts || pluginSettings.tts.enabled !== true) {
-        scheduleDeferredAutoHideIfNeeded();
+async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySeq) {
+  const chunks = splitTextIntoTtsChunks(cleaned);
+  if (chunks.length === 0) {
+    if (mySeq === ttsRequestSeq) {
+      scheduleDeferredAutoHideIfNeeded();
+    }
+    return;
+  }
+
+  isTtsPipelineActive = true;
+
+  const requestChunk = (chunkText) => {
+    isTtsSynthesizing = true;
+    return Promise.resolve(
+      invoke('synthesize_tts_audio', {
+        text: chunkText,
+        endpointUrl,
+        timeoutSec,
+      })
+    )
+      .then((dataUrl) => {
+        if (mySeq === ttsRequestSeq) isTtsSynthesizing = false;
+        return typeof dataUrl === 'string' && dataUrl.startsWith('data:audio/') ? dataUrl : null;
+      })
+      .catch((err) => {
+        console.warn('[TTS] Chunk synthesis failed (fallback to silent):', err);
+        if (mySeq === ttsRequestSeq) isTtsSynthesizing = false;
+        return null;
+      });
+  };
+
+  const playChunkAudio = (dataUrl) =>
+    new Promise((resolve) => {
+      if (mySeq !== ttsRequestSeq || !pluginSettings.tts || pluginSettings.tts.enabled !== true) {
+        resolve();
         return;
       }
-      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:audio/') || typeof Audio === 'undefined') {
-        scheduleDeferredAutoHideIfNeeded();
+      if (!dataUrl || typeof Audio === 'undefined') {
+        resolve();
         return;
       }
 
@@ -465,37 +581,67 @@ function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySe
       audio.volume = volumeRatio;
       currentTtsAudio = audio;
 
-      const cleanup = () => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
         if (currentTtsAudio === audio) {
           currentTtsAudio = null;
-          scheduleDeferredAutoHideIfNeeded();
         }
+        if (currentTtsAudioCancel === finish) {
+          currentTtsAudioCancel = null;
+        }
+        resolve();
       };
-      audio.addEventListener('ended', cleanup);
-      audio.addEventListener('error', cleanup);
+      currentTtsAudioCancel = finish;
+      audio.addEventListener('ended', finish);
+      audio.addEventListener('error', finish);
 
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch((err) => {
           console.warn('[TTS] Audio play failed (fallback to silent):', err);
-          cleanup();
+          finish();
         });
       }
-    })
-    .catch((err) => {
-      console.warn('[TTS] Synthesis failed (fallback to silent):', err);
-      if (mySeq === ttsRequestSeq) {
-        isTtsSynthesizing = false;
-        scheduleDeferredAutoHideIfNeeded();
-      }
     });
+
+  try {
+    // 1チャンク先読みパイプライン（同時リクエストは常に最大1本でローカルGPU競合を防止）
+    let nextSynthPromise = requestChunk(chunks[0]);
+
+    for (let i = 0; i < chunks.length; i++) {
+      const dataUrl = await nextSynthPromise;
+      if (mySeq !== ttsRequestSeq || !pluginSettings.tts || pluginSettings.tts.enabled !== true) {
+        return;
+      }
+
+      if (i + 1 < chunks.length) {
+        nextSynthPromise = requestChunk(chunks[i + 1]);
+      } else {
+        nextSynthPromise = null;
+      }
+
+      if (dataUrl) {
+        await playChunkAudio(dataUrl);
+        if (mySeq !== ttsRequestSeq) return;
+      }
+    }
+  } finally {
+    if (mySeq === ttsRequestSeq) {
+      isTtsPipelineActive = false;
+      isTtsSynthesizing = false;
+      scheduleDeferredAutoHideIfNeeded();
+    }
+  }
 }
 
 function speakBubbleText(text, kind = 'message') {
   if (!shouldSpeakBubbleText(text, kind)) return;
 
   const ttsCfg = pluginSettings.tts;
-  const cleaned = cleanMascotMessageText(text);
+  const sanitized = sanitizeTextForTts(text);
+  if (!sanitized) return;
   const endpointUrl = ttsCfg.endpoint_url.trim();
   const timeoutSec = Math.max(2, Math.min(60, Number(ttsCfg.timeout_sec) || 30));
   const volumeRatio = Math.max(0, Math.min(100, Number(ttsCfg.volume ?? 80))) / 100;
@@ -508,7 +654,7 @@ function speakBubbleText(text, kind = 'message') {
 
   // ひとりごと（quote）は全文確定済みのため即時送信
   if (kind === 'quote') {
-    executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySeq);
+    executeTtsSynthesis(sanitized, endpointUrl, timeoutSec, volumeRatio, mySeq);
     return;
   }
 
@@ -528,7 +674,7 @@ function speakBubbleText(text, kind = 'message') {
         scheduleAttempt(1000);
         return;
       }
-      executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySeq);
+      executeTtsSynthesis(sanitized, endpointUrl, timeoutSec, volumeRatio, mySeq);
     }, delayMs);
   };
   scheduleAttempt(1500);

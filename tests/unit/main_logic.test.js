@@ -1000,17 +1000,65 @@ describe('main.js UI Logic & Regression Suite', () => {
       await vi.advanceTimersByTimeAsync(20);
       expect(playedAudios[0].paused).toBe(true);
 
-      // 6. 104文字・2段落の雑談返信は短文上限(160文字・改行4個以下)内のため読み上げられる
+      // 6. 104文字・2段落の雑談返信は文単位チャンク分割＋1チャンク先読みパイプラインで順次再生される (Issue #73)
       pendingResolvers = [];
+      playedAudios.length = 0;
       nextChatText = 'やったね！マスコットが喋ったんだ。\n\n今朝 Issue を書いたばかりなのに、もう実働とは。ガジェットで作った仕掛けが、その日のうちにマスコットへ還流したわけだ。これぞ「作ったものが次に活きる」ってやつだね。';
       document.getElementById('btn-refresh-all').click();
       await vi.advanceTimersByTimeAsync(2200 + 1600);
+      // まず1チャンク目（短片「やったね！」は次文と結合されて17文字）のみが送信される（同時リクエスト最大1本）
       expect(pendingResolvers.length).toBe(1);
-      expect(pendingResolvers[0].args.text).toBe(nextChatText);
+      expect(pendingResolvers[0].args.text).toBe('やったね！マスコットが喋ったんだ。');
 
-      // 7. 長文のチャット本文（160文字超）は読み上げ対象外
+      // 1チャンク目が返ると再生が開始され、同時に2チャンク目が先読み送信される
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,CHUNK_0');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].src).toBe('data:audio/mpeg;base64,CHUNK_0');
+      expect(pendingResolvers.length).toBe(2);
+      expect(pendingResolvers[1].args.text).toBe('今朝 Issue を書いたばかりなのに、もう実働とは。');
+
+      // 2チャンク目の生成が完了しても、1チャンク目再生中はまだ2チャンク目を再生開始しない
+      pendingResolvers[1].resolve('data:audio/mpeg;base64,CHUNK_1');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+
+      // 1チャンク目の再生完了（ended）で即座に2チャンク目が再生され、3チャンク目が先読み送信される
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(2);
+      expect(playedAudios[1].src).toBe('data:audio/mpeg;base64,CHUNK_1');
+      expect(pendingResolvers.length).toBe(3);
+      expect(pendingResolvers[2].args.text).toBe('ガジェットで作った仕掛けが、その日のうちにマスコットへ還流したわけだ。');
+
+      // 3チャンク目が失敗（null返却扱い）でもパイプラインは壊れず4チャンク目へ継続する
+      pendingResolvers[2].resolve('');
+      playedAudios[1].listeners.ended();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pendingResolvers.length).toBe(4);
+      expect(pendingResolvers[3].args.text).toBe('これぞ「作ったものが次に活きる」ってやつだね。');
+
+      // 4チャンク目の生成途中で吹き出しを閉じるとキャンセルされ、後から返っても再生されない
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+      pendingResolvers[3].resolve('data:audio/mpeg;base64,CHUNK_3_CANCELLED');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(2);
+
+      // 7. コードブロック・URL・Markdown記号は自動除去して本文を読み上げ、1000文字超は安全弁でスキップする
       pendingResolvers = [];
-      nextChatText = 'あ'.repeat(170);
+      nextChatText = '## テスト結果\n**成功**しました！詳細は https://example.com/test を確認してください。\n```js\nconsole.log("skip");\n```\n次のステップへ進みましょう。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2200 + 1600);
+      expect(pendingResolvers.length).toBe(1);
+      expect(pendingResolvers[0].args.text).toBe('テスト結果成功しました！');
+      expect(pendingResolvers[0].args.text).not.toContain('https://');
+      expect(pendingResolvers[0].args.text).not.toContain('console.log');
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+
+      pendingResolvers = [];
+      nextChatText = 'あ'.repeat(1005);
       document.getElementById('btn-refresh-all').click();
       await vi.advanceTimersByTimeAsync(2200 + 1600);
       expect(pendingResolvers.length).toBe(0);
