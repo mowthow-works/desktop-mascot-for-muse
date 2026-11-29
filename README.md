@@ -148,6 +148,10 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく **Muse 本人�
 
 マスコット本体には TTS エンジンを内蔵せず、外部のローカル TTS ブリッジサーバーへ吹き出しのテキストを非同期送信して音声再生する方式を採用しています。TTS サーバーを起動していない環境では自動的に無音で従来どおり動作します（既定 OFF）。
 
+### 🎬 動作デモ（LocalTTSBridge 連携）
+
+https://github.com/user-attachments/assets/c44bf0b7-3d50-4506-99a8-3352c837901c
+
 ### 推奨 TTS ブリッジの導入（LocalTTSBridge）
 
 本アプリと共通プロトコルで動作するローカル TTS ブリッジサーバー **[mowthow-works/LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を用意しています。**Irodori-TTS** / **VOICEVOX** / **OpenAI 互換 API** を `config.json` で差し替えでき、数字・時刻・英語の読み上げ正規化や起動時ウォームアップにも対応しています。
