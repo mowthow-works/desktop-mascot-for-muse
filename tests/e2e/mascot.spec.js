@@ -423,4 +423,53 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(saveUpdateNotifyCall).toBeTruthy();
     expect(saveUpdateNotifyCall.args).toEqual({ enabled: false });
   });
+
+  test('Issue #72: 設定画面で外部 TTS ブリッジ設定を変更・保存およびテスト再生できること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__ORIG_TAURI_INVOKE_WRAP__ = true;
+    });
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await expect(page.locator('#tab-timers')).toBeVisible();
+    const ttsToggle = page.locator('#toggle-tts-enabled');
+    const ttsToggleSwitch = page.locator('label.toggle-switch:has(#toggle-tts-enabled)');
+    const ttsUrlInput = page.locator('#input-tts-endpoint-url');
+    const ttsTimeoutInput = page.locator('#input-tts-timeout');
+    const ttsVolumeInput = page.locator('#input-tts-volume');
+
+    await expect(ttsToggle).not.toBeChecked();
+    await expect(ttsUrlInput).toHaveValue('http://127.0.0.1:8080/tts');
+    await expect(ttsTimeoutInput).toHaveValue('30');
+    await expect(ttsVolumeInput).toHaveValue('80');
+
+    await ttsToggleSwitch.click();
+    await expect(ttsToggle).toBeChecked();
+    await ttsUrlInput.fill('http://127.0.0.1:18080/tts');
+    await ttsTimeoutInput.fill('20');
+    await ttsVolumeInput.fill('65');
+    await ttsVolumeInput.dispatchEvent('input');
+    await expect(page.locator('#tts-volume-display')).toHaveText('65%');
+
+    await page.locator('#btn-save').click();
+    const savePluginCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_plugin_configs');
+    });
+    expect(savePluginCall).toBeTruthy();
+    expect(savePluginCall.args.setting.tts).toEqual({
+      enabled: true,
+      endpoint_url: 'http://127.0.0.1:18080/tts',
+      volume: 65,
+      timeout_sec: 20,
+    });
+
+    // テスト再生ボタン押下で synthesize_tts_audio が呼ばれること
+    await page.locator('#btn-test-tts').click();
+    const testTtsCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find((c) => c.cmd === 'synthesize_tts_audio');
+    });
+    expect(testTtsCall).toBeTruthy();
+    expect(testTtsCall.args.endpointUrl).toBe('http://127.0.0.1:18080/tts');
+    expect(testTtsCall.args.timeoutSec).toBe(20);
+  });
 });

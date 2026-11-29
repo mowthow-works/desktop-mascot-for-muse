@@ -871,4 +871,351 @@ describe('main.js UI Logic & Regression Suite', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('get_usage_limit', { forceRefresh: true });
     expect(invokeMock).not.toHaveBeenCalledWith('drag_window');
   });
+
+  it('Issue #72: 外部 TTS ブリッジの読み上げ対象判定・割り込み再生・世代破棄・無音フォールバックが正しく動作すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.played = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        this.played = true;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      let pendingResolvers = [];
+      let nextChatText = '初期メッセージ';
+      let synthShouldFail = false;
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 75,
+                timeout_sec: 15,
+              },
+            },
+            quotes: {
+              touch_reactions: ['はーい！呼んだ？'],
+              default_idle_quotes: ['今日もいい天気だね！'],
+            },
+          };
+        }
+        if (cmd === 'get_chat_messages') {
+          return [{ role: 'assistant', text: nextChatText }];
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          if (synthShouldFail) {
+            throw new Error('Connection refused');
+          }
+          return new Promise((resolve) => {
+            pendingResolvers.push({ args, resolve });
+          });
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      const triggerAvatarTouch = () => {
+        avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      };
+
+      // 初回同期（ベースライン記録）を完了させる
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // 1. デフォルト（TTS OFF）時はタッチしても synthesize_tts_audio は呼ばれない
+      const avatarContainer = document.getElementById('avatar-container');
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(invokeMock).not.toHaveBeenCalledWith('synthesize_tts_audio', expect.anything());
+
+      // 2. 設定ホットリロードで TTS を ON にする
+      expect(typeof eventListeners['settings-updated']).toBe('function');
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 3. 1回目のタッチ（quote）で TTS 生成が開始される（吹き出し表示自体はブロックされない）
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(document.getElementById('mascot-bubble').classList.contains('hidden')).toBe(false);
+      expect(pendingResolvers.length).toBe(1);
+      expect(pendingResolvers[0].args).toEqual({
+        text: 'はーい！呼んだ？',
+        endpointUrl: 'http://127.0.0.1:8080/tts',
+        timeoutSec: 15,
+      });
+
+      // 4. 1回目の生成が完了する前に短文のチャット返信が確定して割り込み発生
+      //    さらに途中テキストの直後（1.5秒デバウンス内）に延長テキストが届いた場合は途中テキストがキャンセルされ全文のみ1回送信される
+      nextChatText = '了解したよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(100);
+      // ストリーミング中（確定前）はまだ新しい TTS を呼ばない
+      expect(pendingResolvers.length).toBe(1);
+      // 1.0秒後に続きの文が届く → 途中テキストのデバウンスがキャンセルされ未送信のまま
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(pendingResolvers.map((p) => p.args.text)).toEqual(['はーい！呼んだ？']);
+      nextChatText = '了解したよ！すぐ確認するね。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2100 + 1600);
+      expect(pendingResolvers.length).toBe(2);
+      expect(pendingResolvers[1].args.text).toBe('了解したよ！すぐ確認するね。');
+
+      // 古い1回目のレスポンスが遅れて返ってきても世代番号により破棄され再生されない
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,OLD_AUDIO');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(0);
+
+      // 最新の2回目のレスポンスのみが指定音量で再生される
+      pendingResolvers[1].resolve('data:audio/mpeg;base64,NEW_AUDIO');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].src).toBe('data:audio/mpeg;base64,NEW_AUDIO');
+      expect(playedAudios[0].volume).toBeCloseTo(0.75, 2);
+      expect(playedAudios[0].played).toBe(true);
+
+      // 5. 再生中に吹き出しを閉じると再生中 Audio が停止される
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios[0].paused).toBe(true);
+
+      // 6. 104文字・2段落の雑談返信は文単位チャンク分割＋1チャンク先読みパイプラインで順次再生される (Issue #73)
+      pendingResolvers = [];
+      playedAudios.length = 0;
+      nextChatText = 'やったね！マスコットが喋ったんだ。\n\n今朝 Issue を書いたばかりなのに、もう実働とは。ガジェットで作った仕掛けが、その日のうちにマスコットへ還流したわけだ。これぞ「作ったものが次に活きる」ってやつだね。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2200 + 1600);
+      // まず1チャンク目（短片「やったね！」は次文と結合されて17文字）のみが送信される（同時リクエスト最大1本）
+      expect(pendingResolvers.length).toBe(1);
+      expect(pendingResolvers[0].args.text).toBe('やったね！マスコットが喋ったんだ。');
+
+      // 1チャンク目が返ると再生が開始され、同時に2チャンク目が先読み送信される
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,CHUNK_0');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].src).toBe('data:audio/mpeg;base64,CHUNK_0');
+      expect(pendingResolvers.length).toBe(2);
+      expect(pendingResolvers[1].args.text).toBe('今朝 Issue を書いたばかりなのに、もう実働とは。');
+
+      // 2チャンク目の生成が完了しても、1チャンク目再生中はまだ2チャンク目を再生開始しない
+      pendingResolvers[1].resolve('data:audio/mpeg;base64,CHUNK_1');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+
+      // 1チャンク目の再生完了（ended）で即座に2チャンク目が再生され、3チャンク目が先読み送信される
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(2);
+      expect(playedAudios[1].src).toBe('data:audio/mpeg;base64,CHUNK_1');
+      expect(pendingResolvers.length).toBe(3);
+      expect(pendingResolvers[2].args.text).toBe('ガジェットで作った仕掛けが、その日のうちにマスコットへ還流したわけだ。');
+
+      // 3チャンク目が失敗（null返却扱い）でもパイプラインは壊れず4チャンク目へ継続する
+      pendingResolvers[2].resolve('');
+      playedAudios[1].listeners.ended();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pendingResolvers.length).toBe(4);
+      expect(pendingResolvers[3].args.text).toBe('これぞ「作ったものが次に活きる」ってやつだね。');
+
+      // 4チャンク目の生成途中で吹き出しを閉じるとキャンセルされ、後から返っても再生されない
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+      pendingResolvers[3].resolve('data:audio/mpeg;base64,CHUNK_3_CANCELLED');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(2);
+
+      // 7. コードブロック・URL・Markdown記号は自動除去して本文を読み上げ、1000文字超は安全弁でスキップする
+      pendingResolvers = [];
+      nextChatText = '## テスト結果\n**成功**しました！詳細は https://example.com/test を確認してください。\n```js\nconsole.log("skip");\n```\n次のステップへ進みましょう。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2200 + 1600);
+      expect(pendingResolvers.length).toBe(1);
+      expect(pendingResolvers[0].args.text).toBe('テスト結果成功しました！');
+      expect(pendingResolvers[0].args.text).not.toContain('https://');
+      expect(pendingResolvers[0].args.text).not.toContain('console.log');
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+
+      pendingResolvers = [];
+      nextChatText = 'あ'.repeat(1005);
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2200 + 1600);
+      expect(pendingResolvers.length).toBe(0);
+
+      // 8. 同一セリフの連続タッチ（quote）でも2回目がスキップされず読み上げられる
+      pendingResolvers = [];
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(pendingResolvers.length).toBe(1);
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(pendingResolvers.length).toBe(2);
+
+      // 9. TTS 再生中に吹き出しの自動非表示時間（30秒）が経過しても吹き出しは閉じず音声も止まらず、再生完了後に自動で閉じる
+      playedAudios.length = 0;
+      pendingResolvers[1].resolve('data:audio/mpeg;base64,PLAYING_AUDIO');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+      // 35秒経過（bubble_display_duration_sec=30秒を超過）しても再生中なので閉じない＆停止しない
+      await vi.advanceTimersByTimeAsync(35000);
+      expect(document.getElementById('mascot-bubble').classList.contains('hidden')).toBe(false);
+      expect(playedAudios[0].paused).toBe(false);
+      // 再生完了（ended）イベント発火後、余韻（1.5秒）を経て自動で閉じる
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(document.getElementById('mascot-bubble').classList.contains('hidden')).toBe(true);
+
+      // 10. TTS サーバー接続エラー時でも吹き出し表示は正常継続し無音フォールバックする
+      synthShouldFail = true;
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(document.getElementById('mascot-bubble').classList.contains('hidden')).toBe(false);
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #74: 吹き出しヘッダーの TTS ステータス表示（準備中・再生中・クリック停止・対象外・未接続/タイムアウト・OFF非表示）が正しく遷移すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      let pendingResolvers = [];
+      let nextChatText = '初期メッセージ';
+      let synthError = null;
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+              },
+            },
+            quotes: {
+              touch_reactions: ['はーい！呼んだ？'],
+            },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'synthesize_tts_audio') {
+          if (synthError) throw synthError;
+          return new Promise((resolve) => pendingResolvers.push({ args, resolve }));
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      await vi.advanceTimersByTimeAsync(2000);
+      const avatarContainer = document.getElementById('avatar-container');
+      const statusEl = document.getElementById('mascot-tts-status');
+      const labelEl = document.getElementById('mascot-tts-label');
+      const bubble = document.getElementById('mascot-bubble');
+      const triggerTouch = () => {
+        avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      };
+
+      // 1. TTS OFF 時は非表示
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(statusEl.classList.contains('hidden')).toBe(true);
+
+      // TTS ON に切替
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 2. 生成中は is-preparing（準備中…）
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(statusEl.classList.contains('hidden')).toBe(false);
+      expect(statusEl.classList.contains('is-preparing')).toBe(true);
+      expect(labelEl.textContent).toBe('準備中…');
+
+      // 3. 音声返却後は is-playing（再生中）
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,AUDIO_OK');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(statusEl.classList.contains('is-playing')).toBe(true);
+      expect(labelEl.textContent).toBe('再生中');
+
+      // 4. 再生中にバッジをクリックすると吹き出しは閉じずに音声のみ停止＆非表示に戻る（通常画面復帰も誤発火しない）
+      invokeMock.mockClear();
+      statusEl.click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios[0].paused).toBe(true);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+      expect(statusEl.classList.contains('hidden')).toBe(true);
+      expect(invokeMock).not.toHaveBeenCalledWith('restore_from_mascot');
+
+      // 5. 対象外（1000文字超）は is-skipped（対象外）
+      nextChatText = 'あ'.repeat(1005);
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2200);
+      expect(statusEl.classList.contains('hidden')).toBe(false);
+      expect(statusEl.classList.contains('is-skipped')).toBe(true);
+      expect(labelEl.textContent).toBe('対象外');
+
+      // 6. 接続失敗は is-error（TTS未接続）
+      synthError = new Error('Connection refused');
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(statusEl.classList.contains('hidden')).toBe(false);
+      expect(statusEl.classList.contains('is-error')).toBe(true);
+      expect(labelEl.textContent).toBe('TTS未接続');
+
+      // 7. タイムアウトは is-error（TTSタイムアウト）
+      synthError = new Error('TTS request failed: Operation timed out after 30001 milliseconds');
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(statusEl.classList.contains('is-error')).toBe(true);
+      expect(labelEl.textContent).toBe('TTSタイムアウト');
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
 });

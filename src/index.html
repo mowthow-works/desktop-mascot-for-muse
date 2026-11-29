@@ -77,6 +77,17 @@
         <div class="mascot-bubble-tail"></div>
         <div class="mascot-bubble-header">
           <span class="mascot-bubble-title">Muse</span>
+          <button type="button" class="mascot-tts-status hidden" id="mascot-tts-status" title="音声読み上げ状態">
+            <span class="mascot-tts-icon-circle" aria-hidden="true">
+              <svg class="mascot-tts-svg" viewBox="0 0 24 24" width="13" height="13" fill="none">
+                <rect class="tts-bar tts-bar-1" x="5.5" y="10" width="2.2" height="7" rx="1.1" fill="currentColor"></rect>
+                <rect class="tts-bar tts-bar-2" x="9.8" y="7.5" width="2.2" height="11" rx="1.1" fill="currentColor"></rect>
+                <rect class="tts-bar tts-bar-3" x="14.1" y="11" width="2.2" height="5" rx="1.1" fill="currentColor"></rect>
+                <path class="tts-sparkle" d="M17.5 3.5L18.4 6.1L21 7L18.4 7.9L17.5 10.5L16.6 7.9L14 7L16.6 6.1L17.5 3.5Z" fill="currentColor"></path>
+              </svg>
+            </span>
+            <span class="mascot-tts-label" id="mascot-tts-label"></span>
+          </button>
           <button class="mascot-bubble-close" id="btn-bubble-close" title="閉じる">×</button>
         </div>
         <div class="mascot-bubble-body"><span class="mascot-bubble-text" id="mascot-bubble-text"></span><span class="mascot-bubble-cursor" id="mascot-bubble-cursor">▍</span><div class="mascot-bubble-options hidden" id="mascot-bubble-options"></div></div>

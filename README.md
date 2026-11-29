@@ -1,6 +1,6 @@
 # Desktop Mascot for Muse
 
-[![Release](https://img.shields.io/badge/version-v1.1.12-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
+[![Release](https://img.shields.io/badge/version-v1.2.0-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -35,6 +35,7 @@ Muse（パーソナルAIエージェント `https://muse.ai`）の Windows 向�
 - **新着通知**：新着メッセージをルパン風パタパタタイピング吹き出しで通知。未読バッジ（🔴 1〜9+）も表示
 - **クイック1行入力＆おまかせショートカット**：セッション画面を開かず、マスコット横のミニ入力バーからそのまま質問を送信（日本語打鍵音つき）。「物忘れが多いから改善して」「会話を仕切り直して」などの初心者向け定型リクエストもワンクリックで呼び出し可能
 - **利用枠の可視化**：残り利用枠に応じてマスコット外周枠の色が変化し、ネームプレートに残量 % を常時表示
+- **外部 TTS ブリッジ読み上げ（任意機能）**：外部のローカル TTS ブリッジサーバー（`POST /tts` → MP3/WAV、既定 OFF）へ吹き出しのテキスト（ひとりごと・タッチ反応・Muse 返信）を文単位で非同期送信して先読み連続再生。コードブロック・URL・1,000 文字超は自動除外し、未接続・タイムアウト時は無音で従来どおり動作 → [詳細](#-外部-tts-ブリッジによる音声読み上げ任意機能)
 - **アップデート通知**：起動時・定期チェックで新バージョンを検知するとマスコットの吹き出しで1回お知らせし、ネームプレート横に `↑` バッジを表示。クリックで配布ページ（`https://mowthow-works.com/desktop-mascot-for-muse/`）を開けるほか、24時間スヌーズ・スキップ・設定画面からの ON/OFF 切替に対応
 
 <div align="center">
@@ -140,6 +141,38 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく **Muse 本人�
 > **利用枠（Limit）の消費について**：ウェイク 1 回は Muse の会話 1 ターン分の利用枠を消費します。そのため本機能は **既定で OFF** です。有効にする場合は設定画面で ON にしてください。
 
 設定項目の詳細は [カスタマイズガイド](docs/CUSTOMIZE.md) を参照してください。
+
+---
+
+## 🗣️ 外部 TTS ブリッジによる音声読み上げ（任意機能）
+
+マスコット本体には TTS エンジンを内蔵せず、外部のローカル TTS ブリッジサーバーへ吹き出しのテキストを非同期送信して音声再生する方式を採用しています。TTS サーバーを起動していない環境では自動的に無音で従来どおり動作します（既定 OFF）。
+
+### 🎬 動作デモ（LocalTTSBridge 連携）
+
+https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
+
+### 推奨 TTS ブリッジの導入（LocalTTSBridge）
+
+本アプリと共通プロトコルで動作するローカル TTS ブリッジサーバー **[mowthow-works/LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を用意しています。**Irodori-TTS** / **VOICEVOX** / **OpenAI 互換 API** を `config.json` で差し替えでき、数字・時刻・英語の読み上げ正規化や起動時ウォームアップにも対応しています。
+
+1. **[LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を取得し、バックエンドエンジン（VOICEVOX または Irodori-TTS）とブリッジを起動します。
+   - Windows 環境では `start_tts.cmd`（または `start_tts_irodori.cmd` / `start_tts_voicevox.cmd`）でワンショット起動できます。
+   - 起動すると既定で `http://127.0.0.1:8080/tts` が待ち受けます。
+2. 本アプリのトレイメニュー **「設定...」** → **「⏱️ タイマー・基本設定」** タブ → **「🗣️ 音声読み上げ（外部 TTS ブリッジ）設定」** を開きます。
+3. **「吹き出しの音声読み上げを有効にする」** を ON にし、エンドポイント URL（既定: `http://127.0.0.1:8080/tts`）・タイムアウト（既定: `30` 秒）・音量を必要に応じて調整します。
+4. **「🗣️ テスト再生」** で音声が再生されることを確認し、**「保存して適用」** をクリックします。
+
+### 動作の特徴
+- **文単位チャンク分割＋先読み再生**：句点・感嘆符・疑問符・改行で文単位に分割し、1 文目の再生中に裏で次の 1 文だけを先読み合成（同時リクエスト最大 1 本）することで、ローカル GPU への負荷を抑えつつ喋り始めの待ち時間を短縮します。
+- **読み上げ状態の可視化＆クリック停止**：吹き出し上部に波形アイコン付きで `準備中…` / `再生中` / `対象外` / `TTS未接続` / `TTSタイムアウト` を控えめに表示します。`準備中…` または `再生中` をクリックすると、吹き出しを残したまま音声だけを停止できます。
+- **自動非表示の延長**：音声の生成中・再生中に吹き出しの表示時間が満了した場合は、読み上げ完了（＋1.5 秒の余韻）まで吹き出しを保持してから自動で閉じます。
+- **読み上げ除外ルール**：コードブロック（```` ```...``` ````）・URL・Markdown 記号は読み上げ前に自動除去し、整形後 1,000 文字を超える長文・送信中ステータス・アップデート通知は対象外とします。
+
+### 独自 TTS サーバーを接続する場合の API 仕様
+`LocalTTSBridge` 以外の自作・既存ブリッジでも、以下の仕様を満たせば接続できます（Rust バックエンド経由で送信するため、サーバー側の CORS 設定は不要です）：
+- **リクエスト**: `POST <設定したURL>` / `Content-Type: text/plain; charset=utf-8` / ボディに UTF-8 テキスト
+- **レスポンス**: `200 OK` / 音声バイナリ（`audio/mpeg`・`audio/wav`・`audio/ogg`・`audio/flac` を自動判別）
 
 ---
 
