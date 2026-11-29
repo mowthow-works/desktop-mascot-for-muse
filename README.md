@@ -1,6 +1,6 @@
 # Desktop Mascot for Muse
 
-[![Release](https://img.shields.io/badge/version-v1.1.12-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
+[![Release](https://img.shields.io/badge/version-v1.2.0-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -150,7 +150,7 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく **Muse 本人�
 
 ### 🎬 動作デモ（LocalTTSBridge 連携）
 
-https://github.com/user-attachments/assets/c44bf0b7-3d50-4506-99a8-3352c837901c
+https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
 ### 推奨 TTS ブリッジの導入（LocalTTSBridge）
 
