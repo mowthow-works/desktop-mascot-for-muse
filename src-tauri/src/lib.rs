@@ -2919,6 +2919,139 @@ async fn set_update_notify_enabled(
     Ok(status)
 }
 
+const TTS_DEFAULT_TIMEOUT_SEC: u64 = 30;
+const TTS_MIN_TIMEOUT_SEC: u64 = 2;
+const TTS_MAX_TIMEOUT_SEC: u64 = 60;
+
+fn validate_tts_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("TTS endpoint URL is empty".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid TTS endpoint URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported TTS endpoint URL scheme: {}",
+                other
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("TTS endpoint URL must include a host".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+fn clamp_tts_timeout_sec(timeout_sec: Option<u64>) -> u64 {
+    timeout_sec
+        .unwrap_or(TTS_DEFAULT_TIMEOUT_SEC)
+        .clamp(TTS_MIN_TIMEOUT_SEC, TTS_MAX_TIMEOUT_SEC)
+}
+
+fn detect_audio_mime_type(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "audio/wav";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return "audio/ogg";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return "audio/flac";
+    }
+    "audio/mpeg"
+}
+
+fn fetch_tts_audio_bytes(endpoint_url: &str, text: &str, timeout_sec: u64) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("curl.exe");
+    cmd.args([
+        "-sS",
+        "-f",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        &timeout_sec.to_string(),
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: text/plain; charset=utf-8",
+        "--data-binary",
+        "@-",
+        endpoint_url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn curl.exe for TTS: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("Failed to write TTS text to stdin: {}", e))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to wait for curl.exe TTS response: {}", e))?;
+
+    if !output.status.success() {
+        let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr_msg.is_empty() {
+            format!("TTS request failed with status {}", output.status)
+        } else {
+            format!("TTS request failed: {}", stderr_msg)
+        });
+    }
+
+    if output.stdout.is_empty() {
+        return Err("TTS server returned empty audio body".to_string());
+    }
+
+    Ok(output.stdout)
+}
+
+#[tauri::command]
+async fn synthesize_tts_audio(
+    text: String,
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<String, String> {
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return Err("TTS text is empty".to_string());
+    }
+    let valid_url = validate_tts_endpoint_url(&endpoint_url)?;
+    let timeout = clamp_tts_timeout_sec(timeout_sec);
+
+    let audio_bytes = tokio::task::spawn_blocking(move || {
+        fetch_tts_audio_bytes(&valid_url, &clean_text, timeout)
+    })
+    .await
+    .map_err(|e| format!("TTS worker task failed: {}", e))??;
+
+    let mime = detect_audio_mime_type(&audio_bytes);
+    Ok(format!(
+        "data:{};base64,{}",
+        mime,
+        BASE64_STANDARD.encode(&audio_bytes)
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AutostartReconcilePlan {
     desired_enabled: bool,
@@ -3381,7 +3514,8 @@ pub fn run() {
             check_for_app_update,
             handle_update_notification_action,
             open_release_page,
-            set_update_notify_enabled
+            set_update_notify_enabled,
+            synthesize_tts_audio
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3990,5 +4124,40 @@ mod tests {
         // 通知設定 OFF 時は強制チェックでも取得しない
         cfg.update_notify_enabled = false;
         assert!(!should_fetch_update(&cfg, Some(true), now, 0));
+    }
+
+    #[test]
+    fn test_validate_tts_endpoint_url() {
+        assert_eq!(
+            validate_tts_endpoint_url("  http://127.0.0.1:8080/tts  ").unwrap(),
+            "http://127.0.0.1:8080/tts"
+        );
+        assert_eq!(
+            validate_tts_endpoint_url("https://tts.example.local/tts").unwrap(),
+            "https://tts.example.local/tts"
+        );
+        assert!(validate_tts_endpoint_url("").is_err());
+        assert!(validate_tts_endpoint_url("   ").is_err());
+        assert!(validate_tts_endpoint_url("file:///C:/test.mp3").is_err());
+        assert!(validate_tts_endpoint_url("ftp://127.0.0.1/tts").is_err());
+        assert!(validate_tts_endpoint_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn test_clamp_tts_timeout_sec() {
+        assert_eq!(clamp_tts_timeout_sec(None), TTS_DEFAULT_TIMEOUT_SEC);
+        assert_eq!(clamp_tts_timeout_sec(Some(0)), TTS_MIN_TIMEOUT_SEC);
+        assert_eq!(clamp_tts_timeout_sec(Some(1)), TTS_MIN_TIMEOUT_SEC);
+        assert_eq!(clamp_tts_timeout_sec(Some(15)), 15);
+        assert_eq!(clamp_tts_timeout_sec(Some(120)), TTS_MAX_TIMEOUT_SEC);
+    }
+
+    #[test]
+    fn test_detect_audio_mime_type() {
+        assert_eq!(detect_audio_mime_type(b"RIFF\x24\x00\x00\x00WAVEfmt "), "audio/wav");
+        assert_eq!(detect_audio_mime_type(b"OggS\x00\x02"), "audio/ogg");
+        assert_eq!(detect_audio_mime_type(b"fLaC\x00\x00"), "audio/flac");
+        assert_eq!(detect_audio_mime_type(b"ID3\x03\x00"), "audio/mpeg");
+        assert_eq!(detect_audio_mime_type(&[0xFF, 0xFB, 0x90, 0x00]), "audio/mpeg");
     }
 }

@@ -97,6 +97,12 @@ const toggleSoundEnabled = document.getElementById('toggle-sound-enabled');
 const inputSoundVolume = document.getElementById('input-sound-volume');
 const soundVolumeDisplay = document.getElementById('sound-volume-display');
 const btnTestSound = document.getElementById('btn-test-sound');
+const toggleTtsEnabled = document.getElementById('toggle-tts-enabled');
+const inputTtsEndpointUrl = document.getElementById('input-tts-endpoint-url');
+const inputTtsTimeout = document.getElementById('input-tts-timeout');
+const inputTtsVolume = document.getElementById('input-tts-volume');
+const ttsVolumeDisplay = document.getElementById('tts-volume-display');
+const btnTestTts = document.getElementById('btn-test-tts');
 const toggleUpdateNotifyEnabled = document.getElementById('toggle-update-notify-enabled');
 
 const scaleRadios = document.querySelectorAll('input[name="mascot-scale"]');
@@ -369,6 +375,15 @@ async function loadConfigs() {
     if (inputSoundVolume) inputSoundVolume.value = vol;
     if (soundVolumeDisplay) soundVolumeDisplay.textContent = `${vol}%`;
 
+    // 外部 TTS ブリッジ設定のバインド (Issue #72)
+    const ttsCfg = currentSetting.tts || {};
+    if (toggleTtsEnabled) toggleTtsEnabled.checked = ttsCfg.enabled === true;
+    if (inputTtsEndpointUrl) inputTtsEndpointUrl.value = ttsCfg.endpoint_url || 'http://127.0.0.1:8080/tts';
+    if (inputTtsTimeout) inputTtsTimeout.value = ttsCfg.timeout_sec ?? 30;
+    const ttsVol = ttsCfg.volume ?? 80;
+    if (inputTtsVolume) inputTtsVolume.value = ttsVol;
+    if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
+
     // ライブつぶやき生成（ウェイク方式）のバインド (Issue #37)
     const lq = currentSetting.live_quotes || {};
     if (liveQuotesEnabled) liveQuotesEnabled.checked = lq.enabled === true;
@@ -575,6 +590,60 @@ if (btnTestSound) {
   btnTestSound.addEventListener('click', playTestPreviewSound);
 }
 
+// TTS 音量スライダー変更時 (Issue #72)
+if (inputTtsVolume) {
+  inputTtsVolume.addEventListener('input', (e) => {
+    if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${e.target.value}%`;
+  });
+}
+
+// TTS テスト再生 (Issue #72)
+let previewTtsAudio = null;
+if (btnTestTts) {
+  btnTestTts.addEventListener('click', async () => {
+    const endpointUrl = (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts';
+    const timeoutSec = Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30));
+    const volumeRatio = Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))) / 100;
+
+    if (previewTtsAudio) {
+      try {
+        previewTtsAudio.pause();
+        previewTtsAudio.src = '';
+      } catch (_) {}
+      previewTtsAudio = null;
+    }
+
+    btnTestTts.disabled = true;
+    const origText = btnTestTts.textContent;
+    btnTestTts.textContent = '生成中...';
+    try {
+      const dataUrl = await invoke('synthesize_tts_audio', {
+        text: 'こんにちは！デスクトップマスコットからの音声テストです。',
+        endpointUrl,
+        timeoutSec,
+      });
+      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:audio/') && typeof Audio !== 'undefined') {
+        const audio = new Audio(dataUrl);
+        audio.volume = volumeRatio;
+        previewTtsAudio = audio;
+        audio.addEventListener('ended', () => {
+          if (previewTtsAudio === audio) previewTtsAudio = null;
+        });
+        await audio.play();
+        showStatus('TTS テスト音声を再生しました！', 'success');
+      } else {
+        showStatus('TTS サーバーから有効な音声データを受信できませんでした', 'error');
+      }
+    } catch (err) {
+      console.warn('TTS test playback failed:', err);
+      showStatus('TTS サーバーへ接続できませんでした（サーバー起動状態・URL を確認してください）', 'error', 5000);
+    } finally {
+      btnTestTts.disabled = false;
+      btnTestTts.textContent = origText;
+    }
+  });
+}
+
 // マスコット表示サイズ（スケール）のリアルタイム切替 (Issue #25)
 scaleRadios.forEach(radio => {
   radio.addEventListener('change', async (e) => {
@@ -620,6 +689,11 @@ btnResetDefaults.addEventListener('click', () => {
   if (toggleUpdateNotifyEnabled) toggleUpdateNotifyEnabled.checked = true;
   if (inputSoundVolume) inputSoundVolume.value = 30;
   if (soundVolumeDisplay) soundVolumeDisplay.textContent = '30%';
+  if (toggleTtsEnabled) toggleTtsEnabled.checked = false;
+  if (inputTtsEndpointUrl) inputTtsEndpointUrl.value = 'http://127.0.0.1:8080/tts';
+  if (inputTtsTimeout) inputTtsTimeout.value = 30;
+  if (inputTtsVolume) inputTtsVolume.value = 80;
+  if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = '80%';
 
   if (liveQuotesEnabled) liveQuotesEnabled.checked = false;
   const mainTargetRadio = document.querySelector('input[name="live-quotes-target-mode"][value="main"]');
@@ -777,6 +851,12 @@ btnSave.addEventListener('click', async () => {
     currentSetting.touch_reaction_duration_sec = parseInt(inputTouchDuration.value, 10) || 8;
     currentSetting.sound_enabled = toggleSoundEnabled ? toggleSoundEnabled.checked : true;
     currentSetting.sound_volume = inputSoundVolume ? parseInt(inputSoundVolume.value, 10) : 30;
+    currentSetting.tts = {
+      enabled: toggleTtsEnabled ? toggleTtsEnabled.checked : false,
+      endpoint_url: (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts',
+      volume: Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))),
+      timeout_sec: Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30))
+    };
 
     const checkedTargetMode = document.querySelector('input[name="live-quotes-target-mode"]:checked');
     currentSetting.live_quotes = {

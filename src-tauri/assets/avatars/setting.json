@@ -7,6 +7,12 @@
   "avoid_repeat_video": true,
   "sound_enabled": true,
   "sound_volume": 30,
+  "tts": {
+    "enabled": false,
+    "endpoint_url": "http://127.0.0.1:8080/tts",
+    "volume": 80,
+    "timeout_sec": 30
+  },
   "live_quotes": {
     "enabled": false,
     "target_mode": "main",

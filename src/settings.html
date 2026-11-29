@@ -163,6 +163,61 @@
           </div>
         </div>
 
+        <!-- 外部 TTS ブリッジ読み上げ設定 (Issue #72) -->
+        <div class="card">
+          <div class="card-header">
+            <h3>🗣️ 音声読み上げ（外部 TTS ブリッジ）設定</h3>
+          </div>
+          <p class="card-desc">外部のローカル TTS ブリッジサーバー（<code>POST /tts</code> → MP3/WAV）へ吹き出しの一言を送信して音声再生します。接続できない環境では自動的に無音で動作します。</p>
+
+          <div class="sound-setting-group">
+            <div class="sound-toggle-row">
+              <div class="sound-label-area">
+                <span class="sound-title">吹き出しの音声読み上げを有効にする</span>
+                <span class="form-hint">ひとりごと・タッチ反応・短文返信のみ読み上げます（長文チャット本文は対象外）</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggle-tts-enabled">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="form-grid" style="margin-top: 8px;">
+              <div class="form-group full-width">
+                <label for="input-tts-endpoint-url">
+                  TTS エンドポイント URL
+                  <span class="unit">http://...</span>
+                </label>
+                <input type="text" id="input-tts-endpoint-url" value="http://127.0.0.1:8080/tts" placeholder="http://127.0.0.1:8080/tts">
+                <p class="form-hint">ローカル TTS ブリッジの URL を指定します。話者や声質はサーバー側の設定に従います。</p>
+              </div>
+
+              <div class="form-group">
+                <label for="input-tts-timeout">
+                  生成タイムアウト
+                  <span class="unit">秒</span>
+                </label>
+                <input type="number" id="input-tts-timeout" min="2" max="60" step="1" value="30">
+                <p class="form-hint">応答が遅い場合はこの秒数で打ち切り無音で流します。（デフォルト: 30秒）</p>
+              </div>
+            </div>
+
+            <div class="sound-volume-row">
+              <div class="sound-label-area">
+                <label for="input-tts-volume">
+                  読み上げの音量
+                  <span class="unit" id="tts-volume-display">80%</span>
+                </label>
+                <span class="form-hint">TTS 再生時の音量を調整します（0〜100%）</span>
+              </div>
+              <div class="volume-slider-wrapper">
+                <input type="range" id="input-tts-volume" min="0" max="100" step="1" value="80">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-test-tts">🗣️ テスト再生</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- アップデート通知設定 (Issue #70) -->
         <div class="card">
           <div class="card-header">
