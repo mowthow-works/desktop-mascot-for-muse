@@ -614,6 +614,91 @@ fn spawn_open_external_url(app: &AppHandle, event_name: &str, url_str: &str) {
     });
 }
 
+const SESSION_DEFAULT_WIDTH: f64 = 1024.0;
+const SESSION_DEFAULT_HEIGHT: f64 = 768.0;
+const SESSION_MIN_WIDTH: f64 = 480.0;
+const SESSION_MIN_HEIGHT: f64 = 420.0;
+
+fn clamp_session_logical_size(
+    desired_w: f64,
+    desired_h: f64,
+    monitor_phys_w: u32,
+    monitor_phys_h: u32,
+    monitor_scale: f64,
+) -> (f64, f64) {
+    let scale = if monitor_scale.is_finite() && monitor_scale > 0.0 {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let mon_logical_w = ((monitor_phys_w as f64) / scale).max(320.0);
+    let mon_logical_h = ((monitor_phys_h as f64) / scale).max(320.0);
+
+    let max_w = (mon_logical_w * 0.90).min(mon_logical_w).max(320.0);
+    let max_h = (mon_logical_h * 0.85).min(mon_logical_h).max(320.0);
+    let min_w = SESSION_MIN_WIDTH.min(max_w);
+    let min_h = SESSION_MIN_HEIGHT.min(max_h);
+
+    let w = if desired_w.is_finite() && desired_w > 0.0 {
+        desired_w
+    } else {
+        SESSION_DEFAULT_WIDTH
+    };
+    let h = if desired_h.is_finite() && desired_h > 0.0 {
+        desired_h
+    } else {
+        SESSION_DEFAULT_HEIGHT
+    };
+
+    (w.clamp(min_w, max_w).round(), h.clamp(min_h, max_h).round())
+}
+
+fn apply_session_window_bounds(session: &WebviewWindow, config: &GadgetConfig) {
+    let (desired_w, desired_h) = config
+        .session_size
+        .unwrap_or((SESSION_DEFAULT_WIDTH, SESSION_DEFAULT_HEIGHT));
+
+    let target_monitor = config
+        .session_pos
+        .and_then(|(px, py)| get_nearest_monitor(session, px, py))
+        .or_else(|| session.primary_monitor().ok().flatten())
+        .or_else(|| session.current_monitor().ok().flatten());
+
+    let Some(monitor) = target_monitor else {
+        let _ = session.set_size(LogicalSize::new(
+            desired_w.clamp(SESSION_MIN_WIDTH, 1600.0),
+            desired_h.clamp(SESSION_MIN_HEIGHT, 1000.0),
+        ));
+        return;
+    };
+
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let mon_scale = monitor.scale_factor();
+    let (clamped_w, clamped_h) = clamp_session_logical_size(
+        desired_w,
+        desired_h,
+        mon_size.width,
+        mon_size.height,
+        mon_scale,
+    );
+    let phys_w = (clamped_w * mon_scale).round().max(320.0) as u32;
+    let phys_h = (clamped_h * mon_scale).round().max(320.0) as u32;
+    let target_phys_size = tauri::PhysicalSize::new(phys_w, phys_h);
+
+    // 1. 先に配置先モニタへ移動（初回はモニタ中央へ配置）
+    if let Some(pos) = config.session_pos {
+        clamp_window_to_monitor(session, Some(pos), Some(target_phys_size));
+    } else {
+        let cx = mon_pos.x + ((mon_size.width as i32 - phys_w as i32) / 2).max(12);
+        let cy = mon_pos.y + ((mon_size.height as i32 - phys_h as i32 - 36) / 2).max(12);
+        clamp_window_to_monitor(session, Some((cx, cy)), Some(target_phys_size));
+    }
+
+    // 2. 配置先モニタ確定後に物理サイズを明示適用し、異種DPI間のサイズ膨張を防ぐ (Issue #78)
+    let _ = session.set_size(target_phys_size);
+}
+
 fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("session") {
         return Ok(win);
@@ -691,10 +776,8 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
     let _ = window.set_icon(tauri::include_image!("icons/128x128.png"));
 
-    // 保存済みの座標があれば復元（モニタ外はみ出し防止クランプ）
-    if let Some(pos) = config.session_pos {
-        clamp_window_to_monitor(&window, Some(pos), None);
-    }
+    // 配置先モニタ基準でサイズ・座標を安全に復元（初回は中央配置、異種DPI膨張防止）(Issue #78)
+    apply_session_window_bounds(&window, &config);
 
     // セッション画面のフォーカス・表示状態とマスコットを完全同期
     // 「Session画面が表にいないときはマスコット表示、Session画面が表にいるときはマスコット非表示」
@@ -717,7 +800,10 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
                 }
                 tauri::async_runtime::spawn(async move {
                     if let Some(s) = h.get_webview_window("session") {
-                        if !s.is_minimized().unwrap_or(false) && s.is_visible().unwrap_or(false) {
+                        if !s.is_minimized().unwrap_or(false)
+                            && !s.is_maximized().unwrap_or(false)
+                            && s.is_visible().unwrap_or(false)
+                        {
                             schedule_debounced_config_update(&h, |config| {
                                 config.session_pos = Some((x, y));
                             });
@@ -738,7 +824,10 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
                     let h_raw = size.height;
                     tauri::async_runtime::spawn(async move {
                         if let Some(s) = h.get_webview_window("session") {
-                            if !s.is_minimized().unwrap_or(false) && s.is_visible().unwrap_or(false) {
+                            if !s.is_minimized().unwrap_or(false)
+                                && !s.is_maximized().unwrap_or(false)
+                                && s.is_visible().unwrap_or(false)
+                            {
                                 let scale = s.scale_factor().unwrap_or(1.0);
                                 let w = w_raw as f64 / scale;
                                 let h_val = h_raw as f64 / scale;
@@ -2247,6 +2336,11 @@ async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
     }
 
     let _ = session.eval("window.__MUSE_SESSION_VISIBLE__ = true;");
+    // 表示直前に配置先モニタ基準でサイズ・位置を再適用（非表示中の異種DPI膨張対策）(Issue #78)
+    if !session.is_maximized().unwrap_or(false) {
+        let cfg = load_config_internal(&app);
+        apply_session_window_bounds(&session, &cfg);
+    }
     let _ = session.show();
     let _ = session.unminimize();
     let _ = session.set_focus();
@@ -2264,7 +2358,10 @@ async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
 #[tauri::command]
 async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
     if let Some(session) = app.get_webview_window("session") {
-        if !session.is_minimized().unwrap_or(false) && session.is_visible().unwrap_or(false) {
+        if !session.is_minimized().unwrap_or(false)
+            && !session.is_maximized().unwrap_or(false)
+            && session.is_visible().unwrap_or(false)
+        {
             let pos_opt = session
                 .outer_position()
                 .ok()
@@ -4159,5 +4256,33 @@ mod tests {
         assert_eq!(detect_audio_mime_type(b"fLaC\x00\x00"), "audio/flac");
         assert_eq!(detect_audio_mime_type(b"ID3\x03\x00"), "audio/mpeg");
         assert_eq!(detect_audio_mime_type(&[0xFF, 0xFB, 0x90, 0x00]), "audio/mpeg");
+    }
+
+    #[test]
+    fn test_clamp_session_logical_size() {
+        // 4K (3840x2160 @ 150% = 論理 2560x1440): デフォルト 1024x768 はそのまま維持
+        assert_eq!(
+            clamp_session_logical_size(1024.0, 768.0, 3840, 2160, 1.5),
+            (1024.0, 768.0)
+        );
+        // フルHD (1920x1080 @ 150% = 論理 1280x720): 高さ 768 は作業領域上限 (612) へクランプ
+        assert_eq!(
+            clamp_session_logical_size(1024.0, 768.0, 1920, 1080, 1.5),
+            (1024.0, 612.0)
+        );
+        // 2K (1920x1080 @ 100%) に 4K 時代の巨大サイズ (2600x1600) が来ても 90%/85% 以内へクランプ
+        assert_eq!(
+            clamp_session_logical_size(2600.0, 1600.0, 1920, 1080, 1.0),
+            (1728.0, 918.0)
+        );
+        // 極端に小さい値・NaN・不正スケールでも安全範囲へ収まる
+        assert_eq!(
+            clamp_session_logical_size(100.0, 100.0, 1920, 1080, 1.0),
+            (480.0, 420.0)
+        );
+        assert_eq!(
+            clamp_session_logical_size(f64::NAN, f64::INFINITY, 1920, 1080, 0.0),
+            (1024.0, 768.0)
+        );
     }
 }
