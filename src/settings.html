@@ -457,6 +457,56 @@
           </div>
         </div>
 
+        <!-- リップシンク基準画像（close.png）の作成 (Issue #79) -->
+        <div class="card">
+          <div class="card-header">
+            <h3>🎙️ リップシンク基準画像（<code>close.png</code>）の作成</h3>
+          </div>
+          <p class="card-desc">
+            お好みのアバター動画から正面フレームを <code>avatars/lipsync/close.png</code> として書き出し、画像生成 AI（Gemini 等）で 2×2 の 4 表情グリッド画像を作成して取り込むと、自動で 4 分割保存されます。
+          </p>
+
+          <div class="lipsync-exporter">
+            <div class="lipsync-preview-col">
+              <div class="lipsync-video-frame">
+                <video id="lipsync-preview-video" muted playsinline preload="auto"></video>
+                <div id="lipsync-preview-empty" class="lipsync-preview-empty">動画未配置</div>
+              </div>
+              <div class="lipsync-seek-controls">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-lipsync-play-toggle" title="再生 / 一時停止">▶</button>
+                <input type="range" id="lipsync-seek-slider" min="0" max="100" step="0.1" value="0" disabled>
+                <span id="lipsync-time-display" class="lipsync-time-display">0.0s</span>
+              </div>
+            </div>
+
+            <div class="lipsync-controls-col">
+              <div class="form-group">
+                <label for="lipsync-source-video">書き出し元の動画を選択</label>
+                <select id="lipsync-source-video">
+                  <option value="">読み込み中...</option>
+                </select>
+                <p class="form-hint">シークバーで正面を向いている好きな瞬間を選んで書き出してください（口が開いていても 2×2 生成の元画像として使えます）。</p>
+              </div>
+
+              <div class="lipsync-action-buttons">
+                <button type="button" class="btn btn-primary" id="btn-export-lipsync-close">🖼️ 基準画像を書き出す</button>
+                <button type="button" class="btn btn-secondary" id="btn-copy-lipsync-prompt">📋 2×2生成プロンプトをコピー</button>
+                <button type="button" class="btn btn-primary" id="btn-import-lipsync-grid">🧩 2×2画像を取り込んで4分割保存</button>
+                <input type="file" id="lipsync-grid-file-input" accept="image/png,image/jpeg,image/webp" style="display: none;">
+                <button type="button" class="btn btn-secondary" id="btn-open-lipsync-dir">📂 lipsync フォルダを開く</button>
+              </div>
+
+              <div class="lipsync-status-box">
+                <div class="lipsync-status-header">
+                  <span>配置済み素材の検出状況</span>
+                  <span id="lipsync-ready-summary" class="lipsync-ready-summary">確認中...</span>
+                </div>
+                <div id="lipsync-status-badges" class="lipsync-status-badges"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="card danger-card">
           <div class="card-header">
             <h3>設定の初期化</h3>

@@ -1428,6 +1428,8 @@ fn open_avatar_dir(app: AppHandle, target: String) -> Result<bool, String> {
     let base_dir = get_writable_avatar_dir(&app);
     let dir_to_open = if target == "plugin" {
         base_dir.join("plugin")
+    } else if target == "lipsync" {
+        base_dir.join("lipsync")
     } else {
         base_dir
     };
@@ -1444,6 +1446,112 @@ fn open_avatar_dir(app: AppHandle, target: String) -> Result<bool, String> {
     }
 
     Ok(true)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LipsyncStatus {
+    pub has_close: bool,
+    pub has_small: bool,
+    pub has_mid: bool,
+    pub has_open: bool,
+    pub has_blink: bool,
+    pub ready_mode: String, // "4step", "2step", or "incomplete"
+}
+
+fn validate_lipsync_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Filename is empty".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err("Invalid filename path characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".png") || lower.len() <= 4 {
+        return Err("Filename must end with .png".to_string());
+    }
+    let stem = &lower[..lower.len() - 4];
+    if !stem
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Filename contains unsupported characters".to_string());
+    }
+    Ok(lower)
+}
+
+fn decode_png_data_url(data_url: &str) -> Result<Vec<u8>, String> {
+    const PREFIX: &str = "data:image/png;base64,";
+    let trimmed = data_url.trim();
+    let b64 = trimmed
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| "Data URL must start with data:image/png;base64,".to_string())?;
+    let bytes = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Failed to decode base64 PNG: {}", e))?;
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("Decoded payload is not a valid PNG image".to_string());
+    }
+    Ok(bytes)
+}
+
+fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
+    let exists_any = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
+    let has_close = exists_any(&["close.png", "speak_close.png"]);
+    let has_small = exists_any(&["small.png", "speak_small.png"]);
+    let has_mid = exists_any(&["mid.png", "speak_mid.png"]);
+    let has_open = exists_any(&["open.png", "speak_open.png"]);
+    let has_blink = exists_any(&["blink.png"]);
+
+    let ready_mode = if has_close && has_small && has_mid && has_open {
+        "4step".to_string()
+    } else if has_close && has_open {
+        "2step".to_string()
+    } else {
+        "incomplete".to_string()
+    };
+
+    LipsyncStatus {
+        has_close,
+        has_small,
+        has_mid,
+        has_open,
+        has_blink,
+        ready_mode,
+    }
+}
+
+#[tauri::command]
+fn get_lipsync_status(app: AppHandle) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    Ok(inspect_lipsync_dir(&dir))
+}
+
+#[tauri::command]
+fn save_lipsync_image(
+    app: AppHandle,
+    file_name: String,
+    data_url: String,
+) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let valid_name = validate_lipsync_filename(&file_name)?;
+    let png_bytes = decode_png_data_url(&data_url)?;
+
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create lipsync dir: {}", e))?;
+
+    let target_path = dir.join(&valid_name);
+    let tmp_path = dir.join(format!("{}.tmp", valid_name));
+    fs::write(&tmp_path, &png_bytes)
+        .map_err(|e| format!("Failed to write temp PNG file: {}", e))?;
+    if target_path.exists() {
+        let _ = fs::remove_file(&target_path);
+    }
+    fs::rename(&tmp_path, &target_path)
+        .map_err(|e| format!("Failed to finalize PNG file: {}", e))?;
+
+    Ok(inspect_lipsync_dir(&dir))
 }
 
 #[tauri::command]
@@ -3612,7 +3720,9 @@ pub fn run() {
             handle_update_notification_action,
             open_release_page,
             set_update_notify_enabled,
-            synthesize_tts_audio
+            synthesize_tts_audio,
+            get_lipsync_status,
+            save_lipsync_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4284,5 +4394,46 @@ mod tests {
             clamp_session_logical_size(f64::NAN, f64::INFINITY, 1920, 1080, 0.0),
             (1024.0, 768.0)
         );
+    }
+
+    #[test]
+    fn test_lipsync_filename_png_decode_and_dir_inspect() {
+        assert_eq!(validate_lipsync_filename("close.png").unwrap(), "close.png");
+        assert_eq!(validate_lipsync_filename("  Speak_Open.PNG ").unwrap(), "speak_open.png");
+        assert!(validate_lipsync_filename("../evil.png").is_err());
+        assert!(validate_lipsync_filename("sub/close.png").is_err());
+        assert!(validate_lipsync_filename("close.jpg").is_err());
+        assert!(validate_lipsync_filename("").is_err());
+
+        // 1x1 最小 PNG マジックバイト検証
+        let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let valid_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(fake_png));
+        assert_eq!(decode_png_data_url(&valid_url).unwrap(), fake_png);
+        assert!(decode_png_data_url("data:image/jpeg;base64,AAAA").is_err());
+        assert!(decode_png_data_url("data:image/png;base64,AAAA").is_err());
+
+        // inspect_lipsync_dir: incomplete -> 2step -> 4step + blink
+        let tmp_dir = std::env::temp_dir().join(format!("muse_lipsync_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let st0 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st0.ready_mode, "incomplete");
+        assert!(!st0.has_close);
+
+        fs::write(tmp_dir.join("close.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("speak_open.png"), fake_png).unwrap();
+        let st2 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st2.ready_mode, "2step");
+        assert!(st2.has_close && st2.has_open && !st2.has_blink);
+
+        fs::write(tmp_dir.join("small.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("mid.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("blink.png"), fake_png).unwrap();
+        let st4 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st4.ready_mode, "4step");
+        assert!(st4.has_close && st4.has_small && st4.has_mid && st4.has_open && st4.has_blink);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

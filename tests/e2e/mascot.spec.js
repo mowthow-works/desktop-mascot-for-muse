@@ -472,4 +472,29 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(testTtsCall.args.endpointUrl).toBe('http://127.0.0.1:18080/tts');
     expect(testTtsCall.args.timeoutSec).toBe(20);
   });
+
+  test('Issue #79: 設定画面のフォルダ・データ管理タブでリップシンク基準画像UIが表示され、元動画選択・プロンプトコピー・フォルダ操作が機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+    await expect(page.locator('#tab-folders')).toBeVisible();
+    await expect(page.locator('#lipsync-source-video')).toBeVisible();
+    await expect(page.locator('#btn-export-lipsync-close')).toBeVisible();
+    await expect(page.locator('#btn-copy-lipsync-prompt')).toBeVisible();
+    await expect(page.locator('#btn-import-lipsync-grid')).toBeVisible();
+
+    // lipsync フォルダを開くボタン押下で open_avatar_dir(target: 'lipsync') が呼ばれること
+    await page.locator('#btn-open-lipsync-dir').click();
+    const openLipsyncCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'open_avatar_dir' && c.args?.target === 'lipsync'
+      );
+    });
+    expect(openLipsyncCall).toBeTruthy();
+
+    // AI差分プロンプトコピー押下でステータスメッセージが表示されること
+    await page.locator('#btn-copy-lipsync-prompt').click();
+    await expect(page.locator('#status-message')).toContainText('プロンプト');
+  });
 });
