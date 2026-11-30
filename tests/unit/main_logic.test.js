@@ -1218,4 +1218,112 @@ describe('main.js UI Logic & Regression Suite', () => {
       window.Audio = origAudio;
     }
   });
+
+  it('Issue #80: リップシンク素材(4step)が配置されている場合、TTS再生中のみリップシンクレイヤーが有効化し完了後に元の動画へ戻ること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      let pendingResolvers = [];
+      let lipsyncReady = false;
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+              },
+            },
+            quotes: { touch_reactions: ['こんにちは！'] },
+          };
+        }
+        if (cmd === 'get_lipsync_pack') {
+          if (!lipsyncReady) {
+            return { ready_mode: 'incomplete', close: null, small: null, mid: null, open: null, blink: null };
+          }
+          return {
+            ready_mode: '4step',
+            close: 'data:image/png;base64,CLOSE',
+            small: 'data:image/png;base64,SMALL',
+            mid: 'data:image/png;base64,MID',
+            open: 'data:image/png;base64,OPEN',
+            blink: null,
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => pendingResolvers.push({ args, resolve }));
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      await vi.advanceTimersByTimeAsync(2000);
+      const avatarContainer = document.getElementById('avatar-container');
+      const lipsyncCanvas = document.getElementById('avatar-lipsync-canvas');
+      const triggerTouch = () => {
+        avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      };
+
+      // 1. 素材未配置(incomplete)のときは TTS 再生中でも is-active にならない
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,AUDIO_1');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(false);
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(350);
+
+      // 2. 素材配置(4step)後にホットリロードすると、TTS 再生中に is-active になる
+      lipsyncReady = true;
+      pendingResolvers = [];
+      playedAudios.length = 0;
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,AUDIO_2');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(true);
+      expect(lipsyncCanvas.dataset.lipsyncSlot).toBe('open');
+
+      // 3. 再生終了後、余韻（280ms）を経て is-active が解除され元の動画へ戻る
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(false);
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
 });

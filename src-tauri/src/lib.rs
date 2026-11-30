@@ -1521,6 +1521,65 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LipsyncPack {
+    pub ready_mode: String, // "4step", "2step", or "incomplete"
+    pub close: Option<String>,
+    pub small: Option<String>,
+    pub mid: Option<String>,
+    pub open: Option<String>,
+    pub blink: Option<String>,
+}
+
+fn load_lipsync_png_data_url(dir: &std::path::Path, candidates: &[&str]) -> Option<String> {
+    for name in candidates {
+        let path = dir.join(name);
+        if path.is_file() {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                    return Some(format!(
+                        "data:image/png;base64,{}",
+                        BASE64_STANDARD.encode(&bytes)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
+    let close = load_lipsync_png_data_url(dir, &["close.png", "speak_close.png"]);
+    let small = load_lipsync_png_data_url(dir, &["small.png", "speak_small.png"]);
+    let mid = load_lipsync_png_data_url(dir, &["mid.png", "speak_mid.png"]);
+    let open = load_lipsync_png_data_url(dir, &["open.png", "speak_open.png"]);
+    let blink = load_lipsync_png_data_url(dir, &["blink.png"]);
+
+    let ready_mode = if close.is_some() && small.is_some() && mid.is_some() && open.is_some() {
+        "4step".to_string()
+    } else if close.is_some() && open.is_some() {
+        "2step".to_string()
+    } else {
+        "incomplete".to_string()
+    };
+
+    LipsyncPack {
+        ready_mode,
+        close,
+        small,
+        mid,
+        open,
+        blink,
+    }
+}
+
+#[tauri::command]
+fn get_lipsync_pack(app: AppHandle) -> Result<LipsyncPack, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    Ok(load_lipsync_pack_from_dir(&dir))
+}
+
 #[tauri::command]
 fn get_lipsync_status(app: AppHandle) -> Result<LipsyncStatus, String> {
     ensure_avatar_seeds(&app);
@@ -1550,6 +1609,10 @@ fn save_lipsync_image(
     }
     fs::rename(&tmp_path, &target_path)
         .map_err(|e| format!("Failed to finalize PNG file: {}", e))?;
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("settings-updated", ());
+    }
 
     Ok(inspect_lipsync_dir(&dir))
 }
@@ -3722,6 +3785,7 @@ pub fn run() {
             set_update_notify_enabled,
             synthesize_tts_audio,
             get_lipsync_status,
+            get_lipsync_pack,
             save_lipsync_image
         ])
         .run(tauri::generate_context!())
@@ -4433,6 +4497,14 @@ mod tests {
         let st4 = inspect_lipsync_dir(&tmp_dir);
         assert_eq!(st4.ready_mode, "4step");
         assert!(st4.has_close && st4.has_small && st4.has_mid && st4.has_open && st4.has_blink);
+
+        let pack = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack.ready_mode, "4step");
+        assert!(pack.close.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.small.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.open.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.blink.as_deref().unwrap().starts_with("data:image/png;base64,"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

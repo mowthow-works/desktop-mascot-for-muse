@@ -191,15 +191,9 @@ const lipsyncReadySummary = document.getElementById('lipsync-ready-summary');
 const lipsyncStatusBadges = document.getElementById('lipsync-status-badges');
 
 const LIPSYNC_AI_PROMPT = [
-  '添付したキャラクター画像を元にして、リップシンク用の 2x2 スプライトシート（1枚の正方形画像、1024x1024、枠線・余白・文字ラベルなし）を作成してください。',
-  '',
-  '4つのコマはすべて完全に同じ画角・同じ顔の位置・同じ髪型・同じ服装・同じ白背景で固定し、口の形だけを変えてください：',
-  '- 左上：口を閉じた穏やかな笑顔',
-  '- 右上：口を小さく開けて話し始めた表情（「い・う」の形）',
-  '- 左下：口を中くらいに開けて話している表情（「え・お」の形）',
-  '- 右下：口を大きく開けて話している表情（「あ」の形）',
-  '',
-  '重要：区切り線や枠線、テキストは一切描かず、4コマを均等な2x2グリッドにぴったり配置してください。'
+  '添付したキャラクター画像を編集して、口の開き具合だけを「小さく開けた形（い）」に変えてください。',
+  '口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
+  '口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・鼻・輪郭、髪型、服装、背景、画角はすべて元の画像のままにしてください。'
 ].join('\n');
 
 let lipsyncVideoMap = new Map();
@@ -946,7 +940,7 @@ if (btnCopyLipsyncPrompt) {
         document.execCommand('copy');
         document.body.removeChild(ta);
       }
-      showStatus('2×2 スプライトシート生成用プロンプトをコピーしました！', 'success', 4000);
+      showStatus('口差分生成用プロンプトをコピーしました！', 'success', 4000);
     } catch (err) {
       console.error('Clipboard copy failed:', err);
       showStatus('プロンプトのコピーに失敗しました', 'error');
