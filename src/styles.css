@@ -1038,11 +1038,19 @@ body.mode-mascot .avatar-name.refreshing {
   max-width: 150px;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   animation: pulse-status 2.4s infinite ease-in-out;
   transition: opacity 0.2s ease;
   pointer-events: none; /* ドラッグやクリックの邪魔にならないよう透過 */
   z-index: 10;
+}
+
+#avatar-status-text {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .avatar-status-pill.hidden {
