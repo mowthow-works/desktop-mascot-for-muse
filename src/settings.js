@@ -71,6 +71,36 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
       update_notify_enabled: true
     };
   }
+  if (cmd === 'get_lipsync_status') {
+    return {
+      has_close: false,
+      has_small: false,
+      has_mid: false,
+      has_open: false,
+      has_blink: false,
+      has_eye_half: false,
+      has_eye_close: false,
+      has_mouth_small: false,
+      has_mouth_mid: false,
+      has_mouth_open: false,
+      ready_mode: 'incomplete'
+    };
+  }
+  if (cmd === 'get_lipsync_pack') {
+    return {
+      ready_mode: 'incomplete',
+      close: null,
+      small: null,
+      mid: null,
+      open: null,
+      blink: null,
+      eye_half: null,
+      eye_close: null,
+      mouth_small: null,
+      mouth_mid: null,
+      mouth_open: null
+    };
+  }
   return true;
 };
 
@@ -174,6 +204,30 @@ const btnAddVideo = document.getElementById('btn-add-video');
 const btnOpenAvatarsDir = document.getElementById('btn-open-avatars-dir');
 const btnOpenPluginDir = document.getElementById('btn-open-plugin-dir');
 const btnResetDefaults = document.getElementById('btn-reset-defaults');
+
+// リップシンク基準画像（close.png）作成要素 (Issue #79)
+const lipsyncSourceSelect = document.getElementById('lipsync-source-video');
+const lipsyncPreviewVideo = document.getElementById('lipsync-preview-video');
+const lipsyncPreviewEmpty = document.getElementById('lipsync-preview-empty');
+const btnLipsyncPlayToggle = document.getElementById('btn-lipsync-play-toggle');
+const lipsyncSeekSlider = document.getElementById('lipsync-seek-slider');
+const lipsyncTimeDisplay = document.getElementById('lipsync-time-display');
+const btnExportLipsyncClose = document.getElementById('btn-export-lipsync-close');
+const btnCopyLipsyncPrompt = document.getElementById('btn-copy-lipsync-prompt');
+const btnImportLipsyncGrid = document.getElementById('btn-import-lipsync-grid');
+const lipsyncGridFileInput = document.getElementById('lipsync-grid-file-input');
+const btnOpenLipsyncDir = document.getElementById('btn-open-lipsync-dir');
+const lipsyncReadySummary = document.getElementById('lipsync-ready-summary');
+const lipsyncStatusBadges = document.getElementById('lipsync-status-badges');
+
+const LIPSYNC_AI_PROMPT = [
+  '添付したキャラクター画像を編集して、口の開き具合だけを「小さく開けた形（い）」に変えてください。',
+  '口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
+  '口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・鼻・輪郭、髪型、服装、背景、画角はすべて元の画像のままにしてください。'
+].join('\n');
+
+let lipsyncVideoMap = new Map();
+let lipsyncActiveBlobUrl = null;
 
 const btnCancel = document.getElementById('btn-cancel');
 const btnSave = document.getElementById('btn-save');
@@ -676,6 +730,1071 @@ btnOpenPluginDir.addEventListener('click', async () => {
   }
 });
 
+// ==========================================
+// リップシンク基準画像（close.png）作成制御 (Issue #79)
+// ==========================================
+function renderLipsyncStatus(status) {
+  if (!lipsyncStatusBadges || !lipsyncReadySummary) return;
+  const st = status || {
+    has_close: false,
+    has_small: false,
+    has_mid: false,
+    has_open: false,
+    has_blink: false,
+    has_eye_half: false,
+    has_eye_close: false,
+    has_mouth_small: false,
+    has_mouth_mid: false,
+    has_mouth_open: false,
+    ready_mode: 'incomplete',
+  };
+
+  if (st.ready_mode === 'parts') {
+    const hasMouth = st.has_mouth_open || st.has_mouth_mid || st.has_mouth_small;
+    const hasEyes = st.has_eye_half || st.has_eye_close;
+    if (hasMouth && hasEyes) {
+      lipsyncReadySummary.textContent = 'パーツ分離（口＋3段階まばたき）準備OK';
+    } else if (hasMouth) {
+      lipsyncReadySummary.textContent = 'パーツ分離（口パーツのみ）準備OK';
+    } else {
+      lipsyncReadySummary.textContent = 'パーツ分離（目まばたきのみ）準備OK';
+    }
+  } else if (st.ready_mode === '4step') {
+    lipsyncReadySummary.textContent = st.has_blink
+      ? '4段階リップシンク＋まばたき準備OK'
+      : '4段階リップシンク準備OK';
+  } else if (st.ready_mode === '2step') {
+    lipsyncReadySummary.textContent = st.has_blink
+      ? '2段階リップシンク＋まばたき準備OK'
+      : '2段階リップシンク準備OK';
+  } else if (st.has_close) {
+    lipsyncReadySummary.textContent = 'close.png 作成済み（パーツ切り出し または 2×2 取り込みで準備OK）';
+  } else {
+    lipsyncReadySummary.textContent = '未配置（まず close.png を書き出してください）';
+  }
+
+  const items = [
+    { label: 'close.png', ok: st.has_close },
+    { label: 'mouth_small', ok: st.has_mouth_small },
+    { label: 'mouth_mid', ok: st.has_mouth_mid },
+    { label: 'mouth_open', ok: st.has_mouth_open },
+    { label: 'eye_half', ok: st.has_eye_half },
+    { label: 'eye_close', ok: st.has_eye_close },
+    { label: 'small.png', ok: st.has_small },
+    { label: 'mid.png', ok: st.has_mid },
+    { label: 'open.png', ok: st.has_open },
+  ];
+  lipsyncStatusBadges.innerHTML = items
+    .map(
+      (item) =>
+        `<span class="lipsync-badge ${item.ok ? 'is-present' : ''}">${item.ok ? '✓' : '・'} ${item.label}</span>`
+    )
+    .join('');
+}
+
+async function refreshLipsyncStatus() {
+  try {
+    const status = await invoke('get_lipsync_status');
+    renderLipsyncStatus(status);
+  } catch (err) {
+    console.warn('get_lipsync_status failed:', err);
+    renderLipsyncStatus(null);
+  }
+}
+
+function loadSelectedLipsyncVideo(key) {
+  if (!lipsyncPreviewVideo) return;
+  if (lipsyncActiveBlobUrl) {
+    try {
+      URL.revokeObjectURL(lipsyncActiveBlobUrl);
+    } catch (_) {}
+    lipsyncActiveBlobUrl = null;
+  }
+
+  const dataUrl = lipsyncVideoMap.get(key);
+  if (!dataUrl) {
+    lipsyncPreviewVideo.style.display = 'none';
+    lipsyncPreviewVideo.removeAttribute('src');
+    if (lipsyncPreviewEmpty) lipsyncPreviewEmpty.style.display = 'block';
+    if (lipsyncSeekSlider) {
+      lipsyncSeekSlider.disabled = true;
+      lipsyncSeekSlider.value = '0';
+    }
+    if (lipsyncTimeDisplay) lipsyncTimeDisplay.textContent = '0.0s';
+    return;
+  }
+
+  lipsyncPreviewVideo.src = dataUrl;
+  lipsyncPreviewVideo.style.display = 'block';
+  if (lipsyncPreviewEmpty) lipsyncPreviewEmpty.style.display = 'none';
+  if (btnLipsyncPlayToggle) btnLipsyncPlayToggle.textContent = '▶';
+  lipsyncPreviewVideo.load();
+}
+
+async function loadLipsyncSourceVideos() {
+  if (!lipsyncSourceSelect) return;
+  lipsyncVideoMap.clear();
+  try {
+    const pack = await invoke('get_avatar_video_pack');
+    const baseEntries = [
+      { key: 'idle.mp4', label: '基本: idle.mp4（待機）', dataUrl: pack?.idle },
+      { key: 'waking.mp4', label: '基本: waking.mp4（起動）', dataUrl: pack?.waking },
+      { key: 'working.mp4', label: '基本: working.mp4（作業中）', dataUrl: pack?.working },
+      { key: 'making_something.mp4', label: '基本: making_something.mp4（作成中）', dataUrl: pack?.making_something },
+      { key: 'milestone_level_up.mp4', label: '基本: milestone_level_up.mp4（喜び）', dataUrl: pack?.milestone_level_up },
+    ];
+
+    const options = [];
+    for (const entry of baseEntries) {
+      if (typeof entry.dataUrl === 'string' && entry.dataUrl.startsWith('data:video/')) {
+        lipsyncVideoMap.set(entry.key, entry.dataUrl);
+        options.push({ key: entry.key, label: entry.label });
+      }
+    }
+
+    if (Array.isArray(pack?.plugins)) {
+      for (const p of pack.plugins) {
+        if (p && p.name && typeof p.data_url === 'string' && p.data_url.startsWith('data:video/')) {
+          const key = `plugin/${p.name}`;
+          lipsyncVideoMap.set(key, p.data_url);
+          options.push({ key, label: `プラグイン: ${p.name}` });
+        }
+      }
+    }
+
+    lipsyncSourceSelect.innerHTML = '';
+    if (options.length === 0) {
+      lipsyncSourceSelect.innerHTML = '<option value="">配置済みの動画（.mp4）が見つかりません</option>';
+      loadSelectedLipsyncVideo('');
+      return;
+    }
+
+    for (const opt of options) {
+      const el = document.createElement('option');
+      el.value = opt.key;
+      el.textContent = opt.label;
+      lipsyncSourceSelect.appendChild(el);
+    }
+    loadSelectedLipsyncVideo(options[0].key);
+  } catch (err) {
+    console.warn('Failed to load avatar videos for lipsync exporter:', err);
+    lipsyncSourceSelect.innerHTML = '<option value="">動画一覧の読み込みに失敗しました</option>';
+    loadSelectedLipsyncVideo('');
+  }
+}
+
+if (lipsyncSourceSelect) {
+  lipsyncSourceSelect.addEventListener('change', (e) => {
+    loadSelectedLipsyncVideo(e.target.value);
+  });
+}
+
+if (lipsyncPreviewVideo) {
+  lipsyncPreviewVideo.addEventListener('loadedmetadata', () => {
+    const dur = Number.isFinite(lipsyncPreviewVideo.duration) ? lipsyncPreviewVideo.duration : 0;
+    if (lipsyncSeekSlider) {
+      lipsyncSeekSlider.max = String(Math.max(0.1, dur));
+      lipsyncSeekSlider.value = '0';
+      lipsyncSeekSlider.disabled = dur <= 0;
+    }
+    if (lipsyncTimeDisplay) lipsyncTimeDisplay.textContent = '0.0s';
+    lipsyncPreviewVideo.pause();
+  });
+
+  lipsyncPreviewVideo.addEventListener('timeupdate', () => {
+    const cur = Number.isFinite(lipsyncPreviewVideo.currentTime) ? lipsyncPreviewVideo.currentTime : 0;
+    if (lipsyncSeekSlider && !lipsyncSeekSlider.disabled) {
+      lipsyncSeekSlider.value = String(cur);
+    }
+    if (lipsyncTimeDisplay) lipsyncTimeDisplay.textContent = `${cur.toFixed(1)}s`;
+  });
+
+  lipsyncPreviewVideo.addEventListener('ended', () => {
+    if (btnLipsyncPlayToggle) btnLipsyncPlayToggle.textContent = '▶';
+  });
+}
+
+if (lipsyncSeekSlider) {
+  lipsyncSeekSlider.addEventListener('input', (e) => {
+    const t = parseFloat(e.target.value) || 0;
+    if (lipsyncPreviewVideo) {
+      lipsyncPreviewVideo.pause();
+      lipsyncPreviewVideo.currentTime = t;
+    }
+    if (btnLipsyncPlayToggle) btnLipsyncPlayToggle.textContent = '▶';
+    if (lipsyncTimeDisplay) lipsyncTimeDisplay.textContent = `${t.toFixed(1)}s`;
+  });
+}
+
+if (btnLipsyncPlayToggle) {
+  btnLipsyncPlayToggle.addEventListener('click', () => {
+    if (!lipsyncPreviewVideo || !lipsyncPreviewVideo.src) return;
+    if (lipsyncPreviewVideo.paused) {
+      lipsyncPreviewVideo.play().catch(() => {});
+      btnLipsyncPlayToggle.textContent = '⏸';
+    } else {
+      lipsyncPreviewVideo.pause();
+      btnLipsyncPlayToggle.textContent = '▶';
+    }
+  });
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  document.body.removeChild(ta);
+}
+
+if (btnExportLipsyncClose) {
+  btnExportLipsyncClose.addEventListener('click', async () => {
+    if (!lipsyncPreviewVideo || !lipsyncPreviewVideo.src || lipsyncPreviewVideo.videoWidth <= 0) {
+      showStatus('書き出す動画フレームが読み込まれていません', 'error');
+      return;
+    }
+    try {
+      lipsyncPreviewVideo.pause();
+      if (btnLipsyncPlayToggle) btnLipsyncPlayToggle.textContent = '▶';
+
+      const vw = lipsyncPreviewVideo.videoWidth;
+      const vh = lipsyncPreviewVideo.videoHeight;
+      const edge = Math.min(vw, vh);
+      const sx = Math.floor((vw - edge) / 2);
+      const sy = Math.floor((vh - edge) / 2);
+      const outSize = Math.min(512, edge);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = outSize;
+      canvas.height = outSize;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(lipsyncPreviewVideo, sx, sy, edge, edge, 0, 0, outSize, outSize);
+      const pngDataUrl = canvas.toDataURL('image/png');
+
+      const status = await invoke('save_lipsync_image', {
+        fileName: 'close.png',
+        dataUrl: pngDataUrl,
+      });
+      renderLipsyncStatus(status);
+      loadPartCutoutBaseImage();
+      showStatus('avatars/lipsync/close.png を書き出しました！', 'success', 4000);
+    } catch (err) {
+      console.error('Failed to export lipsync close.png:', err);
+      showStatus(`書き出しエラー: ${err?.message || err}`, 'error', 5000);
+    }
+  });
+}
+
+if (btnCopyLipsyncPrompt) {
+  btnCopyLipsyncPrompt.addEventListener('click', async () => {
+    try {
+      await copyTextToClipboard(LIPSYNC_AI_PROMPT);
+      showStatus('口差分生成用プロンプトをコピーしました！', 'success', 4000);
+    } catch (err) {
+      console.error('Clipboard copy failed:', err);
+      showStatus('プロンプトのコピーに失敗しました', 'error');
+    }
+  });
+}
+
+if (btnImportLipsyncGrid && lipsyncGridFileInput) {
+  btnImportLipsyncGrid.addEventListener('click', () => {
+    lipsyncGridFileInput.value = '';
+    lipsyncGridFileInput.click();
+  });
+
+  lipsyncGridFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+
+    btnImportLipsyncGrid.disabled = true;
+    const origText = btnImportLipsyncGrid.textContent;
+    btnImportLipsyncGrid.textContent = '4分割中...';
+    let objectUrl = null;
+    try {
+      objectUrl = URL.createObjectURL(file);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('画像の読み込みに失敗しました'));
+        el.src = objectUrl;
+      });
+
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      if (iw < 64 || ih < 64) {
+        throw new Error('画像サイズが小さすぎます（2×2 グリッド画像を選択してください）');
+      }
+
+      const cellW = Math.floor(iw / 2);
+      const cellH = Math.floor(ih / 2);
+      const cellEdge = Math.min(cellW, cellH);
+      const outSize = Math.min(512, cellEdge);
+
+      // 左上: close / 右上: small / 左下: mid / 右下: open
+      const targets = [
+        { fileName: 'close.png', col: 0, row: 0 },
+        { fileName: 'small.png', col: 1, row: 0 },
+        { fileName: 'mid.png', col: 0, row: 1 },
+        { fileName: 'open.png', col: 1, row: 1 },
+      ];
+
+      let latestStatus = null;
+      const canvas = document.createElement('canvas');
+      canvas.width = outSize;
+      canvas.height = outSize;
+      const ctx = canvas.getContext('2d');
+
+      for (const t of targets) {
+        const sx = t.col * cellW + Math.floor((cellW - cellEdge) / 2);
+        const sy = t.row * cellH + Math.floor((cellH - cellEdge) / 2);
+        ctx.clearRect(0, 0, outSize, outSize);
+        ctx.drawImage(img, sx, sy, cellEdge, cellEdge, 0, 0, outSize, outSize);
+        const pngDataUrl = canvas.toDataURL('image/png');
+        latestStatus = await invoke('save_lipsync_image', {
+          fileName: t.fileName,
+          dataUrl: pngDataUrl,
+        });
+      }
+
+      renderLipsyncStatus(latestStatus);
+      loadPartCutoutBaseImage();
+      showStatus('2×2 画像を 4 分割して close / small / mid / open.png を保存しました！', 'success', 5000);
+    } catch (err) {
+      console.error('Failed to import 2x2 lipsync grid:', err);
+      showStatus(`2×2 取り込みエラー: ${err?.message || err}`, 'error', 5000);
+    } finally {
+      if (objectUrl) {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch (_) {}
+      }
+      btnImportLipsyncGrid.disabled = false;
+      btnImportLipsyncGrid.textContent = origText;
+    }
+  });
+}
+
+if (btnOpenLipsyncDir) {
+  btnOpenLipsyncDir.addEventListener('click', async () => {
+    try {
+      await invoke('open_avatar_dir', { target: 'lipsync' });
+      await refreshLipsyncStatus();
+      await loadPartCutoutBaseImage();
+    } catch (err) {
+      console.error(err);
+      showStatus('lipsync フォルダを開けませんでした', 'error');
+    }
+  });
+}
+
+// ==========================================
+// 目・口パーツ楕円マスク切り出しツール (Issue #81)
+// ==========================================
+const partTargetSelect = document.getElementById('lipsync-part-target');
+const btnCopyPartPrompt = document.getElementById('btn-copy-part-prompt');
+const btnLoadPartSource = document.getElementById('btn-load-part-source');
+const partFileInput = document.getElementById('lipsync-part-file-input');
+const partCanvas = document.getElementById('lipsync-part-canvas');
+const partCanvasEmpty = document.getElementById('lipsync-part-canvas-empty');
+const btnPartBlinkPreview = document.getElementById('btn-part-blink-preview');
+const togglePartGuide = document.getElementById('toggle-part-guide');
+const partEyeSelectorRow = document.getElementById('part-eye-selector-row');
+const partActiveEllipseRadios = document.querySelectorAll('input[name="part-active-ellipse"]');
+const inputPartMaskRx = document.getElementById('lipsync-mask-rx');
+const inputPartMaskRy = document.getElementById('lipsync-mask-ry');
+const inputPartMaskFeather = document.getElementById('lipsync-mask-feather');
+const partMaskRxVal = document.getElementById('lipsync-mask-rx-val');
+const partMaskRyVal = document.getElementById('lipsync-mask-ry-val');
+const partMaskFeatherVal = document.getElementById('lipsync-mask-feather-val');
+const btnPartNudgeLeft = document.getElementById('btn-part-nudge-left');
+const btnPartNudgeUp = document.getElementById('btn-part-nudge-up');
+const btnPartNudgeDown = document.getElementById('btn-part-nudge-down');
+const btnPartNudgeRight = document.getElementById('btn-part-nudge-right');
+const btnPartNudgeReset = document.getElementById('btn-part-nudge-reset');
+const partOffsetLabel = document.getElementById('lipsync-part-offset-label');
+const btnSaveLipsyncPart = document.getElementById('btn-save-lipsync-part');
+
+const partCutoutState = {
+  baseImg: null,
+  sourceImg: null,
+  sourceObjectUrl: null,
+  target: 'mouth_open.png',
+  ellipses: [{ cx: 0.5, cy: 0.61, rx: 0.11, ry: 0.085 }],
+  activeEllipseIdx: 0,
+  featherPx: 6,
+  offsetX: 0,
+  offsetY: 0,
+  blinkTimer: null,
+  blinkShowBaseOnly: false,
+  dragging: false,
+};
+
+function isEyePartTarget(target) {
+  return target === 'eye_half.png' || target === 'eye_close.png';
+}
+
+function getPartPromptText(target) {
+  const editDescMap = {
+    'mouth_small.png': '口の開き具合だけを「小さく開けた形（い）」に変えてください。口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
+    'mouth_mid.png': '口の開き具合だけを「中くらいに開けた形（え・お）」に変えてください。口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
+    'mouth_open.png': '口の開き具合だけを「大きく開けた形（あ）」に変えてください。口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
+    'eye_half.png': '両目の開き具合だけを「自然な半開き（まばたきの途中・少し眠そうな目）」に変えてください。黒目の位置や視線は変えないでください。',
+    'eye_close.png': '両目の状態だけを「優しく閉じた目（まばたきで閉じた形）」に変えてください。',
+  };
+  const body = editDescMap[target] || editDescMap['mouth_open.png'];
+  const keepNote = isEyePartTarget(target)
+    ? '目元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、口・鼻・輪郭、髪型、服装、背景、画角はすべて元の画像のままにしてください。'
+    : '口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・鼻・輪郭、髪型、服装、背景、画角はすべて元の画像のままにしてください。';
+  return `添付したキャラクター画像を編集して、${body}\n${keepNote}`;
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve) => {
+    if (!src || typeof Image === 'undefined') {
+      resolve(null);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+function getFittedSquareRect(img) {
+  const iw = img.naturalWidth || img.width || 512;
+  const ih = img.naturalHeight || img.height || 512;
+  const edge = Math.min(iw, ih);
+  const sx = Math.floor((iw - edge) / 2);
+  const sy = Math.floor((ih - edge) / 2);
+  return { sx, sy, edge };
+}
+
+function estimateTranslationOffset(target, baseImg, srcImg, outSize) {
+  if (!baseImg || !srcImg || typeof document === 'undefined') {
+    return { offsetX: 0, offsetY: 0 };
+  }
+  try {
+    const sampleSize = 160;
+    const c1 = document.createElement('canvas');
+    const c2 = document.createElement('canvas');
+    c1.width = sampleSize;
+    c1.height = sampleSize;
+    c2.width = sampleSize;
+    c2.height = sampleSize;
+    const ctx1 = c1.getContext('2d');
+    const ctx2 = c2.getContext('2d');
+    if (!ctx1 || !ctx2) return { offsetX: 0, offsetY: 0 };
+
+    // 両画像を close.png 基準の正方形座標へサイズ正規化
+    const r1 = getFittedSquareRect(baseImg);
+    const r2 = getFittedSquareRect(srcImg);
+    ctx1.drawImage(baseImg, r1.sx, r1.sy, r1.edge, r1.edge, 0, 0, sampleSize, sampleSize);
+    ctx2.drawImage(srcImg, r2.sx, r2.sy, r2.edge, r2.edge, 0, 0, sampleSize, sampleSize);
+
+    const d1 = ctx1.getImageData(0, 0, sampleSize, sampleSize).data;
+    const d2 = ctx2.getImageData(0, 0, sampleSize, sampleSize).data;
+
+    // 編集部位に影響されない安定領域で SAD 探索
+    const isEye = isEyePartTarget(target);
+    const xStart = Math.floor(sampleSize * (isEye ? 0.22 : 0.20));
+    const xEnd = Math.floor(sampleSize * (isEye ? 0.78 : 0.80));
+    const yStart = Math.floor(sampleSize * (isEye ? 0.56 : 0.14));
+    const yEnd = Math.floor(sampleSize * (isEye ? 0.86 : 0.50));
+
+    const evalSad = (dx, dy) => {
+      let sum = 0;
+      let count = 0;
+      for (let y = yStart; y < yEnd; y += 2) {
+        const sy = y - dy;
+        if (sy < 0 || sy >= sampleSize) continue;
+        for (let x = xStart; x < xEnd; x += 2) {
+          const sx = x - dx;
+          if (sx < 0 || sx >= sampleSize) continue;
+          const i1 = (y * sampleSize + x) * 4;
+          const i2 = (sy * sampleSize + sx) * 4;
+          sum +=
+            Math.abs(d1[i1] - d2[i2]) +
+            Math.abs(d1[i1 + 1] - d2[i2 + 1]) +
+            Math.abs(d1[i1 + 2] - d2[i2 + 2]);
+          count++;
+        }
+      }
+      return count > 0 ? sum / count : Number.POSITIVE_INFINITY;
+    };
+
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestScore = evalSad(0, 0);
+
+    // 粗探索（±22px @160 = ±70px @512 相当）
+    for (let dy = -22; dy <= 22; dy += 2) {
+      for (let dx = -22; dx <= 22; dx += 2) {
+        const score = evalSad(dx, dy);
+        if (score < bestScore) {
+          bestScore = score;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    // 密探索
+    const coarseDx = bestDx;
+    const coarseDy = bestDy;
+    for (let dy = coarseDy - 2; dy <= coarseDy + 2; dy++) {
+      for (let dx = coarseDx - 2; dx <= coarseDx + 2; dx++) {
+        const score = evalSad(dx, dy);
+        if (score < bestScore) {
+          bestScore = score;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    const scale = outSize / sampleSize;
+    return {
+      offsetX: Math.round(bestDx * scale),
+      offsetY: Math.round(bestDy * scale),
+    };
+  } catch (_) {
+    return { offsetX: 0, offsetY: 0 };
+  }
+}
+
+function estimateDefaultEllipsesForTarget(target, baseImg, srcImg, offsetX = 0, offsetY = 0, outSize = 512) {
+  const isEye = isEyePartTarget(target);
+  const fallback = isEye
+    ? [
+        { cx: 0.41, cy: 0.43, rx: 0.065, ry: 0.042 },
+        { cx: 0.59, cy: 0.43, rx: 0.065, ry: 0.042 },
+      ]
+    : [{ cx: 0.5, cy: 0.61, rx: 0.11, ry: 0.085 }];
+
+  if (!baseImg || !srcImg || typeof document === 'undefined') {
+    return fallback;
+  }
+
+  try {
+    const sampleSize = 160;
+    const c1 = document.createElement('canvas');
+    const c2 = document.createElement('canvas');
+    c1.width = sampleSize;
+    c1.height = sampleSize;
+    c2.width = sampleSize;
+    c2.height = sampleSize;
+    const ctx1 = c1.getContext('2d');
+    const ctx2 = c2.getContext('2d');
+    if (!ctx1 || !ctx2) return fallback;
+
+    const r1 = getFittedSquareRect(baseImg);
+    const r2 = getFittedSquareRect(srcImg);
+    const sampleShiftX = (offsetX * sampleSize) / Math.max(1, outSize);
+    const sampleShiftY = (offsetY * sampleSize) / Math.max(1, outSize);
+    ctx1.drawImage(baseImg, r1.sx, r1.sy, r1.edge, r1.edge, 0, 0, sampleSize, sampleSize);
+    ctx2.drawImage(srcImg, r2.sx, r2.sy, r2.edge, r2.edge, sampleShiftX, sampleShiftY, sampleSize, sampleSize);
+
+    const d1 = ctx1.getImageData(0, 0, sampleSize, sampleSize).data;
+    const d2 = ctx2.getImageData(0, 0, sampleSize, sampleSize).data;
+
+    const scanCentroid = (xMinF, xMaxF, yMinF, yMaxF) => {
+      const x0 = Math.floor(sampleSize * xMinF);
+      const x1 = Math.floor(sampleSize * xMaxF);
+      const y0 = Math.floor(sampleSize * yMinF);
+      const y1 = Math.floor(sampleSize * yMaxF);
+      let sumW = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let minX = x1;
+      let maxX = x0;
+      let minY = y1;
+      let maxY = y0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = (y * sampleSize + x) * 4;
+          const diff =
+            Math.abs(d1[idx] - d2[idx]) +
+            Math.abs(d1[idx + 1] - d2[idx + 1]) +
+            Math.abs(d1[idx + 2] - d2[idx + 2]);
+          if (diff > 72) {
+            const w = diff - 72;
+            sumW += w;
+            sumX += x * w;
+            sumY += y * w;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (sumW < 2000) return null;
+      return {
+        cx: sumX / sumW / sampleSize,
+        cy: sumY / sumW / sampleSize,
+        spanX: Math.max(0.04, (maxX - minX) / sampleSize),
+        spanY: Math.max(0.03, (maxY - minY) / sampleSize),
+      };
+    };
+
+    if (isEye) {
+      const left = scanCentroid(0.22, 0.49, 0.24, 0.58);
+      const right = scanCentroid(0.51, 0.78, 0.24, 0.58);
+      return [
+        left
+          ? {
+              cx: left.cx,
+              cy: left.cy,
+              rx: Math.min(0.105, Math.max(0.05, left.spanX * 0.56)),
+              ry: Math.min(0.075, Math.max(0.032, left.spanY * 0.58)),
+            }
+          : fallback[0],
+        right
+          ? {
+              cx: right.cx,
+              cy: right.cy,
+              rx: Math.min(0.105, Math.max(0.05, right.spanX * 0.56)),
+              ry: Math.min(0.075, Math.max(0.032, right.spanY * 0.58)),
+            }
+          : fallback[1],
+      ];
+    }
+
+    const mouth = scanCentroid(0.32, 0.68, 0.48, 0.80);
+    if (!mouth) return fallback;
+    return [
+      {
+        cx: mouth.cx,
+        cy: mouth.cy,
+        rx: Math.min(0.20, Math.max(0.08, mouth.spanX * 0.78)),
+        ry: Math.min(0.16, Math.max(0.06, mouth.spanY * 0.82)),
+      },
+    ];
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function buildCutoutPartCanvas(outSize, srcImg, ellipses, featherPx, offsetX, offsetY) {
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = outSize;
+  outCanvas.height = outSize;
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx || !srcImg) return outCanvas;
+
+  // 1. 切り出し対象画像（1px補正付き）を描画
+  const r = getFittedSquareRect(srcImg);
+  outCtx.drawImage(srcImg, r.sx, r.sy, r.edge, r.edge, offsetX, offsetY, outSize, outSize);
+
+  // 2. 複数楕円（目は2楕円、口は1楕円）のフェザー合成マスクを作成
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = outSize;
+  maskCanvas.height = outSize;
+  const maskCtx = maskCanvas.getContext('2d');
+  if (!maskCtx) return outCanvas;
+
+  const scaleFactor = outSize / 280;
+  const scaledFeather = Math.max(0, featherPx * scaleFactor);
+
+  maskCtx.clearRect(0, 0, outSize, outSize);
+  maskCtx.globalCompositeOperation = 'source-over';
+  for (const el of ellipses) {
+    const cx = el.cx * outSize;
+    const cy = el.cy * outSize;
+    const rx = Math.max(4, el.rx * outSize);
+    const ry = Math.max(4, el.ry * outSize);
+    const maxR = Math.max(rx, ry);
+    const innerRatio = Math.max(0.05, Math.min(0.99, 1 - scaledFeather / maxR));
+
+    maskCtx.save();
+    maskCtx.translate(cx, cy);
+    maskCtx.scale(rx, ry);
+    const grad = maskCtx.createRadialGradient(0, 0, innerRatio, 0, 0, 1);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    maskCtx.fillStyle = grad;
+    maskCtx.beginPath();
+    maskCtx.arc(0, 0, 1, 0, Math.PI * 2);
+    maskCtx.fill();
+    maskCtx.restore();
+  }
+
+  outCtx.globalCompositeOperation = 'destination-in';
+  outCtx.drawImage(maskCanvas, 0, 0);
+  outCtx.globalCompositeOperation = 'source-over';
+  return outCanvas;
+}
+
+function syncPartControlsFromState() {
+  const isEye = isEyePartTarget(partCutoutState.target);
+  if (partEyeSelectorRow) {
+    partEyeSelectorRow.style.display = isEye ? 'flex' : 'none';
+  }
+  const active = partCutoutState.ellipses[partCutoutState.activeEllipseIdx] || partCutoutState.ellipses[0];
+  if (active) {
+    const rxPct = Math.round(active.rx * 100 * 2) / 2;
+    const ryPct = Math.round(active.ry * 100 * 2) / 2;
+    if (inputPartMaskRx) inputPartMaskRx.value = String(rxPct);
+    if (inputPartMaskRy) inputPartMaskRy.value = String(ryPct);
+    if (partMaskRxVal) partMaskRxVal.textContent = `${rxPct}%`;
+    if (partMaskRyVal) partMaskRyVal.textContent = `${ryPct}%`;
+  }
+  if (inputPartMaskFeather) inputPartMaskFeather.value = String(partCutoutState.featherPx);
+  if (partMaskFeatherVal) partMaskFeatherVal.textContent = `${partCutoutState.featherPx}px`;
+  if (partOffsetLabel) partOffsetLabel.textContent = `${partCutoutState.offsetX}, ${partCutoutState.offsetY}px`;
+  partActiveEllipseRadios.forEach((r) => {
+    r.checked = Number(r.value) === partCutoutState.activeEllipseIdx;
+  });
+  const hasSrc = Boolean(partCutoutState.sourceImg);
+  if (btnSaveLipsyncPart) btnSaveLipsyncPart.disabled = !hasSrc;
+  if (btnPartBlinkPreview) btnPartBlinkPreview.disabled = !(hasSrc && partCutoutState.baseImg);
+}
+
+function renderPartCutoutPreview() {
+  if (!partCanvas) return;
+  const ctx = partCanvas.getContext('2d');
+  if (!ctx) return;
+  const w = partCanvas.width || 280;
+  const h = partCanvas.height || 280;
+  ctx.clearRect(0, 0, w, h);
+
+  const hasAnyImg = Boolean(partCutoutState.baseImg || partCutoutState.sourceImg);
+  if (partCanvasEmpty) {
+    partCanvasEmpty.style.display = partCutoutState.sourceImg ? 'none' : 'block';
+    if (!partCutoutState.sourceImg) {
+      partCanvasEmpty.textContent = '「パーツを切り出す画像を選択する」から画像を読み込んでください';
+    }
+  }
+  if (!hasAnyImg) return;
+
+  if (partCutoutState.baseImg) {
+    const r = getFittedSquareRect(partCutoutState.baseImg);
+    ctx.drawImage(partCutoutState.baseImg, r.sx, r.sy, r.edge, r.edge, 0, 0, w, h);
+  }
+
+  if (partCutoutState.sourceImg && !partCutoutState.blinkShowBaseOnly) {
+    const scaleToPreview = w / getPartExportSize();
+    const partLayer = buildCutoutPartCanvas(
+      w,
+      partCutoutState.sourceImg,
+      partCutoutState.ellipses,
+      partCutoutState.featherPx * (w / 280),
+      partCutoutState.offsetX * scaleToPreview,
+      partCutoutState.offsetY * scaleToPreview
+    );
+    ctx.drawImage(partLayer, 0, 0);
+  }
+
+  if (partCutoutState.sourceImg && (!togglePartGuide || togglePartGuide.checked)) {
+    partCutoutState.ellipses.forEach((el, idx) => {
+      const isSelected = idx === partCutoutState.activeEllipseIdx;
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(el.cx * w, el.cy * h, Math.max(4, el.rx * w), Math.max(4, el.ry * h), 0, 0, Math.PI * 2);
+      ctx.lineWidth = isSelected ? 2 : 1.5;
+      ctx.setLineDash(isSelected ? [] : [4, 3]);
+      ctx.strokeStyle = isSelected ? '#38bdf8' : 'rgba(248, 250, 252, 0.78)';
+      ctx.stroke();
+      ctx.restore();
+    });
+  }
+}
+
+function getPartExportSize() {
+  if (partCutoutState.baseImg) {
+    const r = getFittedSquareRect(partCutoutState.baseImg);
+    return Math.min(512, Math.max(64, r.edge));
+  }
+  if (partCutoutState.sourceImg) {
+    const r = getFittedSquareRect(partCutoutState.sourceImg);
+    return Math.min(512, Math.max(64, r.edge));
+  }
+  return 512;
+}
+
+function stopPartBlinkPreview() {
+  if (partCutoutState.blinkTimer) {
+    clearInterval(partCutoutState.blinkTimer);
+    partCutoutState.blinkTimer = null;
+  }
+  partCutoutState.blinkShowBaseOnly = false;
+  if (btnPartBlinkPreview) {
+    btnPartBlinkPreview.textContent = '👁️ 点滅比較';
+  }
+}
+
+async function loadPartCutoutBaseImage() {
+  try {
+    const pack = await invoke('get_lipsync_pack');
+    if (pack && typeof pack.close === 'string' && pack.close.startsWith('data:image/png')) {
+      partCutoutState.baseImg = await loadImageElement(pack.close);
+    } else {
+      partCutoutState.baseImg = null;
+    }
+  } catch (_) {
+    partCutoutState.baseImg = null;
+  }
+  syncPartControlsFromState();
+  renderPartCutoutPreview();
+}
+
+function resetEllipsesForCurrentTarget(autoAlign = false) {
+  const outSize = getPartExportSize();
+  if (autoAlign && partCutoutState.baseImg && partCutoutState.sourceImg) {
+    const { offsetX, offsetY } = estimateTranslationOffset(
+      partCutoutState.target,
+      partCutoutState.baseImg,
+      partCutoutState.sourceImg,
+      outSize
+    );
+    partCutoutState.offsetX = offsetX;
+    partCutoutState.offsetY = offsetY;
+  }
+  partCutoutState.ellipses = estimateDefaultEllipsesForTarget(
+    partCutoutState.target,
+    partCutoutState.baseImg,
+    partCutoutState.sourceImg,
+    partCutoutState.offsetX,
+    partCutoutState.offsetY,
+    outSize
+  );
+  partCutoutState.activeEllipseIdx = 0;
+  syncPartControlsFromState();
+  renderPartCutoutPreview();
+}
+
+if (partTargetSelect) {
+  partTargetSelect.addEventListener('change', () => {
+    partCutoutState.target = partTargetSelect.value;
+    resetEllipsesForCurrentTarget(Boolean(partCutoutState.sourceImg));
+  });
+}
+
+if (btnCopyPartPrompt) {
+  btnCopyPartPrompt.addEventListener('click', async () => {
+    try {
+      const target = partTargetSelect ? partTargetSelect.value : partCutoutState.target;
+      await copyTextToClipboard(getPartPromptText(target));
+      showStatus(`${target} 用の生成プロンプトをコピーしました！`, 'success', 4000);
+    } catch (err) {
+      console.error('Clipboard copy failed:', err);
+      showStatus('プロンプトのコピーに失敗しました', 'error');
+    }
+  });
+}
+
+if (btnLoadPartSource && partFileInput) {
+  btnLoadPartSource.addEventListener('click', () => {
+    partFileInput.value = '';
+    partFileInput.click();
+  });
+
+  partFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    stopPartBlinkPreview();
+    if (partCutoutState.sourceObjectUrl) {
+      try {
+        URL.revokeObjectURL(partCutoutState.sourceObjectUrl);
+      } catch (_) {}
+      partCutoutState.sourceObjectUrl = null;
+    }
+    const objUrl = URL.createObjectURL(file);
+    const img = await loadImageElement(objUrl);
+    if (!img) {
+      try {
+        URL.revokeObjectURL(objUrl);
+      } catch (_) {}
+      showStatus('差分画像の読み込みに失敗しました', 'error');
+      return;
+    }
+    partCutoutState.sourceObjectUrl = objUrl;
+    partCutoutState.sourceImg = img;
+    partCutoutState.offsetX = 0;
+    partCutoutState.offsetY = 0;
+    resetEllipsesForCurrentTarget(true);
+    const alignNote =
+      partCutoutState.offsetX !== 0 || partCutoutState.offsetY !== 0
+        ? `（自動位置合わせ: ${partCutoutState.offsetX}, ${partCutoutState.offsetY}px）`
+        : '';
+    showStatus(`差分画像を読み込みました${alignNote}。楕円の位置や大きさを確認して保存してください。`, 'success', 4500);
+  });
+}
+
+partActiveEllipseRadios.forEach((r) => {
+  r.addEventListener('change', () => {
+    if (r.checked) {
+      partCutoutState.activeEllipseIdx = Math.min(partCutoutState.ellipses.length - 1, Number(r.value) || 0);
+      syncPartControlsFromState();
+      renderPartCutoutPreview();
+    }
+  });
+});
+
+if (inputPartMaskRx) {
+  inputPartMaskRx.addEventListener('input', () => {
+    const el = partCutoutState.ellipses[partCutoutState.activeEllipseIdx];
+    if (!el) return;
+    el.rx = (parseFloat(inputPartMaskRx.value) || 10) / 100;
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+}
+
+if (inputPartMaskRy) {
+  inputPartMaskRy.addEventListener('input', () => {
+    const el = partCutoutState.ellipses[partCutoutState.activeEllipseIdx];
+    if (!el) return;
+    el.ry = (parseFloat(inputPartMaskRy.value) || 8) / 100;
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+}
+
+if (inputPartMaskFeather) {
+  inputPartMaskFeather.addEventListener('input', () => {
+    partCutoutState.featherPx = parseInt(inputPartMaskFeather.value, 10) || 0;
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+}
+
+const bindPartNudge = (btn, dx, dy, reset = false) => {
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    if (reset) {
+      partCutoutState.offsetX = 0;
+      partCutoutState.offsetY = 0;
+    } else {
+      partCutoutState.offsetX += dx;
+      partCutoutState.offsetY += dy;
+    }
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+};
+bindPartNudge(btnPartNudgeLeft, -1, 0);
+bindPartNudge(btnPartNudgeRight, 1, 0);
+bindPartNudge(btnPartNudgeUp, 0, -1);
+bindPartNudge(btnPartNudgeDown, 0, 1);
+bindPartNudge(btnPartNudgeReset, 0, 0, true);
+
+if (togglePartGuide) {
+  togglePartGuide.addEventListener('change', () => {
+    renderPartCutoutPreview();
+  });
+}
+
+if (btnPartBlinkPreview) {
+  btnPartBlinkPreview.addEventListener('click', () => {
+    if (partCutoutState.blinkTimer) {
+      stopPartBlinkPreview();
+      renderPartCutoutPreview();
+      return;
+    }
+    partCutoutState.blinkShowBaseOnly = false;
+    btnPartBlinkPreview.textContent = '⏹️ 比較停止';
+    partCutoutState.blinkTimer = setInterval(() => {
+      partCutoutState.blinkShowBaseOnly = !partCutoutState.blinkShowBaseOnly;
+      renderPartCutoutPreview();
+    }, 450);
+  });
+}
+
+if (partCanvas) {
+  const getNormPoint = (evt) => {
+    const rect = partCanvas.getBoundingClientRect();
+    const nx = Math.max(0.02, Math.min(0.98, (evt.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0.02, Math.min(0.98, (evt.clientY - rect.top) / Math.max(1, rect.height)));
+    return { nx, ny };
+  };
+
+  partCanvas.addEventListener('pointerdown', (evt) => {
+    if (!partCutoutState.sourceImg || partCutoutState.ellipses.length === 0) return;
+    const { nx, ny } = getNormPoint(evt);
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    partCutoutState.ellipses.forEach((el, idx) => {
+      const dist = Math.hypot(el.cx - nx, el.cy - ny);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    });
+    partCutoutState.activeEllipseIdx = bestIdx;
+    partCutoutState.dragging = true;
+    if (typeof partCanvas.setPointerCapture === 'function') {
+      try {
+        partCanvas.setPointerCapture(evt.pointerId);
+      } catch (_) {}
+    }
+    partCutoutState.ellipses[bestIdx].cx = nx;
+    partCutoutState.ellipses[bestIdx].cy = ny;
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+
+  partCanvas.addEventListener('pointermove', (evt) => {
+    if (!partCutoutState.dragging) return;
+    const active = partCutoutState.ellipses[partCutoutState.activeEllipseIdx];
+    if (!active) return;
+    const { nx, ny } = getNormPoint(evt);
+    active.cx = nx;
+    active.cy = ny;
+    renderPartCutoutPreview();
+  });
+
+  const endDrag = () => {
+    partCutoutState.dragging = false;
+  };
+  partCanvas.addEventListener('pointerup', endDrag);
+  partCanvas.addEventListener('pointercancel', endDrag);
+}
+
+if (btnSaveLipsyncPart) {
+  btnSaveLipsyncPart.addEventListener('click', async () => {
+    if (!partCutoutState.sourceImg) {
+      showStatus('先にパーツを切り出す画像を選択してください', 'error');
+      return;
+    }
+    btnSaveLipsyncPart.disabled = true;
+    const origText = btnSaveLipsyncPart.textContent;
+    btnSaveLipsyncPart.textContent = '切り出し中...';
+    try {
+      const outSize = getPartExportSize();
+      const outCanvas = buildCutoutPartCanvas(
+        outSize,
+        partCutoutState.sourceImg,
+        partCutoutState.ellipses,
+        partCutoutState.featherPx,
+        partCutoutState.offsetX,
+        partCutoutState.offsetY
+      );
+      const dataUrl = outCanvas.toDataURL('image/png');
+      const targetName = partTargetSelect ? partTargetSelect.value : partCutoutState.target;
+      const status = await invoke('save_lipsync_image', {
+        fileName: targetName,
+        dataUrl,
+      });
+      renderLipsyncStatus(status);
+      showStatus(`avatars/lipsync/${targetName} を切り出して保存しました！`, 'success', 5000);
+    } catch (err) {
+      console.error('Failed to save lipsync cutout part:', err);
+      showStatus(`パーツ保存エラー: ${err?.message || err}`, 'error', 5000);
+    } finally {
+      btnSaveLipsyncPart.disabled = !partCutoutState.sourceImg;
+      btnSaveLipsyncPart.textContent = origText;
+    }
+  });
+}
+
 // デフォルト設定にリセット
 btnResetDefaults.addEventListener('click', () => {
   if (!confirm('タイマー設定とセリフ設定を初期状態にリセットしますか？')) return;
@@ -902,4 +2021,9 @@ btnCancel.addEventListener('click', async () => {
 });
 
 // 初期ロード
-document.addEventListener('DOMContentLoaded', loadConfigs);
+document.addEventListener('DOMContentLoaded', () => {
+  loadConfigs();
+  loadLipsyncSourceVideos();
+  refreshLipsyncStatus();
+  loadPartCutoutBaseImage();
+});

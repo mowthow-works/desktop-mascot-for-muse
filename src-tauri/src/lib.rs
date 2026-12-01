@@ -614,6 +614,91 @@ fn spawn_open_external_url(app: &AppHandle, event_name: &str, url_str: &str) {
     });
 }
 
+const SESSION_DEFAULT_WIDTH: f64 = 1024.0;
+const SESSION_DEFAULT_HEIGHT: f64 = 768.0;
+const SESSION_MIN_WIDTH: f64 = 480.0;
+const SESSION_MIN_HEIGHT: f64 = 420.0;
+
+fn clamp_session_logical_size(
+    desired_w: f64,
+    desired_h: f64,
+    monitor_phys_w: u32,
+    monitor_phys_h: u32,
+    monitor_scale: f64,
+) -> (f64, f64) {
+    let scale = if monitor_scale.is_finite() && monitor_scale > 0.0 {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let mon_logical_w = ((monitor_phys_w as f64) / scale).max(320.0);
+    let mon_logical_h = ((monitor_phys_h as f64) / scale).max(320.0);
+
+    let max_w = (mon_logical_w * 0.90).min(mon_logical_w).max(320.0);
+    let max_h = (mon_logical_h * 0.85).min(mon_logical_h).max(320.0);
+    let min_w = SESSION_MIN_WIDTH.min(max_w);
+    let min_h = SESSION_MIN_HEIGHT.min(max_h);
+
+    let w = if desired_w.is_finite() && desired_w > 0.0 {
+        desired_w
+    } else {
+        SESSION_DEFAULT_WIDTH
+    };
+    let h = if desired_h.is_finite() && desired_h > 0.0 {
+        desired_h
+    } else {
+        SESSION_DEFAULT_HEIGHT
+    };
+
+    (w.clamp(min_w, max_w).round(), h.clamp(min_h, max_h).round())
+}
+
+fn apply_session_window_bounds(session: &WebviewWindow, config: &GadgetConfig) {
+    let (desired_w, desired_h) = config
+        .session_size
+        .unwrap_or((SESSION_DEFAULT_WIDTH, SESSION_DEFAULT_HEIGHT));
+
+    let target_monitor = config
+        .session_pos
+        .and_then(|(px, py)| get_nearest_monitor(session, px, py))
+        .or_else(|| session.primary_monitor().ok().flatten())
+        .or_else(|| session.current_monitor().ok().flatten());
+
+    let Some(monitor) = target_monitor else {
+        let _ = session.set_size(LogicalSize::new(
+            desired_w.clamp(SESSION_MIN_WIDTH, 1600.0),
+            desired_h.clamp(SESSION_MIN_HEIGHT, 1000.0),
+        ));
+        return;
+    };
+
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let mon_scale = monitor.scale_factor();
+    let (clamped_w, clamped_h) = clamp_session_logical_size(
+        desired_w,
+        desired_h,
+        mon_size.width,
+        mon_size.height,
+        mon_scale,
+    );
+    let phys_w = (clamped_w * mon_scale).round().max(320.0) as u32;
+    let phys_h = (clamped_h * mon_scale).round().max(320.0) as u32;
+    let target_phys_size = tauri::PhysicalSize::new(phys_w, phys_h);
+
+    // 1. 先に配置先モニタへ移動（初回はモニタ中央へ配置）
+    if let Some(pos) = config.session_pos {
+        clamp_window_to_monitor(session, Some(pos), Some(target_phys_size));
+    } else {
+        let cx = mon_pos.x + ((mon_size.width as i32 - phys_w as i32) / 2).max(12);
+        let cy = mon_pos.y + ((mon_size.height as i32 - phys_h as i32 - 36) / 2).max(12);
+        clamp_window_to_monitor(session, Some((cx, cy)), Some(target_phys_size));
+    }
+
+    // 2. 配置先モニタ確定後に物理サイズを明示適用し、異種DPI間のサイズ膨張を防ぐ (Issue #78)
+    let _ = session.set_size(target_phys_size);
+}
+
 fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("session") {
         return Ok(win);
@@ -691,10 +776,8 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
     let _ = window.set_icon(tauri::include_image!("icons/128x128.png"));
 
-    // 保存済みの座標があれば復元（モニタ外はみ出し防止クランプ）
-    if let Some(pos) = config.session_pos {
-        clamp_window_to_monitor(&window, Some(pos), None);
-    }
+    // 配置先モニタ基準でサイズ・座標を安全に復元（初回は中央配置、異種DPI膨張防止）(Issue #78)
+    apply_session_window_bounds(&window, &config);
 
     // セッション画面のフォーカス・表示状態とマスコットを完全同期
     // 「Session画面が表にいないときはマスコット表示、Session画面が表にいるときはマスコット非表示」
@@ -717,7 +800,10 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
                 }
                 tauri::async_runtime::spawn(async move {
                     if let Some(s) = h.get_webview_window("session") {
-                        if !s.is_minimized().unwrap_or(false) && s.is_visible().unwrap_or(false) {
+                        if !s.is_minimized().unwrap_or(false)
+                            && !s.is_maximized().unwrap_or(false)
+                            && s.is_visible().unwrap_or(false)
+                        {
                             schedule_debounced_config_update(&h, |config| {
                                 config.session_pos = Some((x, y));
                             });
@@ -738,7 +824,10 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
                     let h_raw = size.height;
                     tauri::async_runtime::spawn(async move {
                         if let Some(s) = h.get_webview_window("session") {
-                            if !s.is_minimized().unwrap_or(false) && s.is_visible().unwrap_or(false) {
+                            if !s.is_minimized().unwrap_or(false)
+                                && !s.is_maximized().unwrap_or(false)
+                                && s.is_visible().unwrap_or(false)
+                            {
                                 let scale = s.scale_factor().unwrap_or(1.0);
                                 let w = w_raw as f64 / scale;
                                 let h_val = h_raw as f64 / scale;
@@ -1339,6 +1428,8 @@ fn open_avatar_dir(app: AppHandle, target: String) -> Result<bool, String> {
     let base_dir = get_writable_avatar_dir(&app);
     let dir_to_open = if target == "plugin" {
         base_dir.join("plugin")
+    } else if target == "lipsync" {
+        base_dir.join("lipsync")
     } else {
         base_dir
     };
@@ -1355,6 +1446,237 @@ fn open_avatar_dir(app: AppHandle, target: String) -> Result<bool, String> {
     }
 
     Ok(true)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LipsyncStatus {
+    pub has_close: bool,
+    pub has_small: bool,
+    pub has_mid: bool,
+    pub has_open: bool,
+    pub has_blink: bool,
+    pub has_eye_half: bool,
+    pub has_eye_close: bool,
+    pub has_mouth_small: bool,
+    pub has_mouth_mid: bool,
+    pub has_mouth_open: bool,
+    pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
+}
+
+fn validate_lipsync_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Filename is empty".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err("Invalid filename path characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".png") || lower.len() <= 4 {
+        return Err("Filename must end with .png".to_string());
+    }
+    let stem = &lower[..lower.len() - 4];
+    if !stem
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Filename contains unsupported characters".to_string());
+    }
+    Ok(lower)
+}
+
+fn decode_png_data_url(data_url: &str) -> Result<Vec<u8>, String> {
+    const PREFIX: &str = "data:image/png;base64,";
+    let trimmed = data_url.trim();
+    let b64 = trimmed
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| "Data URL must start with data:image/png;base64,".to_string())?;
+    let bytes = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Failed to decode base64 PNG: {}", e))?;
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("Decoded payload is not a valid PNG image".to_string());
+    }
+    Ok(bytes)
+}
+
+fn determine_lipsync_ready_mode(
+    has_close: bool,
+    has_small: bool,
+    has_mid: bool,
+    has_open: bool,
+    has_mouth_small: bool,
+    has_mouth_mid: bool,
+    has_mouth_open: bool,
+    has_eye_half: bool,
+    has_eye_close: bool,
+) -> String {
+    let has_mouth_parts = has_mouth_open || has_mouth_mid || has_mouth_small;
+    let has_eye_parts = has_eye_close || has_eye_half;
+    if has_close && (has_mouth_parts || has_eye_parts) {
+        "parts".to_string()
+    } else if has_close && has_small && has_mid && has_open {
+        "4step".to_string()
+    } else if has_close && has_open {
+        "2step".to_string()
+    } else {
+        "incomplete".to_string()
+    }
+}
+
+fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
+    let exists_any = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
+    let has_close = exists_any(&["close.png", "speak_close.png"]);
+    let has_small = exists_any(&["small.png", "speak_small.png"]);
+    let has_mid = exists_any(&["mid.png", "speak_mid.png"]);
+    let has_open = exists_any(&["open.png", "speak_open.png"]);
+    let has_blink = exists_any(&["blink.png"]);
+    let has_eye_half = exists_any(&["eye_half.png"]);
+    let has_eye_close = exists_any(&["eye_close.png"]);
+    let has_mouth_small = exists_any(&["mouth_small.png"]);
+    let has_mouth_mid = exists_any(&["mouth_mid.png", "mouth_half.png"]);
+    let has_mouth_open = exists_any(&["mouth_open.png"]);
+
+    let ready_mode = determine_lipsync_ready_mode(
+        has_close,
+        has_small,
+        has_mid,
+        has_open,
+        has_mouth_small,
+        has_mouth_mid,
+        has_mouth_open,
+        has_eye_half,
+        has_eye_close,
+    );
+
+    LipsyncStatus {
+        has_close,
+        has_small,
+        has_mid,
+        has_open,
+        has_blink,
+        has_eye_half,
+        has_eye_close,
+        has_mouth_small,
+        has_mouth_mid,
+        has_mouth_open,
+        ready_mode,
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LipsyncPack {
+    pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
+    pub close: Option<String>,
+    pub small: Option<String>,
+    pub mid: Option<String>,
+    pub open: Option<String>,
+    pub blink: Option<String>,
+    pub eye_half: Option<String>,
+    pub eye_close: Option<String>,
+    pub mouth_small: Option<String>,
+    pub mouth_mid: Option<String>,
+    pub mouth_open: Option<String>,
+}
+
+fn load_lipsync_png_data_url(dir: &std::path::Path, candidates: &[&str]) -> Option<String> {
+    for name in candidates {
+        let path = dir.join(name);
+        if path.is_file() {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                    return Some(format!(
+                        "data:image/png;base64,{}",
+                        BASE64_STANDARD.encode(&bytes)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
+    let close = load_lipsync_png_data_url(dir, &["close.png", "speak_close.png"]);
+    let small = load_lipsync_png_data_url(dir, &["small.png", "speak_small.png"]);
+    let mid = load_lipsync_png_data_url(dir, &["mid.png", "speak_mid.png"]);
+    let open = load_lipsync_png_data_url(dir, &["open.png", "speak_open.png"]);
+    let blink = load_lipsync_png_data_url(dir, &["blink.png"]);
+    let eye_half = load_lipsync_png_data_url(dir, &["eye_half.png"]);
+    let eye_close = load_lipsync_png_data_url(dir, &["eye_close.png"]);
+    let mouth_small = load_lipsync_png_data_url(dir, &["mouth_small.png"]);
+    let mouth_mid = load_lipsync_png_data_url(dir, &["mouth_mid.png", "mouth_half.png"]);
+    let mouth_open = load_lipsync_png_data_url(dir, &["mouth_open.png"]);
+
+    let ready_mode = determine_lipsync_ready_mode(
+        close.is_some(),
+        small.is_some(),
+        mid.is_some(),
+        open.is_some(),
+        mouth_small.is_some(),
+        mouth_mid.is_some(),
+        mouth_open.is_some(),
+        eye_half.is_some(),
+        eye_close.is_some(),
+    );
+
+    LipsyncPack {
+        ready_mode,
+        close,
+        small,
+        mid,
+        open,
+        blink,
+        eye_half,
+        eye_close,
+        mouth_small,
+        mouth_mid,
+        mouth_open,
+    }
+}
+
+#[tauri::command]
+fn get_lipsync_pack(app: AppHandle) -> Result<LipsyncPack, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    Ok(load_lipsync_pack_from_dir(&dir))
+}
+
+#[tauri::command]
+fn get_lipsync_status(app: AppHandle) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    Ok(inspect_lipsync_dir(&dir))
+}
+
+#[tauri::command]
+fn save_lipsync_image(
+    app: AppHandle,
+    file_name: String,
+    data_url: String,
+) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let valid_name = validate_lipsync_filename(&file_name)?;
+    let png_bytes = decode_png_data_url(&data_url)?;
+
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create lipsync dir: {}", e))?;
+
+    let target_path = dir.join(&valid_name);
+    let tmp_path = dir.join(format!("{}.tmp", valid_name));
+    fs::write(&tmp_path, &png_bytes)
+        .map_err(|e| format!("Failed to write temp PNG file: {}", e))?;
+    if target_path.exists() {
+        let _ = fs::remove_file(&target_path);
+    }
+    fs::rename(&tmp_path, &target_path)
+        .map_err(|e| format!("Failed to finalize PNG file: {}", e))?;
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("settings-updated", ());
+    }
+
+    Ok(inspect_lipsync_dir(&dir))
 }
 
 #[tauri::command]
@@ -2247,6 +2569,11 @@ async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
     }
 
     let _ = session.eval("window.__MUSE_SESSION_VISIBLE__ = true;");
+    // 表示直前に配置先モニタ基準でサイズ・位置を再適用（非表示中の異種DPI膨張対策）(Issue #78)
+    if !session.is_maximized().unwrap_or(false) {
+        let cfg = load_config_internal(&app);
+        apply_session_window_bounds(&session, &cfg);
+    }
     let _ = session.show();
     let _ = session.unminimize();
     let _ = session.set_focus();
@@ -2264,7 +2591,10 @@ async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
 #[tauri::command]
 async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
     if let Some(session) = app.get_webview_window("session") {
-        if !session.is_minimized().unwrap_or(false) && session.is_visible().unwrap_or(false) {
+        if !session.is_minimized().unwrap_or(false)
+            && !session.is_maximized().unwrap_or(false)
+            && session.is_visible().unwrap_or(false)
+        {
             let pos_opt = session
                 .outer_position()
                 .ok()
@@ -3515,7 +3845,10 @@ pub fn run() {
             handle_update_notification_action,
             open_release_page,
             set_update_notify_enabled,
-            synthesize_tts_audio
+            synthesize_tts_audio,
+            get_lipsync_status,
+            get_lipsync_pack,
+            save_lipsync_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4159,5 +4492,119 @@ mod tests {
         assert_eq!(detect_audio_mime_type(b"fLaC\x00\x00"), "audio/flac");
         assert_eq!(detect_audio_mime_type(b"ID3\x03\x00"), "audio/mpeg");
         assert_eq!(detect_audio_mime_type(&[0xFF, 0xFB, 0x90, 0x00]), "audio/mpeg");
+    }
+
+    #[test]
+    fn test_clamp_session_logical_size() {
+        // 4K (3840x2160 @ 150% = 論理 2560x1440): デフォルト 1024x768 はそのまま維持
+        assert_eq!(
+            clamp_session_logical_size(1024.0, 768.0, 3840, 2160, 1.5),
+            (1024.0, 768.0)
+        );
+        // フルHD (1920x1080 @ 150% = 論理 1280x720): 高さ 768 は作業領域上限 (612) へクランプ
+        assert_eq!(
+            clamp_session_logical_size(1024.0, 768.0, 1920, 1080, 1.5),
+            (1024.0, 612.0)
+        );
+        // 2K (1920x1080 @ 100%) に 4K 時代の巨大サイズ (2600x1600) が来ても 90%/85% 以内へクランプ
+        assert_eq!(
+            clamp_session_logical_size(2600.0, 1600.0, 1920, 1080, 1.0),
+            (1728.0, 918.0)
+        );
+        // 極端に小さい値・NaN・不正スケールでも安全範囲へ収まる
+        assert_eq!(
+            clamp_session_logical_size(100.0, 100.0, 1920, 1080, 1.0),
+            (480.0, 420.0)
+        );
+        assert_eq!(
+            clamp_session_logical_size(f64::NAN, f64::INFINITY, 1920, 1080, 0.0),
+            (1024.0, 768.0)
+        );
+    }
+
+    #[test]
+    fn test_lipsync_filename_png_decode_and_dir_inspect() {
+        assert_eq!(validate_lipsync_filename("close.png").unwrap(), "close.png");
+        assert_eq!(validate_lipsync_filename("  Speak_Open.PNG ").unwrap(), "speak_open.png");
+        assert!(validate_lipsync_filename("../evil.png").is_err());
+        assert!(validate_lipsync_filename("sub/close.png").is_err());
+        assert!(validate_lipsync_filename("close.jpg").is_err());
+        assert!(validate_lipsync_filename("").is_err());
+
+        // 1x1 最小 PNG マジックバイト検証
+        let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let valid_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(fake_png));
+        assert_eq!(decode_png_data_url(&valid_url).unwrap(), fake_png);
+        assert!(decode_png_data_url("data:image/jpeg;base64,AAAA").is_err());
+        assert!(decode_png_data_url("data:image/png;base64,AAAA").is_err());
+
+        // inspect_lipsync_dir: incomplete -> 2step -> 4step + blink
+        let tmp_dir = std::env::temp_dir().join(format!("muse_lipsync_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let st0 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st0.ready_mode, "incomplete");
+        assert!(!st0.has_close);
+
+        fs::write(tmp_dir.join("close.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("speak_open.png"), fake_png).unwrap();
+        let st2 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st2.ready_mode, "2step");
+        assert!(st2.has_close && st2.has_open && !st2.has_blink);
+
+        fs::write(tmp_dir.join("small.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("mid.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("blink.png"), fake_png).unwrap();
+        let st4 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st4.ready_mode, "4step");
+        assert!(st4.has_close && st4.has_small && st4.has_mid && st4.has_open && st4.has_blink);
+
+        let pack = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack.ready_mode, "4step");
+        assert!(pack.close.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.small.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.open.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.blink.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.mouth_open.is_none());
+
+        // parts モード（目・口透過パーツ配置時は 4step より優先）
+        fs::write(tmp_dir.join("mouth_open.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("mouth_half.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("eye_half.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("eye_close.png"), fake_png).unwrap();
+        let st_parts = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st_parts.ready_mode, "parts");
+        assert!(st_parts.has_eye_half && st_parts.has_eye_close);
+        assert!(!st_parts.has_mouth_small && st_parts.has_mouth_mid && st_parts.has_mouth_open);
+
+        let pack_parts = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack_parts.ready_mode, "parts");
+        assert!(pack_parts.eye_half.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.eye_close.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_open.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_small.is_none());
+
+        // 目パーツのみ（口パーツなし）でも parts モードになること
+        let eye_only_dir = tmp_dir.join("eye_only");
+        fs::create_dir_all(&eye_only_dir).unwrap();
+        fs::write(eye_only_dir.join("close.png"), fake_png).unwrap();
+        fs::write(eye_only_dir.join("eye_close.png"), fake_png).unwrap();
+        let st_eye_only = inspect_lipsync_dir(&eye_only_dir);
+        assert_eq!(st_eye_only.ready_mode, "parts");
+        assert!(st_eye_only.has_eye_close && !st_eye_only.has_mouth_open);
+
+        // 口パーツのみ（目パーツなし）でも parts モードになること
+        let mouth_only_dir = tmp_dir.join("mouth_only");
+        fs::create_dir_all(&mouth_only_dir).unwrap();
+        fs::write(mouth_only_dir.join("close.png"), fake_png).unwrap();
+        fs::write(mouth_only_dir.join("mouth_open.png"), fake_png).unwrap();
+        let st_mouth_only = inspect_lipsync_dir(&mouth_only_dir);
+        assert_eq!(st_mouth_only.ready_mode, "parts");
+        assert!(!st_mouth_only.has_eye_close && st_mouth_only.has_mouth_open);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

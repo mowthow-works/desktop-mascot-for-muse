@@ -1,6 +1,6 @@
 # Desktop Mascot for Muse
 
-[![Release](https://img.shields.io/badge/version-v1.2.0-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
+[![Release](https://img.shields.io/badge/version-v1.2.1-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -167,6 +167,7 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 - **文単位チャンク分割＋先読み再生**：句点・感嘆符・疑問符・改行で文単位に分割し、1 文目の再生中に裏で次の 1 文だけを先読み合成（同時リクエスト最大 1 本）することで、ローカル GPU への負荷を抑えつつ喋り始めの待ち時間を短縮します。
 - **読み上げ状態の可視化＆クリック停止**：吹き出し上部に波形アイコン付きで `準備中…` / `再生中` / `対象外` / `TTS未接続` / `TTSタイムアウト` を控えめに表示します。`準備中…` または `再生中` をクリックすると、吹き出しを残したまま音声だけを停止できます。
 - **自動非表示の延長**：音声の生成中・再生中に吹き出しの表示時間が満了した場合は、読み上げ完了（＋1.5 秒の余韻）まで吹き出しを保持してから自動で閉じます。
+- **PNGTuber 方式のリップシンク＆目・口パーツ分離再生（任意）**：設定画面（「📁 フォルダ・データ管理」タブ）で基準画像と目・口パーツ（楕円マスクで透過切り出し）を用意すると、TTS 音声再生中だけリアルタイム音量解析に連動した口パクと 3 段階まばたきを行います（未配置時は従来どおり `.mp4` 動画のまま動作）。作り方は **[リップシンク画像の作り方ガイド](docs/LIPSYNC_GUIDE.md)** を参照してください。
 - **読み上げ除外ルール**：コードブロック（```` ```...``` ````）・URL・Markdown 記号は読み上げ前に自動除去し、整形後 1,000 文字を超える長文・送信中ステータス・アップデート通知は対象外とします。
 
 ### 独自 TTS サーバーを接続する場合の API 仕様
@@ -190,6 +191,7 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 | :--- | :--- |
 | **README.md**（本書） | 本アプリの概要・クイックスタート・基本操作 |
 | **[カスタマイズガイド](docs/CUSTOMIZE.md)** | 利用者向けリファレンス（アバター動画の準備・配置手順、設定項目、トレイメニュー詳細） |
+| **[リップシンク画像の作り方ガイド](docs/LIPSYNC_GUIDE.md)** | TTS 連動リップシンク用素材（基準画像・目・口透過パーツ）の作成・切り出し手順 |
 | **[機能仕様書](docs/SPEC.md)** | **実装の正（Single Source of Truth）**。セリフ選択抽選仕様、Title Bridge プロトコル、動作詳細仕様 |
 | **[初期設計書](DESIGN.md)** | 初期構想・設計意図のアーカイブ（現行仕様は機能仕様書が優先） |
 

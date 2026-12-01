@@ -756,4 +756,44 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     expect(res.remaining_percent).toBe(99);
     expect(window.__MUSE_LAST_LIMIT_TRACE__).not.toContain('dialog_open_fallback');
   });
+
+  it('getAvatarState (Issue #77): サイドバーの履歴スレッドタイトルや離れた位置の要素をステータス誤抽出せず、アバター直下の正規ステータスのみ抽出する', async () => {
+    document.body.innerHTML = `
+      <aside>
+        <div class="sidebar-avatar-box">
+          <video data-hatch-media-owner="avatar-layer" src=""></video>
+          <div>ラッキー</div>
+        </div>
+        <nav>
+          <ul>
+            <li role="listitem"><a href="/thread/1"><span>M5Stack エミュレータ作成の冒険</span></a></li>
+            <li role="listitem"><a href="/thread/2"><span>エラー調査と確認メモ</span></a></li>
+          </ul>
+        </nav>
+        <div class="far-away-status">コードを作成中</div>
+      </aside>
+    `;
+
+    // 1. サイドバー履歴に「作成」「調査」「確認」が入っていても誤抽出せず idle のまま
+    const resIdle = await window.__MUSE_BRIDGE__.getAvatarState();
+    expect(resIdle.state).toBe('idle');
+    expect(resIdle.statusText).toBe('');
+
+    // 2. 幾何学的位置が離れている要素（アバター下端から 300px 離れた場所）は除外し、アバター直下のみ抽出する
+    const video = document.querySelector('video');
+    const farEl = document.querySelector('.far-away-status');
+    const avatarBox = document.querySelector('.sidebar-avatar-box');
+    const realStatus = document.createElement('span');
+    realStatus.className = 'real-status';
+    realStatus.textContent = '作業中';
+    avatarBox.appendChild(realStatus);
+
+    video.getBoundingClientRect = () => ({ left: 20, top: 20, right: 140, bottom: 140, width: 120, height: 120 });
+    farEl.getBoundingClientRect = () => ({ left: 20, top: 450, right: 140, bottom: 470, width: 120, height: 20 });
+    realStatus.getBoundingClientRect = () => ({ left: 40, top: 150, right: 120, bottom: 170, width: 80, height: 20 });
+
+    const resWorking = await window.__MUSE_BRIDGE__.getAvatarState();
+    expect(resWorking.state).toBe('working');
+    expect(resWorking.statusText).toBe('作業中');
+  });
 });

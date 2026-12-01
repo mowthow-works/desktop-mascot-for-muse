@@ -472,4 +472,71 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(testTtsCall.args.endpointUrl).toBe('http://127.0.0.1:18080/tts');
     expect(testTtsCall.args.timeoutSec).toBe(20);
   });
+
+  test('Issue #79: 設定画面のフォルダ・データ管理タブでリップシンク基準画像UIが表示され、元動画選択・プロンプトコピー・フォルダ操作が機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+    await expect(page.locator('#tab-folders')).toBeVisible();
+    await expect(page.locator('#lipsync-source-video')).toBeVisible();
+    await expect(page.locator('#btn-export-lipsync-close')).toBeVisible();
+
+    // 旧方式(2x2)は初期折りたたみ状態であり、展開すると操作できること
+    await expect(page.locator('#btn-copy-lipsync-prompt')).toBeHidden();
+    await page.locator('#lipsync-legacy-2x2-details summary').click();
+    await expect(page.locator('#btn-copy-lipsync-prompt')).toBeVisible();
+    await expect(page.locator('#btn-import-lipsync-grid')).toBeVisible();
+
+    // lipsync フォルダを開くボタン押下で open_avatar_dir(target: 'lipsync') が呼ばれること
+    await page.locator('#btn-open-lipsync-dir').click();
+    const openLipsyncCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'open_avatar_dir' && c.args?.target === 'lipsync'
+      );
+    });
+    expect(openLipsyncCall).toBeTruthy();
+
+    // AI差分プロンプトコピー押下でステータスメッセージが表示されること
+    await page.locator('#btn-copy-lipsync-prompt').click();
+    await expect(page.locator('#status-message')).toContainText('プロンプト');
+  });
+
+  test('Issue #81, #82: 設定画面のフォルダ・データ管理タブで目・口パーツ切り出しツールが表示され、5種パーツ選択・文言・プレビュー重なり表示・専用プロンプトコピーが機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+    await expect(page.locator('#lipsync-part-cutout-card')).toBeVisible();
+    await expect(page.locator('#lipsync-part-canvas')).toBeVisible();
+    await expect(page.locator('#lipsync-part-target')).toBeVisible();
+    await expect(page.locator('#btn-load-part-source')).toContainText('パーツを切り出す画像を選択する');
+
+    // 口3種 + 目2種の計5種すべてが選択肢に揃っていること
+    const optionValues = await page.locator('#lipsync-part-target option').evaluateAll(
+      (els) => els.map((e) => e.value)
+    );
+    expect(optionValues).toEqual([
+      'mouth_small.png',
+      'mouth_mid.png',
+      'mouth_open.png',
+      'eye_half.png',
+      'eye_close.png',
+    ]);
+
+    // 空状態案内ラベルがキャンバス幅内に重なり配置され、右端に押し出されて縦潰れしていないこと
+    const emptyBox = await page.locator('#lipsync-part-canvas-empty').boundingBox();
+    expect(emptyBox).toBeTruthy();
+    expect(emptyBox.width).toBeGreaterThan(120);
+
+    // 初期状態（mouth_open.png）では目左右切替は非表示
+    await expect(page.locator('#part-eye-selector-row')).toBeHidden();
+
+    // eye_close.png を選択すると左目・右目切替が表示され、専用プロンプトコピーが動作する
+    await page.locator('#lipsync-part-target').selectOption('eye_close.png');
+    await expect(page.locator('#part-eye-selector-row')).toBeVisible();
+
+    await page.locator('#btn-copy-part-prompt').click();
+    await expect(page.locator('#status-message')).toContainText('eye_close.png');
+  });
 });

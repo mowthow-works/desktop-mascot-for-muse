@@ -515,24 +515,46 @@ window.__MUSE_BRIDGE__ = {
         curr = curr.parentElement;
       }
 
-      // 2. アバター下のステータステキスト（「🛠️ は動作中です」「リンク済み」など）の取得 (Issue #35)
+      // 2. アバター下のステータステキスト（「🛠️ は動作中です」「リンク済み」など）の取得 (Issue #35, #77)
       let statusText = '';
       let statusEl = null;
 
-      // チャット本文・入力欄要素から誤ってテキストを拾わないよう除外ガード (Issue #42)
-      const isInsideChat = (el) => {
+      // チャット本文・入力欄・サイドバー履歴リンク／リストから誤ってテキストを拾わないよう除外ガード (Issue #42, #77)
+      const isExcludedStatusNode = (el) => {
         if (!el) return false;
-        return !!el.closest('main, [class*="chat" i], [class*="prose" i], [class*="group/msg" i], [role="log"], textarea');
+        return !!el.closest(
+          'main, [class*="chat" i], [class*="prose" i], [class*="group/msg" i], [role="log"], textarea, ' +
+          'a, nav, [role="navigation"], [role="listitem"], [role="menu"], [role="listbox"], ul, ol'
+        );
       };
 
-      const STATUS_TEXT_REGEX = /動作中|リンク済み|考え中|思考|作業中|実行中|作成|生成|構築|描画|検索|調査|確認|返信|オンライン|待機中|待機|オフライン|準備完了|接続|working|thinking|making|generating|searching|ready|idle|online|connected/i;
+      // 実ブラウザ環境ではアバター動画 <video> の直下近傍に描画されている要素のみを許可 (Issue #77)
+      const isGeometricallyNearAvatar = (el, videoEl) => {
+        if (!el || !videoEl || typeof el.getBoundingClientRect !== 'function' || typeof videoEl.getBoundingClientRect !== 'function') {
+          return true;
+        }
+        const vRect = videoEl.getBoundingClientRect();
+        const eRect = el.getBoundingClientRect();
+        if (!vRect || !eRect || vRect.width <= 0 || vRect.height <= 0 || eRect.width <= 0 || eRect.height <= 0) {
+          return true; // jsdom 等でレイアウト矩形が 0 の場合は DOM 構造ガードに委ねる
+        }
+        const nearVertical = eRect.top >= (vRect.top - 40) && eRect.top <= (vRect.bottom + 100);
+        const nearHorizontal = eRect.right >= (vRect.left - 80) && eRect.left <= (vRect.right + 80);
+        return nearVertical && nearHorizontal;
+      };
 
-      // 優先探索: アバター動画 v の直近コンテナ内、またはアバター名周辺からステータス文字列を探索 (固定XPathは全廃)
+      // スレッドタイトルに頻出する名詞単体（作成/確認/調査等）での誤爆を防ぎ、明確な状態表現に限定 (Issue #77)
+      const STATUS_TEXT_REGEX = /動作中|リンク済み|考え中|思考中|作業中|実行中|作成中|生成中|構築中|描画中|検索中|調査中|確認中|返信中|オンライン|待機中|オフライン|準備完了|接続中|接続済み|working|thinking|making|generating|searching|ready|idle|online|connected/i;
+
+      // 優先探索: アバター動画 v の直近コンテナ内から探索（aside 全体への拡大は廃止）(Issue #77)
       try {
-        const rootContainer = v ? (v.closest('[class*="avatar" i], [class*="dock" i], [class*="header" i], aside') || v.parentElement) : document.body;
+        const rootContainer = v
+          ? (v.closest('[class*="avatar" i], [class*="dock" i], [class*="header" i]') || v.parentElement)
+          : document.body;
         const candidates = Array.from(rootContainer.querySelectorAll('span, div, p')).filter(e => {
           if (e.children.length > 0) return false;
-          if (isInsideChat(e)) return false;
+          if (isExcludedStatusNode(e)) return false;
+          if (v && !isGeometricallyNearAvatar(e, v)) return false;
           const t = (e.textContent || '').trim();
           if (t.length === 0 || t.length > 20) return false;
           return STATUS_TEXT_REGEX.test(t);
@@ -567,13 +589,16 @@ window.__MUSE_BRIDGE__ = {
         }
       }
 
-      // 親要素フォールバック（チャット領域を含む祖先へ到達したら即打ち切り、本文の誤抽出を防止）
+      // 親要素フォールバック（チャット領域・履歴リストを含む祖先へ到達したら即打ち切り、誤抽出を防止）
       if (!statusText && v) {
         let p = v.parentElement;
-        for (let d = 0; d < 6 && p; d++) {
+        for (let d = 0; d < 4 && p; d++) {
           if (
-            isInsideChat(p) ||
-            p.querySelector('main, [class*="chat" i], [class*="prose" i], [class*="group/msg" i], [role="log"], textarea')
+            isExcludedStatusNode(p) ||
+            p.querySelector(
+              'main, [class*="chat" i], [class*="prose" i], [class*="group/msg" i], [role="log"], textarea, ' +
+              'nav, [role="navigation"], [role="listitem"], ul, ol, a[href]'
+            )
           ) {
             break;
           }
@@ -655,8 +680,8 @@ window.__MUSE_BRIDGE__ = {
 
         const cached = window.__MUSE_BLOB_STATE_MAP__[currentBlob];
         if (cached && cached.state) {
-          // もし動画Blobが idle であっても、ステータステキストが明確に稼働中（「リンク済み」以外）を示していればステータス表示を優先
-          if (cached.state === 'idle' && textMappedState && textMappedState !== 'idle') {
+          // 動画Blobが idle でも、アバター直下の正規ステータス要素(statusEl)が明確に稼働中を示している場合のみ優先 (Issue #77)
+          if (cached.state === 'idle' && statusEl && textMappedState && textMappedState !== 'idle') {
             return {
               state: textMappedState,
               blobSize: cached.size,
