@@ -1468,8 +1468,8 @@ function renderPartCutoutPreview() {
   const hasAnyImg = Boolean(partCutoutState.baseImg || partCutoutState.sourceImg);
   if (partCanvasEmpty) {
     partCanvasEmpty.style.display = partCutoutState.sourceImg ? 'none' : 'block';
-    if (!partCutoutState.sourceImg && partCutoutState.baseImg) {
-      partCanvasEmpty.textContent = '差分画像を読み込むと切り出し調整できます';
+    if (!partCutoutState.sourceImg) {
+      partCanvasEmpty.textContent = '「パーツを切り出す画像を選択する」から画像を読み込んでください';
     }
   }
   if (!hasAnyImg) return;
@@ -1761,7 +1761,7 @@ if (partCanvas) {
 if (btnSaveLipsyncPart) {
   btnSaveLipsyncPart.addEventListener('click', async () => {
     if (!partCutoutState.sourceImg) {
-      showStatus('先に差分フル画像を読み込んでください', 'error');
+      showStatus('先にパーツを切り出す画像を選択してください', 'error');
       return;
     }
     btnSaveLipsyncPart.disabled = true;

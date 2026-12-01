@@ -638,6 +638,46 @@ input:checked + .slider:before {
   cursor: crosshair;
 }
 
+.part-canvas-wrap .lipsync-preview-empty {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  background: rgba(15, 23, 42, 0.86);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  pointer-events: none;
+}
+
+.lipsync-legacy-details {
+  margin-top: 6px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.35);
+  padding: 6px 10px;
+}
+
+.lipsync-legacy-details summary {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.lipsync-legacy-details[open] summary {
+  color: var(--accent-blue);
+  margin-bottom: 8px;
+}
+
+.lipsync-legacy-body {
+  padding-top: 2px;
+}
+
 .part-preview-toolbar {
   display: flex;
   align-items: center;

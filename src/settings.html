@@ -457,13 +457,13 @@
           </div>
         </div>
 
-        <!-- リップシンク基準画像（close.png）の作成 (Issue #79) -->
+        <!-- STEP 1: リップシンク基準画像（close.png）の作成 (Issue #79, #82) -->
         <div class="card">
           <div class="card-header">
-            <h3>🎙️ リップシンク基準画像（<code>close.png</code>）の作成</h3>
+            <h3>🎙️ STEP 1：リップシンク基準画像（<code>close.png</code>）の書き出し</h3>
           </div>
           <p class="card-desc">
-            お好みのアバター動画から正面フレームを <code>avatars/lipsync/close.png</code> として書き出し、画像生成 AI（Gemini 等）で 2×2 の 4 表情グリッド画像を作成して取り込むと、自動で 4 分割保存されます。
+            お好みのアバター動画から正面フレームを <code>avatars/lipsync/close.png</code> として書き出します。書き出した画像が STEP 2 のベース画像になります。
           </p>
 
           <div class="lipsync-exporter">
@@ -485,14 +485,11 @@
                 <select id="lipsync-source-video">
                   <option value="">読み込み中...</option>
                 </select>
-                <p class="form-hint">シークバーで正面を向いている好きな瞬間を選んで書き出してください（口が開いていても 2×2 生成の元画像として使えます）。</p>
+                <p class="form-hint">シークバーで正面を向いて口を閉じている瞬間を選んで書き出してください。</p>
               </div>
 
               <div class="lipsync-action-buttons">
                 <button type="button" class="btn btn-primary" id="btn-export-lipsync-close">🖼️ 基準画像を書き出す</button>
-                <button type="button" class="btn btn-secondary" id="btn-copy-lipsync-prompt">📋 2×2生成プロンプトをコピー</button>
-                <button type="button" class="btn btn-primary" id="btn-import-lipsync-grid">🧩 2×2画像を取り込んで4分割保存</button>
-                <input type="file" id="lipsync-grid-file-input" accept="image/png,image/jpeg,image/webp" style="display: none;">
                 <button type="button" class="btn btn-secondary" id="btn-open-lipsync-dir">📂 lipsync フォルダを開く</button>
               </div>
 
@@ -503,24 +500,36 @@
                 </div>
                 <div id="lipsync-status-badges" class="lipsync-status-badges"></div>
               </div>
+
+              <details class="lipsync-legacy-details" id="lipsync-legacy-2x2-details">
+                <summary>旧方式（2×2 グリッド一括取り込み）を使う場合</summary>
+                <div class="lipsync-legacy-body">
+                  <p class="form-hint" style="margin: 0 0 8px 0;">4 コマを 1 枚にした 2×2 画像から 4 表情（<code>close/small/mid/open.png</code>）を一括分割する旧方式です。</p>
+                  <div class="lipsync-action-buttons">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-lipsync-prompt">📋 2×2生成プロンプトをコピー</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-import-lipsync-grid">🧩 2×2画像を取り込んで4分割保存</button>
+                    <input type="file" id="lipsync-grid-file-input" accept="image/png,image/jpeg,image/webp" style="display: none;">
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
         </div>
 
-        <!-- 目・口パーツ切り出しツール（高精度・ブレゼロ方式）(Issue #81) -->
+        <!-- STEP 2: 目・口パーツの作成＆切り出し (Issue #81, #82) -->
         <div class="card" id="lipsync-part-cutout-card">
           <div class="card-header">
-            <h3>✂️ 目・口パーツ切り出しツール（高精度・ブレゼロ方式）</h3>
+            <h3>✂️ STEP 2：目・口パーツの作成＆切り出し（高精度・ブレゼロ方式）</h3>
           </div>
           <p class="card-desc">
-            <code>close.png</code> をベースに、AI 等で作成した差分フル画像から「目だけ」「口だけ」の透過パーツを切り出して保存します。背景・髪・輪郭が完全一致し、発話中でも自然な 3 段階まばたきが同時に動きます。
+            STEP 1 の <code>close.png</code> をベースに、AI 等で作成した画像から「目だけ」「口だけ」の透過パーツを切り出して保存します。背景・髪・輪郭が完全一致し、TTS 読み上げ中に自然な口パクと 3 段階まばたきが同時に動きます。
           </p>
 
           <div class="part-cutout-layout">
             <div class="part-cutout-preview-col">
               <div class="part-canvas-wrap">
                 <canvas id="lipsync-part-canvas" width="280" height="280"></canvas>
-                <div id="lipsync-part-canvas-empty" class="lipsync-preview-empty">差分画像を読み込むとプレビューできます</div>
+                <div id="lipsync-part-canvas-empty" class="lipsync-preview-empty">「パーツを切り出す画像を選択する」から画像を読み込んでください</div>
               </div>
               <div class="part-preview-toolbar">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-part-blink-preview" disabled>👁️ 点滅比較</button>
@@ -546,7 +555,7 @@
 
               <div class="part-source-actions">
                 <button type="button" class="btn btn-secondary" id="btn-copy-part-prompt">📋 専用プロンプトをコピー</button>
-                <button type="button" class="btn btn-primary" id="btn-load-part-source">🖼️ 差分フル画像を読み込む</button>
+                <button type="button" class="btn btn-primary" id="btn-load-part-source">🖼️ パーツを切り出す画像を選択する</button>
                 <input type="file" id="lipsync-part-file-input" accept="image/png,image/jpeg,image/webp" style="display: none;">
               </div>
 
