@@ -507,6 +507,98 @@
           </div>
         </div>
 
+        <!-- 目・口パーツ切り出しツール（高精度・ブレゼロ方式）(Issue #81) -->
+        <div class="card" id="lipsync-part-cutout-card">
+          <div class="card-header">
+            <h3>✂️ 目・口パーツ切り出しツール（高精度・ブレゼロ方式）</h3>
+          </div>
+          <p class="card-desc">
+            <code>close.png</code> をベースに、AI 等で作成した差分フル画像から「目だけ」「口だけ」の透過パーツを切り出して保存します。背景・髪・輪郭が完全一致し、発話中でも自然な 3 段階まばたきが同時に動きます。
+          </p>
+
+          <div class="part-cutout-layout">
+            <div class="part-cutout-preview-col">
+              <div class="part-canvas-wrap">
+                <canvas id="lipsync-part-canvas" width="280" height="280"></canvas>
+                <div id="lipsync-part-canvas-empty" class="lipsync-preview-empty">差分画像を読み込むとプレビューできます</div>
+              </div>
+              <div class="part-preview-toolbar">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-part-blink-preview" disabled>👁️ 点滅比較</button>
+                <label class="part-guide-toggle">
+                  <input type="checkbox" id="toggle-part-guide" checked>
+                  <span>楕円枠を表示</span>
+                </label>
+              </div>
+              <p class="form-hint" style="margin: 0; font-size: 11px;">プレビュー上の楕円をドラッグして位置調整できます（目の場合はクリックで左右切替）。</p>
+            </div>
+
+            <div class="part-cutout-controls-col">
+              <div class="form-group">
+                <label for="lipsync-part-target">作成するパーツを選択</label>
+                <select id="lipsync-part-target">
+                  <option value="mouth_small.png">mouth_small.png（口：小さく開く「い」）</option>
+                  <option value="mouth_mid.png">mouth_mid.png（口：半開き「え・お」）</option>
+                  <option value="mouth_open.png" selected>mouth_open.png（口：大きく開く「あ」）</option>
+                  <option value="eye_half.png">eye_half.png（目：半開き）</option>
+                  <option value="eye_close.png">eye_close.png（目：閉じる）</option>
+                </select>
+              </div>
+
+              <div class="part-source-actions">
+                <button type="button" class="btn btn-secondary" id="btn-copy-part-prompt">📋 専用プロンプトをコピー</button>
+                <button type="button" class="btn btn-primary" id="btn-load-part-source">🖼️ 差分フル画像を読み込む</button>
+                <input type="file" id="lipsync-part-file-input" accept="image/png,image/jpeg,image/webp" style="display: none;">
+              </div>
+
+              <div class="part-ellipse-select-row" id="part-eye-selector-row" style="display: none;">
+                <span class="part-control-label">調整中の目：</span>
+                <label class="radio-inline-label">
+                  <input type="radio" name="part-active-ellipse" value="0" checked>
+                  <span>向かって左の目</span>
+                </label>
+                <label class="radio-inline-label">
+                  <input type="radio" name="part-active-ellipse" value="1">
+                  <span>向かって右の目</span>
+                </label>
+              </div>
+
+              <div class="part-sliders-box">
+                <div class="part-slider-row">
+                  <label for="lipsync-mask-rx">横幅</label>
+                  <input type="range" id="lipsync-mask-rx" min="4" max="38" step="0.5" value="11">
+                  <span id="lipsync-mask-rx-val" class="part-val-label">11%</span>
+                </div>
+                <div class="part-slider-row">
+                  <label for="lipsync-mask-ry">縦幅</label>
+                  <input type="range" id="lipsync-mask-ry" min="3" max="32" step="0.5" value="9">
+                  <span id="lipsync-mask-ry-val" class="part-val-label">9%</span>
+                </div>
+                <div class="part-slider-row">
+                  <label for="lipsync-mask-feather">ぼかし</label>
+                  <input type="range" id="lipsync-mask-feather" min="0" max="18" step="1" value="6">
+                  <span id="lipsync-mask-feather-val" class="part-val-label">6px</span>
+                </div>
+              </div>
+
+              <div class="part-nudge-row">
+                <span class="part-control-label">1px位置補正：</span>
+                <div class="part-nudge-buttons">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-nudge-left" title="左へ1px">←</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-nudge-up" title="上へ1px">↑</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-nudge-down" title="下へ1px">↓</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-nudge-right" title="右へ1px">→</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-nudge-reset" title="位置補正をリセット">リセット</button>
+                </div>
+                <span id="lipsync-part-offset-label" class="part-val-label">0, 0px</span>
+              </div>
+
+              <div class="part-save-row">
+                <button type="button" class="btn btn-save" id="btn-save-lipsync-part" disabled>✂️ パーツを切り出して保存</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="card danger-card">
           <div class="card-header">
             <h3>設定の初期化</h3>

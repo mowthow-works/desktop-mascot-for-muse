@@ -497,4 +497,24 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.locator('#btn-copy-lipsync-prompt').click();
     await expect(page.locator('#status-message')).toContainText('プロンプト');
   });
+
+  test('Issue #81: 設定画面のフォルダ・データ管理タブで目・口パーツ切り出しツールが表示され、パーツ種別切替と専用プロンプトコピーが機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+    await expect(page.locator('#lipsync-part-cutout-card')).toBeVisible();
+    await expect(page.locator('#lipsync-part-canvas')).toBeVisible();
+    await expect(page.locator('#lipsync-part-target')).toBeVisible();
+
+    // 初期状態（mouth_open.png）では目左右切替は非表示
+    await expect(page.locator('#part-eye-selector-row')).toBeHidden();
+
+    // eye_close.png を選択すると左目・右目切替が表示され、専用プロンプトコピーが動作する
+    await page.locator('#lipsync-part-target').selectOption('eye_close.png');
+    await expect(page.locator('#part-eye-selector-row')).toBeVisible();
+
+    await page.locator('#btn-copy-part-prompt').click();
+    await expect(page.locator('#status-message')).toContainText('eye_close.png');
+  });
 });

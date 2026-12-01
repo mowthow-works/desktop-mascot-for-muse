@@ -602,6 +602,142 @@ input:checked + .slider:before {
   color: #86efac;
 }
 
+/* 目・口パーツ切り出しツール (Issue #81) */
+.part-cutout-layout {
+  display: flex;
+  gap: 18px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.part-cutout-preview-col {
+  width: 224px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.part-canvas-wrap {
+  position: relative;
+  width: 224px;
+  height: 224px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: repeating-conic-gradient(#1e293b 0% 25%, #0f172a 0% 50%) 50% / 16px 16px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.part-canvas-wrap canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+
+.part-preview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.part-guide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.part-cutout-controls-col {
+  flex: 1;
+  min-width: 250px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.part-source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.part-ellipse-select-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+}
+
+.part-control-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.part-sliders-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+}
+
+.part-slider-row {
+  display: grid;
+  grid-template-columns: 44px 1fr 42px;
+  align-items: center;
+  gap: 8px;
+}
+
+.part-slider-row label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.part-slider-row input[type="range"] {
+  width: 100%;
+}
+
+.part-val-label {
+  font-size: 11px;
+  color: var(--accent-blue);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.part-nudge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.part-nudge-buttons {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.part-save-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
 .danger-card h3 {
   color: var(--accent-rose);
 }

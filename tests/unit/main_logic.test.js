@@ -1326,4 +1326,150 @@ describe('main.js UI Logic & Regression Suite', () => {
       window.Audio = origAudio;
     }
   });
+
+  it('Issue #81: parts モードでは close.png 上に目・口パーツを独立合成し、再生中・再生終了後の状態遷移が正しく動くこと', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      let pendingResolvers = [];
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+              },
+            },
+            quotes: { touch_reactions: ['こんにちは！'] },
+          };
+        }
+        if (cmd === 'get_lipsync_pack') {
+          return {
+            ready_mode: 'parts',
+            close: 'data:image/png;base64,CLOSE',
+            small: null,
+            mid: null,
+            open: null,
+            blink: null,
+            eye_half: 'data:image/png;base64,EYE_HALF',
+            eye_close: 'data:image/png;base64,EYE_CLOSE',
+            mouth_small: 'data:image/png;base64,M_SMALL',
+            mouth_mid: 'data:image/png;base64,M_MID',
+            mouth_open: 'data:image/png;base64,M_OPEN',
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => pendingResolvers.push({ args, resolve }));
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      const avatarContainer = document.getElementById('avatar-container');
+      const lipsyncCanvas = document.getElementById('avatar-lipsync-canvas');
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      await vi.advanceTimersByTimeAsync(350);
+
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,AUDIO_PARTS');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(true);
+      expect(lipsyncCanvas.dataset.lipsyncSlot).toBe('open');
+      expect(lipsyncCanvas.dataset.lipsyncEye).toBe('open');
+
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(false);
+      expect(lipsyncCanvas.dataset.lipsyncEye).toBe('');
+
+      // 目パーツのみ（口パーツなし）の独立判定でも TTS 再生中は有効になり、口は close を維持すること
+      pendingResolvers = [];
+      playedAudios.length = 0;
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+              },
+            },
+            quotes: { touch_reactions: ['まばたきのみテスト'] },
+          };
+        }
+        if (cmd === 'get_lipsync_pack') {
+          return {
+            ready_mode: 'parts',
+            close: 'data:image/png;base64,CLOSE',
+            small: null,
+            mid: null,
+            open: null,
+            blink: null,
+            eye_half: null,
+            eye_close: 'data:image/png;base64,EYE_CLOSE',
+            mouth_small: null,
+            mouth_mid: null,
+            mouth_open: null,
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => pendingResolvers.push({ args, resolve }));
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      await vi.advanceTimersByTimeAsync(350);
+
+      pendingResolvers[0].resolve('data:audio/mpeg;base64,AUDIO_EYE_ONLY');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(true);
+      expect(lipsyncCanvas.dataset.lipsyncSlot).toBe('close');
+      expect(lipsyncCanvas.dataset.lipsyncEye).toBe('open');
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(false);
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
 });

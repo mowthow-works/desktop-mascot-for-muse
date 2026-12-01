@@ -1455,7 +1455,12 @@ pub struct LipsyncStatus {
     pub has_mid: bool,
     pub has_open: bool,
     pub has_blink: bool,
-    pub ready_mode: String, // "4step", "2step", or "incomplete"
+    pub has_eye_half: bool,
+    pub has_eye_close: bool,
+    pub has_mouth_small: bool,
+    pub has_mouth_mid: bool,
+    pub has_mouth_open: bool,
+    pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
 }
 
 fn validate_lipsync_filename(raw: &str) -> Result<String, String> {
@@ -1495,6 +1500,30 @@ fn decode_png_data_url(data_url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn determine_lipsync_ready_mode(
+    has_close: bool,
+    has_small: bool,
+    has_mid: bool,
+    has_open: bool,
+    has_mouth_small: bool,
+    has_mouth_mid: bool,
+    has_mouth_open: bool,
+    has_eye_half: bool,
+    has_eye_close: bool,
+) -> String {
+    let has_mouth_parts = has_mouth_open || has_mouth_mid || has_mouth_small;
+    let has_eye_parts = has_eye_close || has_eye_half;
+    if has_close && (has_mouth_parts || has_eye_parts) {
+        "parts".to_string()
+    } else if has_close && has_small && has_mid && has_open {
+        "4step".to_string()
+    } else if has_close && has_open {
+        "2step".to_string()
+    } else {
+        "incomplete".to_string()
+    }
+}
+
 fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
     let exists_any = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
     let has_close = exists_any(&["close.png", "speak_close.png"]);
@@ -1502,14 +1531,23 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
     let has_mid = exists_any(&["mid.png", "speak_mid.png"]);
     let has_open = exists_any(&["open.png", "speak_open.png"]);
     let has_blink = exists_any(&["blink.png"]);
+    let has_eye_half = exists_any(&["eye_half.png"]);
+    let has_eye_close = exists_any(&["eye_close.png"]);
+    let has_mouth_small = exists_any(&["mouth_small.png"]);
+    let has_mouth_mid = exists_any(&["mouth_mid.png", "mouth_half.png"]);
+    let has_mouth_open = exists_any(&["mouth_open.png"]);
 
-    let ready_mode = if has_close && has_small && has_mid && has_open {
-        "4step".to_string()
-    } else if has_close && has_open {
-        "2step".to_string()
-    } else {
-        "incomplete".to_string()
-    };
+    let ready_mode = determine_lipsync_ready_mode(
+        has_close,
+        has_small,
+        has_mid,
+        has_open,
+        has_mouth_small,
+        has_mouth_mid,
+        has_mouth_open,
+        has_eye_half,
+        has_eye_close,
+    );
 
     LipsyncStatus {
         has_close,
@@ -1517,18 +1555,28 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
         has_mid,
         has_open,
         has_blink,
+        has_eye_half,
+        has_eye_close,
+        has_mouth_small,
+        has_mouth_mid,
+        has_mouth_open,
         ready_mode,
     }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LipsyncPack {
-    pub ready_mode: String, // "4step", "2step", or "incomplete"
+    pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
     pub close: Option<String>,
     pub small: Option<String>,
     pub mid: Option<String>,
     pub open: Option<String>,
     pub blink: Option<String>,
+    pub eye_half: Option<String>,
+    pub eye_close: Option<String>,
+    pub mouth_small: Option<String>,
+    pub mouth_mid: Option<String>,
+    pub mouth_open: Option<String>,
 }
 
 fn load_lipsync_png_data_url(dir: &std::path::Path, candidates: &[&str]) -> Option<String> {
@@ -1554,14 +1602,23 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
     let mid = load_lipsync_png_data_url(dir, &["mid.png", "speak_mid.png"]);
     let open = load_lipsync_png_data_url(dir, &["open.png", "speak_open.png"]);
     let blink = load_lipsync_png_data_url(dir, &["blink.png"]);
+    let eye_half = load_lipsync_png_data_url(dir, &["eye_half.png"]);
+    let eye_close = load_lipsync_png_data_url(dir, &["eye_close.png"]);
+    let mouth_small = load_lipsync_png_data_url(dir, &["mouth_small.png"]);
+    let mouth_mid = load_lipsync_png_data_url(dir, &["mouth_mid.png", "mouth_half.png"]);
+    let mouth_open = load_lipsync_png_data_url(dir, &["mouth_open.png"]);
 
-    let ready_mode = if close.is_some() && small.is_some() && mid.is_some() && open.is_some() {
-        "4step".to_string()
-    } else if close.is_some() && open.is_some() {
-        "2step".to_string()
-    } else {
-        "incomplete".to_string()
-    };
+    let ready_mode = determine_lipsync_ready_mode(
+        close.is_some(),
+        small.is_some(),
+        mid.is_some(),
+        open.is_some(),
+        mouth_small.is_some(),
+        mouth_mid.is_some(),
+        mouth_open.is_some(),
+        eye_half.is_some(),
+        eye_close.is_some(),
+    );
 
     LipsyncPack {
         ready_mode,
@@ -1570,6 +1627,11 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
         mid,
         open,
         blink,
+        eye_half,
+        eye_close,
+        mouth_small,
+        mouth_mid,
+        mouth_open,
     }
 }
 
@@ -4505,6 +4567,43 @@ mod tests {
         assert!(pack.mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
         assert!(pack.open.as_deref().unwrap().starts_with("data:image/png;base64,"));
         assert!(pack.blink.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.mouth_open.is_none());
+
+        // parts モード（目・口透過パーツ配置時は 4step より優先）
+        fs::write(tmp_dir.join("mouth_open.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("mouth_half.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("eye_half.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("eye_close.png"), fake_png).unwrap();
+        let st_parts = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st_parts.ready_mode, "parts");
+        assert!(st_parts.has_eye_half && st_parts.has_eye_close);
+        assert!(!st_parts.has_mouth_small && st_parts.has_mouth_mid && st_parts.has_mouth_open);
+
+        let pack_parts = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack_parts.ready_mode, "parts");
+        assert!(pack_parts.eye_half.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.eye_close.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_open.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_small.is_none());
+
+        // 目パーツのみ（口パーツなし）でも parts モードになること
+        let eye_only_dir = tmp_dir.join("eye_only");
+        fs::create_dir_all(&eye_only_dir).unwrap();
+        fs::write(eye_only_dir.join("close.png"), fake_png).unwrap();
+        fs::write(eye_only_dir.join("eye_close.png"), fake_png).unwrap();
+        let st_eye_only = inspect_lipsync_dir(&eye_only_dir);
+        assert_eq!(st_eye_only.ready_mode, "parts");
+        assert!(st_eye_only.has_eye_close && !st_eye_only.has_mouth_open);
+
+        // 口パーツのみ（目パーツなし）でも parts モードになること
+        let mouth_only_dir = tmp_dir.join("mouth_only");
+        fs::create_dir_all(&mouth_only_dir).unwrap();
+        fs::write(mouth_only_dir.join("close.png"), fake_png).unwrap();
+        fs::write(mouth_only_dir.join("mouth_open.png"), fake_png).unwrap();
+        let st_mouth_only = inspect_lipsync_dir(&mouth_only_dir);
+        assert_eq!(st_mouth_only.ready_mode, "parts");
+        assert!(!st_mouth_only.has_eye_close && st_mouth_only.has_mouth_open);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

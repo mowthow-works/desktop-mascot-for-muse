@@ -380,6 +380,7 @@ let deferredAutoHidePending = false;
 let lipsyncPack = null;
 let lipsyncDecodedImages = {};
 let lipsyncCurrentSlot = null;
+let lipsyncCurrentEyeSlot = 'open';
 let lipsyncRafId = null;
 let lipsyncDeactivateTimer = null;
 let lipsyncActiveSource = null;
@@ -391,12 +392,23 @@ let lipsyncSmoothedNorm = 0;
 let lipsyncLastSwitchAt = 0;
 let lipsyncNextBlinkAt = 0;
 let lipsyncBlinkUntil = 0;
+let lipsyncBlinkStartAt = 0;
+
+function hasMouthPartsForPack(pack) {
+  return Boolean(pack && (pack.mouth_open || pack.mouth_mid || pack.mouth_small));
+}
+
+function hasEyePartsForPack(pack) {
+  return Boolean(pack && (pack.eye_close || pack.eye_half));
+}
 
 function isLipsyncAvailable() {
+  if (!lipsyncPack || !lipsyncPack.close) return false;
+  if (lipsyncPack.ready_mode === 'parts') {
+    return hasMouthPartsForPack(lipsyncPack) || hasEyePartsForPack(lipsyncPack);
+  }
   return Boolean(
-    lipsyncPack &&
     (lipsyncPack.ready_mode === '4step' || lipsyncPack.ready_mode === '2step') &&
-    lipsyncPack.close &&
     lipsyncPack.open
   );
 }
@@ -423,11 +435,27 @@ function decodeLipsyncImage(src) {
 async function loadLipsyncPack() {
   try {
     const pack = await invoke('get_lipsync_pack');
-    if (pack && typeof pack === 'object' && (pack.ready_mode === '4step' || pack.ready_mode === '2step')) {
+    if (
+      pack &&
+      typeof pack === 'object' &&
+      (pack.ready_mode === 'parts' || pack.ready_mode === '4step' || pack.ready_mode === '2step')
+    ) {
       lipsyncPack = pack;
       const decoded = {};
+      const keys = [
+        'close',
+        'small',
+        'mid',
+        'open',
+        'blink',
+        'eye_half',
+        'eye_close',
+        'mouth_small',
+        'mouth_mid',
+        'mouth_open',
+      ];
       await Promise.all(
-        ['close', 'small', 'mid', 'open', 'blink'].map(async (key) => {
+        keys.map(async (key) => {
           if (pack[key]) {
             const img = await decodeLipsyncImage(pack[key]);
             if (img) decoded[key] = img;
@@ -458,12 +486,109 @@ async function loadLipsyncPack() {
   }
 }
 
-function setLipsyncSlot(slot) {
+function drawFittedSquareImage(ctx, img, cw, ch) {
+  if (!ctx || !img) return;
+  const iw = img.naturalWidth || img.width || cw;
+  const ih = img.naturalHeight || img.height || ch;
+  const edge = Math.min(iw, ih);
+  const sx = Math.floor((iw - edge) / 2);
+  const sy = Math.floor((ih - edge) / 2);
+  ctx.drawImage(img, sx, sy, edge, edge, 0, 0, cw, ch);
+}
+
+function resolvePartsMouthSlot(pack, slot) {
+  if (!pack || slot === 'close') return 'close';
+  if (slot === 'open' && pack.mouth_open) return 'open';
+  if (slot === 'mid' && pack.mouth_mid) return 'mid';
+  if (slot === 'small' && pack.mouth_small) return 'small';
+  if (pack.mouth_open) return 'open';
+  if (pack.mouth_mid) return 'mid';
+  if (pack.mouth_small) return 'small';
+  return 'close';
+}
+
+function resolvePartsEyeSlot(pack, eyeSlot) {
+  if (!pack || eyeSlot === 'open') return 'open';
+  if (eyeSlot === 'close') {
+    if (pack.eye_close) return 'close';
+    if (pack.eye_half) return 'half';
+    return 'open';
+  }
+  if (eyeSlot === 'half') {
+    if (pack.eye_half) return 'half';
+    if (pack.eye_close) return 'close';
+    return 'open';
+  }
+  return 'open';
+}
+
+function resolvePartsMouthStepMode(pack) {
+  if (!pack) return '2step';
+  if (pack.mouth_small && pack.mouth_mid && pack.mouth_open) return '4step';
+  if (pack.mouth_mid && pack.mouth_open) return '3step';
+  return '2step';
+}
+
+function computePartsBlinkEyeSlot(pack, now) {
+  if (!hasEyePartsForPack(pack)) return 'open';
+  if (lipsyncBlinkStartAt <= 0 && now >= lipsyncNextBlinkAt) {
+    lipsyncBlinkStartAt = now;
+    lipsyncNextBlinkAt = now + 2200 + Math.random() * 2000;
+  }
+  if (lipsyncBlinkStartAt > 0) {
+    const dt = now - lipsyncBlinkStartAt;
+    if (dt < 45) return resolvePartsEyeSlot(pack, 'half');
+    if (dt < 135) return resolvePartsEyeSlot(pack, 'close');
+    if (dt < 185) return resolvePartsEyeSlot(pack, 'half');
+    lipsyncBlinkStartAt = 0;
+  }
+  return 'open';
+}
+
+function setLipsyncState(mouthSlot, eyeSlot = 'open') {
   if (!avatarLipsyncCanvas || !lipsyncPack) return;
-  const resolved = lipsyncPack[slot] ? slot : 'close';
+  if (lipsyncPack.ready_mode === 'parts') {
+    const resolvedMouth = resolvePartsMouthSlot(lipsyncPack, mouthSlot || 'close');
+    const resolvedEye = resolvePartsEyeSlot(lipsyncPack, eyeSlot || 'open');
+    if (lipsyncCurrentSlot === resolvedMouth && lipsyncCurrentEyeSlot === resolvedEye) return;
+    lipsyncCurrentSlot = resolvedMouth;
+    lipsyncCurrentEyeSlot = resolvedEye;
+    avatarLipsyncCanvas.dataset.lipsyncSlot = resolvedMouth;
+    avatarLipsyncCanvas.dataset.lipsyncEye = resolvedEye;
+
+    const baseImg = lipsyncDecodedImages.close;
+    if (baseImg) {
+      try {
+        const ctx = avatarLipsyncCanvas.getContext('2d');
+        if (ctx) {
+          const cw = avatarLipsyncCanvas.width || 512;
+          const ch = avatarLipsyncCanvas.height || 512;
+          // まず基準画像（目開き・口閉じ）を不透明上書き描画（透過フラッシュ 0 フレーム）
+          drawFittedSquareImage(ctx, baseImg, cw, ch);
+          if (resolvedEye === 'close' && lipsyncDecodedImages.eye_close) {
+            drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_close, cw, ch);
+          } else if (resolvedEye === 'half' && lipsyncDecodedImages.eye_half) {
+            drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_half, cw, ch);
+          }
+          if (resolvedMouth === 'open' && lipsyncDecodedImages.mouth_open) {
+            drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_open, cw, ch);
+          } else if (resolvedMouth === 'mid' && lipsyncDecodedImages.mouth_mid) {
+            drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_mid, cw, ch);
+          } else if (resolvedMouth === 'small' && lipsyncDecodedImages.mouth_small) {
+            drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_small, cw, ch);
+          }
+        }
+      } catch (_) {}
+    }
+    return;
+  }
+
+  const resolved = lipsyncPack[mouthSlot] ? mouthSlot : 'close';
   if (lipsyncCurrentSlot === resolved) return;
   lipsyncCurrentSlot = resolved;
+  lipsyncCurrentEyeSlot = resolved === 'blink' ? 'close' : 'open';
   avatarLipsyncCanvas.dataset.lipsyncSlot = resolved;
+  avatarLipsyncCanvas.dataset.lipsyncEye = '';
 
   const img = lipsyncDecodedImages[resolved] || lipsyncDecodedImages.close;
   if (img) {
@@ -472,16 +597,15 @@ function setLipsyncSlot(slot) {
       if (ctx) {
         const cw = avatarLipsyncCanvas.width || 512;
         const ch = avatarLipsyncCanvas.height || 512;
-        const iw = img.naturalWidth || img.width || cw;
-        const ih = img.naturalHeight || img.height || ch;
-        const edge = Math.min(iw, ih);
-        const sx = Math.floor((iw - edge) / 2);
-        const sy = Math.floor((ih - edge) / 2);
         // clearRect せず不透明上書きすることで透過フラッシュを 0 フレームにする
-        ctx.drawImage(img, sx, sy, edge, edge, 0, 0, cw, ch);
+        drawFittedSquareImage(ctx, img, cw, ch);
       }
     } catch (_) {}
   }
+}
+
+function setLipsyncSlot(slot) {
+  setLipsyncState(slot, 'open');
 }
 
 function computeLipsyncSlot(smoothedLevel, delta, readyMode, currentSlot) {
@@ -512,6 +636,22 @@ function computeLipsyncSlot(smoothedLevel, delta, readyMode, currentSlot) {
     if (score >= 0.16) return 'small';
     return 'close';
   }
+  if (readyMode === '3step') {
+    const cur = currentSlot === 'blink' ? 'close' : (currentSlot || 'close');
+    if (cur === 'open') {
+      if (score >= 0.52) return 'open';
+      if (score >= 0.15) return 'mid';
+      return 'close';
+    }
+    if (cur === 'mid') {
+      if (score >= 0.62) return 'open';
+      if (score >= 0.15) return 'mid';
+      return 'close';
+    }
+    if (score >= 0.62) return 'open';
+    if (score >= 0.22) return 'mid';
+    return 'close';
+  }
   // 2step ヒステリシス
   const isOpen = currentSlot === 'open';
   if (isOpen) return score >= 0.16 ? 'open' : 'close';
@@ -538,7 +678,7 @@ function detachLipsyncAudioAnalysis() {
     lipsyncActiveGain = null;
   }
   if (isLipsyncAvailable()) {
-    setLipsyncSlot('close');
+    setLipsyncState('close', 'open');
   }
 }
 
@@ -552,8 +692,12 @@ function deactivateLipsyncLayer(immediate = false) {
     if (avatarLipsyncCanvas) {
       avatarLipsyncCanvas.classList.remove('is-active');
       avatarLipsyncCanvas.dataset.lipsyncSlot = '';
+      avatarLipsyncCanvas.dataset.lipsyncEye = '';
     }
     lipsyncCurrentSlot = null;
+    lipsyncCurrentEyeSlot = 'open';
+    lipsyncBlinkStartAt = 0;
+    lipsyncNextBlinkAt = 0;
   };
   if (immediate) {
     hideNow();
@@ -579,7 +723,7 @@ function attachLipsyncToAudio(audio, volumeRatio) {
   }
   detachLipsyncAudioAnalysis();
 
-  setLipsyncSlot('close');
+  setLipsyncState('close', 'open');
   avatarLipsyncCanvas.classList.add('is-active');
 
   const now = performance.now();
@@ -588,7 +732,11 @@ function attachLipsyncToAudio(audio, volumeRatio) {
   lipsyncSmoothedNorm = 0;
   lipsyncLastSwitchAt = now;
   lipsyncBlinkUntil = 0;
-  lipsyncNextBlinkAt = now + 2600 + Math.random() * 2400;
+  lipsyncBlinkStartAt = 0;
+  // 短文チャンク連続時はまばたきタイマーを引き継ぎ、発話全体終了時のみリセット
+  if (lipsyncNextBlinkAt <= 0 || lipsyncNextBlinkAt < now - 500) {
+    lipsyncNextBlinkAt = now + 1200 + Math.random() * 1200;
+  }
 
   let connectedWebAudio = false;
   try {
@@ -637,27 +785,50 @@ function attachLipsyncToAudio(audio, volumeRatio) {
         lipsyncPrevNorm = normLevel;
 
         const t = performance.now();
-        let targetSlot = computeLipsyncSlot(
-          lipsyncSmoothedNorm,
-          delta,
-          lipsyncPack.ready_mode,
-          lipsyncCurrentSlot
-        );
-
-        // blink.png がある場合、口閉じタイミングで自然なまばたきを挿入
-        if (lipsyncPack.blink) {
-          if (t >= lipsyncNextBlinkAt && targetSlot === 'close') {
-            lipsyncBlinkUntil = t + 125;
-            lipsyncNextBlinkAt = t + 3200 + Math.random() * 2400;
+        if (lipsyncPack.ready_mode === 'parts') {
+          const hasMouth = hasMouthPartsForPack(lipsyncPack);
+          const candidateMouth = hasMouth
+            ? resolvePartsMouthSlot(
+                lipsyncPack,
+                computeLipsyncSlot(
+                  lipsyncSmoothedNorm,
+                  delta,
+                  resolvePartsMouthStepMode(lipsyncPack),
+                  lipsyncCurrentSlot
+                )
+              )
+            : 'close';
+          const nextEye = computePartsBlinkEyeSlot(lipsyncPack, t);
+          const mouthChanged = candidateMouth !== lipsyncCurrentSlot && t - lipsyncLastSwitchAt >= 100;
+          const eyeChanged = nextEye !== lipsyncCurrentEyeSlot;
+          if (mouthChanged || eyeChanged) {
+            const finalMouth = mouthChanged ? candidateMouth : (lipsyncCurrentSlot || 'close');
+            setLipsyncState(finalMouth, nextEye);
+            if (mouthChanged) lipsyncLastSwitchAt = t;
           }
-          if (t < lipsyncBlinkUntil && targetSlot === 'close') {
-            targetSlot = 'blink';
-          }
-        }
+        } else {
+          let targetSlot = computeLipsyncSlot(
+            lipsyncSmoothedNorm,
+            delta,
+            lipsyncPack.ready_mode,
+            lipsyncCurrentSlot
+          );
 
-        if (targetSlot !== lipsyncCurrentSlot && (t - lipsyncLastSwitchAt >= 100 || targetSlot === 'blink')) {
-          setLipsyncSlot(targetSlot);
-          lipsyncLastSwitchAt = t;
+          // blink.png がある場合、口閉じタイミングで自然なまばたきを挿入
+          if (lipsyncPack.blink) {
+            if (t >= lipsyncNextBlinkAt && targetSlot === 'close') {
+              lipsyncBlinkUntil = t + 125;
+              lipsyncNextBlinkAt = t + 3200 + Math.random() * 2400;
+            }
+            if (t < lipsyncBlinkUntil && targetSlot === 'close') {
+              targetSlot = 'blink';
+            }
+          }
+
+          if (targetSlot !== lipsyncCurrentSlot && (t - lipsyncLastSwitchAt >= 100 || targetSlot === 'blink')) {
+            setLipsyncSlot(targetSlot);
+            lipsyncLastSwitchAt = t;
+          }
         }
 
         if (typeof requestAnimationFrame === 'function') {
@@ -675,7 +846,9 @@ function attachLipsyncToAudio(audio, volumeRatio) {
 
   if (!connectedWebAudio) {
     audio.volume = volumeRatio;
-    setLipsyncSlot('open');
+    const fallbackMouth =
+      lipsyncPack.ready_mode === 'parts' && !hasMouthPartsForPack(lipsyncPack) ? 'close' : 'open';
+    setLipsyncState(fallbackMouth, 'open');
   }
 }
 
