@@ -583,10 +583,18 @@ fn has_usage_limit_changed(prev: Option<&UsageLimitInfo>, next: &UsageLimitInfo)
     }
 }
 
+fn is_domain_or_sub(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{}", domain))
+}
+
 fn is_session_allowed_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "muse.ai"
-        || h.ends_with(".muse.ai")
+    is_domain_or_sub(&h, "muse.ai")
+        || is_domain_or_sub(&h, "meta.com")
+        || is_domain_or_sub(&h, "facebook.com")
+        || is_domain_or_sub(&h, "instagram.com")
+        || is_domain_or_sub(&h, "messenger.com")
+        || is_domain_or_sub(&h, "fbcdn.net")
         || h == "accounts.google.com"
         || h == "appleid.apple.com"
         || h == "login.microsoftonline.com"
@@ -602,6 +610,73 @@ fn should_open_session_url_externally(url: &tauri::Url) -> bool {
         "mailto" | "tel" => true,
         _ => false,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionNavigationAction {
+    AllowInWebview,
+    OpenExternallyAndBlock,
+}
+
+fn is_likely_auth_or_sso_redirect_url(url: &tauri::Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    if path.contains("/aymh/")
+        || path.contains("/redirect-cycle")
+        || path.contains("/oauth")
+        || path.contains("/oidc")
+        || path.contains("/sso")
+        || path.contains("/saml")
+        || path.contains("/auth/")
+        || path.contains("/checkpoint/")
+        || path.starts_with("/login")
+        || path.starts_with("/signin")
+    {
+        return true;
+    }
+
+    if let Some(host) = url.host_str() {
+        let h = host.to_ascii_lowercase();
+        if h.starts_with("auth.")
+            || h.starts_with("login.")
+            || h.starts_with("sso.")
+            || h.starts_with("accounts.")
+            || h.starts_with("accountscenter.")
+            || h.starts_with("id.")
+        {
+            return true;
+        }
+    }
+
+    if let Some(query) = url.query() {
+        let q = query.to_ascii_lowercase();
+        if q.contains("redirect_uri=")
+            || q.contains("client_id=")
+            || q.contains("response_type=")
+            || q.contains("code_challenge=")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn decide_session_navigation_action(
+    url: &tauri::Url,
+    is_session_visible: bool,
+) -> SessionNavigationAction {
+    if !should_open_session_url_externally(url) {
+        return SessionNavigationAction::AllowInWebview;
+    }
+    // 非表示中の自動リダイレクト（起動時 SSO 等）で外部ブラウザが勝手起動するのを構造的に防止
+    if !is_session_visible {
+        return SessionNavigationAction::AllowInWebview;
+    }
+    // 将来別の SSO / 認証リダイレクトドメインが挟まっても誤爆させない
+    if is_likely_auth_or_sso_redirect_url(url) {
+        return SessionNavigationAction::AllowInWebview;
+    }
+    SessionNavigationAction::OpenExternallyAndBlock
 }
 
 fn spawn_open_external_url(app: &AppHandle, event_name: &str, url_str: &str) {
@@ -723,7 +798,13 @@ fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         // Tauri 側のネイティブ D&D フックを無効化する
         .disable_drag_drop_handler()
         .on_navigation(move |url| {
-            if should_open_session_url_externally(&url) {
+            let is_visible = app_for_nav
+                .get_webview_window("session")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if decide_session_navigation_action(&url, is_visible)
+                == SessionNavigationAction::OpenExternallyAndBlock
+            {
                 spawn_open_external_url(&app_for_nav, "session_on_navigation", url.as_str());
                 return false;
             }
@@ -4137,6 +4218,15 @@ mod tests {
         let muse_sub = tauri::Url::parse("https://app.muse.ai/thread/123").unwrap();
         let google_auth = tauri::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
         let apple_auth = tauri::Url::parse("https://appleid.apple.com/auth/authorize").unwrap();
+        // Issue #85: 実ログに記録された Meta/Facebook 認証リダイレクト URL パターン
+        let fb_aymh = tauri::Url::parse("https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=ATo806d3wC1vcNNPssaCyQLzVvIKAeGwxXxShgJPmb").unwrap();
+        let meta_auth = tauri::Url::parse("https://auth.meta.com/login").unwrap();
+        let meta_center = tauri::Url::parse("https://accountscenter.meta.com/").unwrap();
+        let ig_login = tauri::Url::parse("https://www.instagram.com/accounts/login/").unwrap();
+        // 将来の未知 SSO ドメイン誤爆防止テスト
+        let unknown_sso = tauri::Url::parse("https://sso.future-provider.example/oauth/authorize?client_id=abc&redirect_uri=https://muse.ai/cb").unwrap();
+        let unknown_aymh = tauri::Url::parse("https://unknown.example/aymh/redirect-cycle/?t=1").unwrap();
+
         let external_site = tauri::Url::parse("https://github.com/mowthow-works/desktop-mascot-for-muse").unwrap();
         let google_search = tauri::Url::parse("https://www.google.com/search?q=muse").unwrap();
         let mailto_url = tauri::Url::parse("mailto:support@example.com").unwrap();
@@ -4146,10 +4236,40 @@ mod tests {
         assert!(!should_open_session_url_externally(&muse_sub));
         assert!(!should_open_session_url_externally(&google_auth));
         assert!(!should_open_session_url_externally(&apple_auth));
+        assert!(!should_open_session_url_externally(&fb_aymh));
+        assert!(!should_open_session_url_externally(&meta_auth));
+        assert!(!should_open_session_url_externally(&meta_center));
+        assert!(!should_open_session_url_externally(&ig_login));
         assert!(should_open_session_url_externally(&external_site));
         assert!(should_open_session_url_externally(&google_search));
         assert!(should_open_session_url_externally(&mailto_url));
         assert!(!should_open_session_url_externally(&about_blank));
+
+        // 2層防御: 非表示中および認証・SSO リダイレクト時は WebView 内で許可し外部ブラウザを起動しない
+        assert_eq!(
+            decide_session_navigation_action(&fb_aymh, false),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&fb_aymh, true),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&unknown_sso, true),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&unknown_aymh, true),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&external_site, false),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&external_site, true),
+            SessionNavigationAction::OpenExternallyAndBlock
+        );
     }
 
     #[test]
