@@ -1379,11 +1379,19 @@ window.__MUSE_BRIDGE__ = {
   }
 };
 
+function isDomainOrSub(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 function isSessionAllowedHost(hostname) {
   const h = String(hostname || '').toLowerCase();
   return (
-    h === 'muse.ai' ||
-    h.endsWith('.muse.ai') ||
+    isDomainOrSub(h, 'muse.ai') ||
+    isDomainOrSub(h, 'meta.com') ||
+    isDomainOrSub(h, 'facebook.com') ||
+    isDomainOrSub(h, 'instagram.com') ||
+    isDomainOrSub(h, 'messenger.com') ||
+    isDomainOrSub(h, 'fbcdn.net') ||
     h === 'accounts.google.com' ||
     h === 'appleid.apple.com' ||
     h === 'login.microsoftonline.com' ||

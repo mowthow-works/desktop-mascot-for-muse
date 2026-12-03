@@ -796,4 +796,25 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     expect(resWorking.state).toBe('working');
     expect(resWorking.statusText).toBe('作業中');
   });
+
+  it('installExternalLinkInterceptor (Issue #85): facebook.com/aymh/redirect-cycle や auth.meta.com では外部ブラウザを起動せず、一般外部リンクのみ __MUSE_OPEN_URL__ を通知する', () => {
+    document.title = 'Muse AI - Session';
+    document.body.innerHTML = `
+      <a id="fb-aymh" href="https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=ATo806d3wC1vcNNPssa">FB Redirect</a>
+      <a id="meta-auth" href="https://auth.meta.com/login">Meta Auth</a>
+      <a id="ext-link" href="https://github.com/mowthow-works/desktop-mascot-for-muse">GitHub</a>
+    `;
+
+    document.getElementById('fb-aymh').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(document.title).toBe('Muse AI - Session');
+
+    document.getElementById('meta-auth').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(document.title).toBe('Muse AI - Session');
+
+    window.open('https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=dummy', '_blank');
+    expect(document.title).toBe('Muse AI - Session');
+
+    document.getElementById('ext-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(document.title).toBe('__MUSE_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-muse');
+  });
 });
