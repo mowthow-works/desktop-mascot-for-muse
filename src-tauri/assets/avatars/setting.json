@@ -13,6 +13,15 @@
     "volume": 80,
     "timeout_sec": 30
   },
+  "stt": {
+    "enabled": false,
+    "endpoint_url": "http://127.0.0.1:8081",
+    "timeout_sec": 30,
+    "auto_send": false,
+    "recording_mode": "toggle",
+    "silence_auto_stop": false,
+    "ptt_key": "ControlRight"
+  },
   "live_quotes": {
     "enabled": false,
     "target_mode": "main",

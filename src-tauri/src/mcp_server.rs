@@ -136,6 +136,7 @@ struct ServerRuntime {
     auth_token: String,
     last_error: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    stopped_rx: Option<oneshot::Receiver<()>>,
     sessions: HashSet<String>,
 }
 
@@ -147,9 +148,25 @@ impl Default for ServerRuntime {
             auth_token: String::new(),
             last_error: None,
             shutdown_tx: None,
+            stopped_rx: None,
             sessions: HashSet::new(),
         }
     }
+}
+
+pub fn should_skip_mcp_rebind(
+    running: bool,
+    cur_port: u16,
+    cur_token: &str,
+    next_enabled: bool,
+    next_port: u16,
+    next_token: &str,
+) -> bool {
+    running
+        && next_enabled
+        && cur_port == next_port
+        && !next_token.is_empty()
+        && constant_time_eq(cur_token.as_bytes(), next_token.as_bytes())
 }
 
 static SERVER_RUNTIME: OnceLock<Mutex<ServerRuntime>> = OnceLock::new();
@@ -242,24 +259,45 @@ pub async fn apply_config(
 ) -> McpServerStatus {
     let _guard = lifecycle_lock().lock().await;
 
-    let prev_tx = if let Ok(mut rt) = runtime_mutex().lock() {
-        rt.running = false;
-        rt.last_error = None;
-        rt.sessions.clear();
-        rt.shutdown_tx.take()
-    } else {
-        None
-    };
-
-    if let Some(tx) = prev_tx {
-        let _ = tx.send(());
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-
     let effective_token = auth_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
+
+    // 同一ポート・同一トークンで既に稼働中なら不要な再バインド（os error 10048 競合）を避ける
+    let should_skip = if let Ok(rt) = runtime_mutex().lock() {
+        should_skip_mcp_rebind(
+            rt.running,
+            rt.port,
+            &rt.auth_token,
+            enabled,
+            port,
+            &effective_token,
+        )
+    } else {
+        false
+    };
+    if should_skip {
+        return get_status(app);
+    }
+
+    let (prev_tx, prev_stopped_rx) = if let Ok(mut rt) = runtime_mutex().lock() {
+        rt.running = false;
+        rt.last_error = None;
+        rt.sessions.clear();
+        (rt.shutdown_tx.take(), rt.stopped_rx.take())
+    } else {
+        (None, None)
+    };
+
+    if let Some(tx) = prev_tx {
+        let _ = tx.send(());
+        if let Some(rx) = prev_stopped_rx {
+            let _ = tokio::time::timeout(Duration::from_millis(500), rx).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
 
     if !enabled {
         if let Ok(mut rt) = runtime_mutex().lock() {
@@ -286,12 +324,14 @@ pub async fn apply_config(
     match TcpListener::bind(&bind_addr).await {
         Ok(listener) => {
             let (tx, mut rx) = oneshot::channel::<()>();
+            let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
             if let Ok(mut rt) = runtime_mutex().lock() {
                 rt.running = true;
                 rt.port = port;
                 rt.auth_token = effective_token;
                 rt.last_error = None;
                 rt.shutdown_tx = Some(tx);
+                rt.stopped_rx = Some(stopped_rx);
             }
 
             let app_clone = app.clone();
@@ -301,7 +341,7 @@ pub async fn apply_config(
                         Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                     }
-                    match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
+                    match tokio::time::timeout(Duration::from_millis(50), listener.accept()).await {
                         Ok(Ok((stream, _addr))) => {
                             let app_req = app_clone.clone();
                             tauri::async_runtime::spawn(async move {
@@ -316,10 +356,12 @@ pub async fn apply_config(
                             break;
                         }
                         Err(_) => {
-                            // 200ms ごとに shutdown シグナルを確認
+                            // 50ms ごとに shutdown シグナルを確認
                         }
                     }
                 }
+                drop(listener);
+                let _ = stopped_tx.send(());
             });
         }
         Err(e) => {
@@ -1668,5 +1710,78 @@ mod tests {
         );
         let rej = validate_http_request("POST", "/mcp", &headers_bad_auth, 18765, tok).unwrap_err();
         assert_eq!(rej.status_code, 401);
+    }
+
+    #[test]
+    fn test_should_skip_mcp_rebind_and_rapid_rebind_after_stop() {
+        assert!(should_skip_mcp_rebind(
+            true,
+            18765,
+            "tok_abc",
+            true,
+            18765,
+            "tok_abc"
+        ));
+        assert!(!should_skip_mcp_rebind(
+            false,
+            18765,
+            "tok_abc",
+            true,
+            18765,
+            "tok_abc"
+        ));
+        assert!(!should_skip_mcp_rebind(
+            true,
+            18765,
+            "tok_abc",
+            true,
+            18766,
+            "tok_abc"
+        ));
+        assert!(!should_skip_mcp_rebind(
+            true,
+            18765,
+            "tok_abc",
+            true,
+            18765,
+            "tok_xyz"
+        ));
+        assert!(!should_skip_mcp_rebind(
+            true,
+            18765,
+            "tok_abc",
+            false,
+            18765,
+            "tok_abc"
+        ));
+
+        // 停止通知で drop(listener) 完了を待てば同一ポートに即座に再バインドできること
+        tauri::async_runtime::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound_port = listener.local_addr().unwrap().port();
+            let (tx, mut rx) = oneshot::channel::<()>();
+            let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
+
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx.try_recv() {
+                        Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                }
+                drop(listener);
+                let _ = stopped_tx.send(());
+            });
+
+            let _ = tx.send(());
+            tokio::time::timeout(Duration::from_millis(500), stopped_rx)
+                .await
+                .expect("listener stop wait should not timeout")
+                .expect("stopped_tx should send");
+
+            let rebind = TcpListener::bind(format!("127.0.0.1:{}", bound_port)).await;
+            assert!(rebind.is_ok(), "rebind after stop failed: {:?}", rebind.err());
+        });
     }
 }

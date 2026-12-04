@@ -1286,16 +1286,14 @@ fn get_plugin_configs(app: AppHandle) -> Result<PluginConfigsPayload, String> {
     Ok(load_plugin_configs_internal(&app))
 }
 
-#[tauri::command]
-fn save_plugin_configs(
-    app: AppHandle,
-    setting: serde_json::Value,
-    quotes: serde_json::Value,
-) -> Result<bool, String> {
-    let target_dir = get_writable_avatar_dir(&app);
-    let _ = fs::create_dir_all(&target_dir);
+fn write_plugin_configs_to_dir(
+    target_dir: &std::path::Path,
+    setting: &serde_json::Value,
+    quotes: &serde_json::Value,
+) -> Result<(), String> {
+    let _ = fs::create_dir_all(target_dir);
     let setting_path = target_dir.join("setting.json");
-    let setting_str = serde_json::to_string_pretty(&setting)
+    let setting_str = serde_json::to_string_pretty(setting)
         .map_err(|e| format!("Failed to serialize setting: {}", e))?;
     fs::write(&setting_path, setting_str)
         .map_err(|e| format!("Failed to write setting.json: {}", e))?;
@@ -1303,14 +1301,29 @@ fn save_plugin_configs(
     let plugin_dir = target_dir.join("plugin");
     let _ = fs::create_dir_all(&plugin_dir);
     let quotes_path = plugin_dir.join("quotes.json");
-    let quotes_str = serde_json::to_string_pretty(&quotes)
+    let quotes_str = serde_json::to_string_pretty(quotes)
         .map_err(|e| format!("Failed to serialize quotes: {}", e))?;
     fs::write(&quotes_path, quotes_str)
         .map_err(|e| format!("Failed to write quotes.json: {}", e))?;
 
-    // main ウィンドウへ設定更新イベントを発行
+    Ok(())
+}
+
+#[tauri::command]
+fn save_plugin_configs(
+    app: AppHandle,
+    setting: serde_json::Value,
+    quotes: serde_json::Value,
+) -> Result<bool, String> {
+    let target_dir = get_writable_avatar_dir(&app);
+    write_plugin_configs_to_dir(&target_dir, &setting, &quotes)?;
+
+    // main ウィンドウ・settings ウィンドウへ設定更新イベントを発行
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.emit("settings-updated", ());
+    }
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        let _ = settings_win.emit("settings-updated", ());
     }
 
     Ok(true)
@@ -3506,6 +3519,382 @@ async fn synthesize_tts_audio(
     ))
 }
 
+const STT_DEFAULT_TIMEOUT_SEC: u64 = 30;
+const STT_MIN_TIMEOUT_SEC: u64 = 5;
+const STT_MAX_TIMEOUT_SEC: u64 = 120;
+const STT_MAX_WAV_BYTES: usize = 20 * 1024 * 1024;
+const STT_HTTP_MARKER: &str = "\n__STT_HTTP_CODE__:";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SttHealthResponse {
+    pub state: String, // "ready" | "starting" | "offline" | "error"
+    pub http_status: u16,
+    pub model: Option<String>,
+    pub device: Option<String>,
+    pub compute_type: Option<String>,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SttTranscribeResponse {
+    pub text: String,
+    pub language: String,
+    pub duration_sec: Option<f64>,
+}
+
+fn normalize_stt_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("STT endpoint URL is empty".to_string());
+    }
+    let mut parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid STT endpoint URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported STT endpoint URL scheme: {}",
+                other
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("STT endpoint URL must include a host".to_string());
+    }
+    let path = parsed.path().trim_end_matches('/').to_string();
+    let base_path = if let Some(stripped) = path.strip_suffix("/stt") {
+        stripped.to_string()
+    } else if let Some(stripped) = path.strip_suffix("/health") {
+        stripped.to_string()
+    } else {
+        path
+    };
+    parsed.set_path(&base_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+fn clamp_stt_timeout_sec(timeout_sec: Option<u64>) -> u64 {
+    timeout_sec
+        .unwrap_or(STT_DEFAULT_TIMEOUT_SEC)
+        .clamp(STT_MIN_TIMEOUT_SEC, STT_MAX_TIMEOUT_SEC)
+}
+
+fn validate_wav_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 44 {
+        return Err("録音データが短すぎるか不正な WAV 形式です".to_string());
+    }
+    if bytes.len() > STT_MAX_WAV_BYTES {
+        return Err("録音データのサイズが上限 (20MB) を超えています".to_string());
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("WAV ヘッダ (RIFF/WAVE) が不正です".to_string());
+    }
+    Ok(())
+}
+
+fn split_curl_body_and_code(stdout: &[u8]) -> (String, u16) {
+    let text = String::from_utf8_lossy(stdout);
+    if let Some(pos) = text.rfind(STT_HTTP_MARKER) {
+        let body = text[..pos].trim().to_string();
+        let code_str = text[pos + STT_HTTP_MARKER.len()..].trim();
+        let code = code_str.parse::<u16>().unwrap_or(0);
+        return (body, code);
+    }
+    (text.trim().to_string(), 0)
+}
+
+fn parse_stt_health_response(http_code: u16, body: &str) -> SttHealthResponse {
+    let parsed_json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let model = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let device = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("device"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let compute_type = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("compute_type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if http_code == 200 {
+        let status_ok = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("ready"))
+            .unwrap_or(false);
+        if status_ok {
+            let detail = match (&model, &device) {
+                (Some(m), Some(d)) => format!("稼働中 (model: {}, device: {})", m, d),
+                _ => "稼働中".to_string(),
+            };
+            return SttHealthResponse {
+                state: "ready".to_string(),
+                http_status: 200,
+                model,
+                device,
+                compute_type,
+                message: detail,
+            };
+        }
+        return SttHealthResponse {
+            state: "error".to_string(),
+            http_status: 200,
+            model,
+            device,
+            compute_type,
+            message: "別サービスが応答しています（STTBridge の応答形式ではありません）".to_string(),
+        };
+    }
+
+    if http_code == 503 {
+        return SttHealthResponse {
+            state: "starting".to_string(),
+            http_status: 503,
+            model,
+            device,
+            compute_type,
+            message: "準備中（モデル読み込みまたはウォームアップ中です。約1分後に再試行してください）"
+                .to_string(),
+        };
+    }
+
+    if http_code == 0 {
+        return SttHealthResponse {
+            state: "offline".to_string(),
+            http_status: 0,
+            model: None,
+            device: None,
+            compute_type: None,
+            message: "未接続（STTBridge が未起動または未導入です）".to_string(),
+        };
+    }
+
+    SttHealthResponse {
+        state: "error".to_string(),
+        http_status: http_code,
+        model,
+        device,
+        compute_type,
+        message: format!("エラー応答 (HTTP {})", http_code),
+    }
+}
+
+fn parse_stt_transcribe_response(
+    http_code: u16,
+    body: &str,
+) -> Result<SttTranscribeResponse, String> {
+    if http_code == 200 {
+        let val: serde_json::Value = serde_json::from_str(body)
+            .map_err(|e| format!("STTBridge の応答 JSON 解析に失敗しました: {}", e))?;
+        let text = val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let language = val
+            .get("language")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ja")
+            .to_string();
+        let duration_sec = val.get("duration_sec").and_then(|v| v.as_f64());
+        return Ok(SttTranscribeResponse {
+            text,
+            language,
+            duration_sec,
+        });
+    }
+
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("detail"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+
+    if http_code == 503 {
+        return Err("STTBridge が起動準備中（ウォームアップ中）です。しばらく待ってから再試行してください。".to_string());
+    }
+    if http_code == 400 {
+        return Err(if detail.is_empty() {
+            "音声データ形式エラー (HTTP 400)".to_string()
+        } else {
+            format!("音声データエラー: {}", detail)
+        });
+    }
+    Err(if detail.is_empty() {
+        format!("STTBridge 認識エラー (HTTP {})", http_code)
+    } else {
+        format!("STTBridge 認識エラー (HTTP {}): {}", http_code, detail)
+    })
+}
+
+fn spawn_curl_with_no_window(args: &[String]) -> Result<std::process::Child, String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to spawn curl.exe for STT: {}", e))
+}
+
+fn fetch_stt_health(base_url: &str, timeout_sec: u64) -> SttHealthResponse {
+    let health_url = format!("{}/health", base_url);
+    let max_t = timeout_sec.min(10).max(3).to_string();
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        max_t,
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        health_url,
+    ];
+    let child = match spawn_curl_with_no_window(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            return SttHealthResponse {
+                state: "error".to_string(),
+                http_status: 0,
+                model: None,
+                device: None,
+                compute_type: None,
+                message: e,
+            };
+        }
+    };
+    match child.wait_with_output() {
+        Ok(output) => {
+            let (body, code) = split_curl_body_and_code(&output.stdout);
+            if code == 0 {
+                return SttHealthResponse {
+                    state: "offline".to_string(),
+                    http_status: 0,
+                    model: None,
+                    device: None,
+                    compute_type: None,
+                    message: "未接続（STTBridge が未起動または未導入です）".to_string(),
+                };
+            }
+            parse_stt_health_response(code, &body)
+        }
+        Err(e) => SttHealthResponse {
+            state: "error".to_string(),
+            http_status: 0,
+            model: None,
+            device: None,
+            compute_type: None,
+            message: format!("接続確認に失敗しました: {}", e),
+        },
+    }
+}
+
+fn post_stt_wav_bytes(
+    base_url: &str,
+    wav_bytes: &[u8],
+    timeout_sec: u64,
+) -> Result<SttTranscribeResponse, String> {
+    use std::io::Write;
+    let stt_url = format!("{}/stt", base_url);
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        timeout_sec.to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Content-Type: audio/wav".to_string(),
+        "--data-binary".to_string(),
+        "@-".to_string(),
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        stt_url,
+    ];
+
+    let mut child = spawn_curl_with_no_window(&args)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(wav_bytes)
+            .map_err(|e| format!("音声データの送信に失敗しました: {}", e))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("STTBridge 応答待機に失敗しました: {}", e))?;
+
+    let (body, code) = split_curl_body_and_code(&output.stdout);
+    if code == 0 {
+        let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr_msg.to_ascii_lowercase().contains("timed out")
+            || stderr_msg.contains("28")
+        {
+            return Err(format!(
+                "STTBridge への認識リクエストがタイムアウトしました（{}秒）",
+                timeout_sec
+            ));
+        }
+        return Err("STTBridge に接続できませんでした（未起動または URL 不正の可能性があります）".to_string());
+    }
+
+    parse_stt_transcribe_response(code, &body)
+}
+
+#[tauri::command]
+async fn check_stt_bridge_health(
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<SttHealthResponse, String> {
+    let base_url = normalize_stt_base_url(&endpoint_url)?;
+    let timeout = clamp_stt_timeout_sec(timeout_sec);
+    tokio::task::spawn_blocking(move || fetch_stt_health(&base_url, timeout))
+        .await
+        .map_err(|e| format!("STT health task failed: {}", e))
+}
+
+#[tauri::command]
+async fn transcribe_stt_audio(
+    wav_base64: String,
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<SttTranscribeResponse, String> {
+    let base_url = normalize_stt_base_url(&endpoint_url)?;
+    let timeout = clamp_stt_timeout_sec(timeout_sec);
+    let clean_b64 = wav_base64
+        .trim()
+        .strip_prefix("data:audio/wav;base64,")
+        .unwrap_or(wav_base64.trim());
+    let wav_bytes = BASE64_STANDARD
+        .decode(clean_b64)
+        .map_err(|e| format!("WAV Base64 デコードに失敗しました: {}", e))?;
+    validate_wav_bytes(&wav_bytes)?;
+
+    tokio::task::spawn_blocking(move || post_stt_wav_bytes(&base_url, &wav_bytes, timeout))
+        .await
+        .map_err(|e| format!("STT worker task failed: {}", e))?
+}
+
 #[tauri::command]
 fn get_mcp_status(app: AppHandle) -> Result<mcp_server::McpServerStatus, String> {
     Ok(mcp_server::get_status(&app))
@@ -4038,7 +4427,9 @@ pub fn run() {
             save_lipsync_image,
             get_mcp_status,
             update_mcp_config,
-            regenerate_mcp_token
+            regenerate_mcp_token,
+            check_stt_bridge_health,
+            transcribe_stt_audio
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4232,6 +4623,24 @@ mod tests {
         let setting: serde_json::Value =
             serde_json::from_str(EMBEDDED_SETTING_JSON).expect("EMBEDDED_SETTING_JSON must be valid JSON");
         assert!(setting.get("idle_threshold_sec").is_some());
+        let stt = setting.get("stt").expect("stt section must exist in EMBEDDED_SETTING_JSON");
+        assert_eq!(stt.get("enabled").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            stt.get("endpoint_url").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:8081")
+        );
+        assert_eq!(
+            stt.get("recording_mode").and_then(|v| v.as_str()),
+            Some("toggle")
+        );
+        assert_eq!(
+            stt.get("silence_auto_stop").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            stt.get("ptt_key").and_then(|v| v.as_str()),
+            Some("ControlRight")
+        );
 
         let quotes: serde_json::Value =
             serde_json::from_str(EMBEDDED_QUOTES_JSON).expect("EMBEDDED_QUOTES_JSON must be valid JSON");
@@ -4841,5 +5250,112 @@ mod tests {
         assert!(!st_mouth_only.has_eye_close && st_mouth_only.has_mouth_open);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stt_url_timeout_wav_and_response_parsers() {
+        assert_eq!(
+            normalize_stt_base_url("  http://127.0.0.1:8081/  ").unwrap(),
+            "http://127.0.0.1:8081"
+        );
+        assert_eq!(
+            normalize_stt_base_url("http://127.0.0.1:8081/stt").unwrap(),
+            "http://127.0.0.1:8081"
+        );
+        assert_eq!(
+            normalize_stt_base_url("https://stt.local/v1/health").unwrap(),
+            "https://stt.local/v1"
+        );
+        assert!(normalize_stt_base_url("").is_err());
+        assert!(normalize_stt_base_url("ftp://127.0.0.1:8081").is_err());
+
+        assert_eq!(clamp_stt_timeout_sec(None), STT_DEFAULT_TIMEOUT_SEC);
+        assert_eq!(clamp_stt_timeout_sec(Some(1)), STT_MIN_TIMEOUT_SEC);
+        assert_eq!(clamp_stt_timeout_sec(Some(45)), 45);
+        assert_eq!(clamp_stt_timeout_sec(Some(999)), STT_MAX_TIMEOUT_SEC);
+
+        let mut valid_wav = vec![0u8; 44];
+        valid_wav[0..4].copy_from_slice(b"RIFF");
+        valid_wav[8..12].copy_from_slice(b"WAVE");
+        assert!(validate_wav_bytes(&valid_wav).is_ok());
+        assert!(validate_wav_bytes(&valid_wav[..20]).is_err());
+        assert!(validate_wav_bytes(&[0u8; 44]).is_err());
+
+        let h_ok = parse_stt_health_response(
+            200,
+            r#"{"status":"ok","model":"small","device":"cpu","compute_type":"int8"}"#,
+        );
+        assert_eq!(h_ok.state, "ready");
+        assert_eq!(h_ok.model.as_deref(), Some("small"));
+
+        let h_starting = parse_stt_health_response(503, r#"{"status":"starting"}"#);
+        assert_eq!(h_starting.state, "starting");
+
+        let h_other = parse_stt_health_response(200, r#"{"hello":"world"}"#);
+        assert_eq!(h_other.state, "error");
+
+        let h_offline = parse_stt_health_response(0, "");
+        assert_eq!(h_offline.state, "offline");
+
+        let t_ok = parse_stt_transcribe_response(
+            200,
+            r#"{"text":"  こんにちは  ","language":"ja","duration_sec":2.5}"#,
+        )
+        .unwrap();
+        assert_eq!(t_ok.text, "こんにちは");
+        assert_eq!(t_ok.language, "ja");
+
+        let t_empty = parse_stt_transcribe_response(200, r#"{"text":"   ","language":"ja"}"#).unwrap();
+        assert_eq!(t_empty.text, "");
+
+        assert!(parse_stt_transcribe_response(400, r#"{"error":"invalid_wav"}"#).is_err());
+        assert!(parse_stt_transcribe_response(503, "").is_err());
+    }
+
+    #[test]
+    fn test_write_plugin_configs_to_dir_persists_stt_recording_mode() {
+        let dir = std::env::temp_dir().join(format!("muse_stt_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let setting_ptt = serde_json::json!({
+            "avatar_name": "ラッキー",
+            "stt": {
+                "enabled": true,
+                "endpoint_url": "http://127.0.0.1:8081",
+                "timeout_sec": 30,
+                "auto_send": false,
+                "recording_mode": "ptt",
+                "silence_auto_stop": true,
+                "ptt_key": "ControlRight"
+            }
+        });
+        let quotes = serde_json::json!({
+            "touch_reactions": ["テスト"]
+        });
+
+        write_plugin_configs_to_dir(&dir, &setting_ptt, &quotes).unwrap();
+
+        let saved_str = fs::read_to_string(dir.join("setting.json")).unwrap();
+        let saved_val: serde_json::Value = serde_json::from_str(&saved_str).unwrap();
+        assert_eq!(saved_val["avatar_name"], "ラッキー");
+        assert_eq!(saved_val["stt"]["recording_mode"], "ptt");
+        assert_eq!(saved_val["stt"]["silence_auto_stop"], true);
+        assert_eq!(saved_val["stt"]["ptt_key"], "ControlRight");
+
+        let saved_quotes_str = fs::read_to_string(dir.join("plugin").join("quotes.json")).unwrap();
+        let saved_quotes: serde_json::Value = serde_json::from_str(&saved_quotes_str).unwrap();
+        assert_eq!(saved_quotes["touch_reactions"][0], "テスト");
+
+        let mut setting_toggle = saved_val.clone();
+        setting_toggle["stt"]["recording_mode"] = serde_json::json!("toggle");
+        write_plugin_configs_to_dir(&dir, &setting_toggle, &saved_quotes).unwrap();
+
+        let reloaded_str = fs::read_to_string(dir.join("setting.json")).unwrap();
+        let reloaded_val: serde_json::Value = serde_json::from_str(&reloaded_str).unwrap();
+        assert_eq!(reloaded_val["stt"]["recording_mode"], "toggle");
+        assert_eq!(reloaded_val["stt"]["ptt_key"], "ControlRight");
+        assert_eq!(reloaded_val["avatar_name"], "ラッキー");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

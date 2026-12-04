@@ -87,6 +87,10 @@ const mascotBubbleOptions = document.getElementById('mascot-bubble-options');
 const mascotInputBar = document.getElementById('mascot-input-bar');
 const mascotInputField = document.getElementById('mascot-input-field');
 const btnMascotInputSend = document.getElementById('btn-mascot-input-send');
+const btnMascotInputMic = document.getElementById('btn-mascot-input-mic');
+const mascotMicIcon = document.getElementById('mascot-mic-icon');
+const mascotMicModeBadge = document.getElementById('mascot-mic-mode-badge');
+const mascotSttStatus = document.getElementById('mascot-stt-status');
 const btnMascotInputClose = document.getElementById('btn-mascot-input-close');
 const btnMascotQuickInput = document.getElementById('btn-mascot-quick-input');
 const mascotShortcutChips = document.getElementById('mascot-shortcut-chips');
@@ -365,6 +369,21 @@ const TTS_DEFAULT_ENDPOINT_URL = 'http://127.0.0.1:8080/tts';
 const TTS_MAX_CHARS = 1000;
 const TTS_CHUNK_MIN_CHARS = 10;
 const TTS_CHUNK_SOFT_MAX_CHARS = 50;
+const STT_DEFAULT_ENDPOINT_URL = 'http://127.0.0.1:8081';
+const MIC_MODE_LONG_PRESS_MS = 600;
+
+let sttRecorder = null;
+let isSttRecording = false;
+let isSttStarting = false;
+let isSttTranscribing = false;
+let isKeyboardPttActive = false;
+let pttReleaseRequested = false;
+let pttReleaseCleanup = null;
+let sttStatusClearTimer = null;
+let micLongPressTimer = null;
+let micLongPressCleanup = null;
+let suppressNextMicClick = false;
+let isSttModeSwitching = false;
 
 let currentTtsAudio = null;
 let currentTtsAudioCancel = null;
@@ -1763,8 +1782,9 @@ function renderMascotShortcuts() {
   });
 }
 
-function openMascotInput() {
+function openMascotInput(options = {}) {
   if (!mascotInputBar || !mascotInputField) return;
+  const initialText = typeof options?.initialText === 'string' ? options.initialText : '';
   getAudioContext();
   hideMascotBubble();
   updateMascotBubbleDirection();
@@ -1772,16 +1792,30 @@ function openMascotInput() {
     renderMascotShortcuts();
   }
   resetMascotShortcutSelection();
+  clearMascotSttStatus();
+  syncMascotSttMicVisibility();
   mascotInputBar.classList.remove('hidden');
-  mascotInputField.value = '';
+  mascotInputField.value = initialText;
+  mascotInputField.focus();
+  if (typeof mascotInputField.setSelectionRange === 'function') {
+    mascotInputField.setSelectionRange(initialText.length, initialText.length);
+  }
   scheduleSyncMascotHitRects();
   playTouchReactionSound();
   setTimeout(() => {
+    if (!mascotInputBar || mascotInputBar.classList.contains('hidden')) return;
+    const wasFocused = document.activeElement === mascotInputField;
     mascotInputField.focus();
+    if (!wasFocused && typeof mascotInputField.setSelectionRange === 'function') {
+      const len = mascotInputField.value.length;
+      mascotInputField.setSelectionRange(len, len);
+    }
   }, 60);
 }
 
 function closeMascotInput() {
+  cancelMascotSttRecording();
+  clearMascotSttStatus();
   if (mascotInputField) {
     mascotInputField.blur();
     mascotInputField.value = '';
@@ -1794,6 +1828,331 @@ function closeMascotInput() {
     window.focus();
   } catch (_) {}
   flushPendingUpdateBubble(300);
+}
+
+// ==========================================
+// 音声入力（外部 STT ブリッジ連携）制御 (Issue #84)
+// ==========================================
+function formatSttSeconds(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function setMascotSttStatus(text, kind = 'info', autoHideMs = 0) {
+  if (sttStatusClearTimer) {
+    clearTimeout(sttStatusClearTimer);
+    sttStatusClearTimer = null;
+  }
+  if (!mascotSttStatus) return;
+  if (!text) {
+    mascotSttStatus.textContent = '';
+    mascotSttStatus.className = 'mascot-stt-status hidden';
+    scheduleSyncMascotHitRects();
+    return;
+  }
+  mascotSttStatus.textContent = text;
+  mascotSttStatus.className = `mascot-stt-status is-${kind}`;
+  scheduleSyncMascotHitRects();
+  if (autoHideMs > 0) {
+    sttStatusClearTimer = setTimeout(() => {
+      clearMascotSttStatus();
+    }, autoHideMs);
+  }
+}
+
+function clearMascotSttStatus() {
+  setMascotSttStatus('', 'info', 0);
+}
+
+function getSttRecordingMode() {
+  return pluginSettings?.stt?.recording_mode === 'ptt' ? 'ptt' : 'toggle';
+}
+
+function getSttPttKeyCode() {
+  const sttAudio = window.MascotSttAudio;
+  const raw = pluginSettings?.stt?.ptt_key;
+  if (sttAudio && typeof sttAudio.isAllowedPttKeyCode === 'function') {
+    return sttAudio.isAllowedPttKeyCode(raw) ? raw.trim() : sttAudio.DEFAULT_PTT_KEY;
+  }
+  return (typeof raw === 'string' && raw.trim()) ? raw.trim() : 'ControlRight';
+}
+
+function getSttPttKeyLabel() {
+  const code = getSttPttKeyCode();
+  const sttAudio = window.MascotSttAudio;
+  if (sttAudio && typeof sttAudio.formatPttKeyLabel === 'function') {
+    return sttAudio.formatPttKeyLabel(code);
+  }
+  return code;
+}
+
+function getSttRecordingHintText() {
+  const isPtt = getSttRecordingMode() === 'ptt';
+  const silenceAuto = pluginSettings?.stt?.silence_auto_stop === true;
+  if (isPtt) {
+    return silenceAuto ? '離す／無音で自動認識' : '離すと停止・認識';
+  }
+  return silenceAuto ? '無音で自動停止／押して停止' : 'もう一度押すと停止・認識';
+}
+
+function syncMascotSttMicVisibility() {
+  if (!btnMascotInputMic) return;
+  const enabled = !!(pluginSettings && pluginSettings.stt && pluginSettings.stt.enabled);
+  if (enabled) {
+    btnMascotInputMic.classList.remove('hidden');
+    updateMascotMicButtonVisual();
+  } else {
+    cancelMascotSttRecording();
+    clearMascotSttStatus();
+    btnMascotInputMic.classList.add('hidden');
+  }
+  scheduleSyncMascotHitRects();
+}
+
+function updateMascotMicButtonVisual() {
+  if (!btnMascotInputMic) return;
+  const isPtt = getSttRecordingMode() === 'ptt';
+  const pttLabel = getSttPttKeyLabel();
+  const modeLabel = isPtt ? 'PTT' : 'トグル';
+  btnMascotInputMic.classList.remove('is-recording', 'is-transcribing');
+  btnMascotInputMic.classList.toggle('is-mode-ptt', isPtt);
+  btnMascotInputMic.dataset.recordingMode = isPtt ? 'ptt' : 'toggle';
+  if (mascotMicModeBadge) {
+    mascotMicModeBadge.textContent = modeLabel;
+  }
+  const setMicGlyph = (glyph) => {
+    if (mascotMicIcon) {
+      mascotMicIcon.textContent = glyph;
+    } else {
+      btnMascotInputMic.textContent = glyph;
+    }
+  };
+  if (isSttRecording) {
+    btnMascotInputMic.classList.add('is-recording');
+    setMicGlyph('⏹');
+    btnMascotInputMic.title = isPtt
+      ? `音声入力 [${modeLabel}]：離すと録音を停止して認識します`
+      : `音声入力 [${modeLabel}]：クリックで録音を停止して認識する`;
+    btnMascotInputMic.disabled = false;
+  } else if (isSttTranscribing) {
+    btnMascotInputMic.classList.add('is-transcribing');
+    setMicGlyph('⏳');
+    btnMascotInputMic.title = '音声を認識中...';
+    btnMascotInputMic.disabled = true;
+  } else {
+    setMicGlyph('🎤');
+    btnMascotInputMic.title = isPtt
+      ? `音声入力 [${modeLabel}]（ボタン または ${pttLabel} を押している間だけ録音・右クリックでトグルへ切替）`
+      : `音声入力 [${modeLabel}]（クリックで録音開始／停止・長押しまたは右クリックでPTTへ切替）`;
+    btnMascotInputMic.disabled = false;
+  }
+}
+
+function cleanupMicLongPress() {
+  if (micLongPressTimer) {
+    clearTimeout(micLongPressTimer);
+    micLongPressTimer = null;
+  }
+  if (typeof micLongPressCleanup === 'function') {
+    micLongPressCleanup();
+    micLongPressCleanup = null;
+  }
+}
+
+async function toggleSttRecordingMode() {
+  if (!(pluginSettings?.stt?.enabled)) return false;
+  if (isSttRecording || isSttStarting || isSttTranscribing || isSttModeSwitching) return false;
+
+  isSttModeSwitching = true;
+  const prevMode = getSttRecordingMode();
+  const nextMode = prevMode === 'ptt' ? 'toggle' : 'ptt';
+  const nextLabel = nextMode === 'ptt' ? 'PTT（押している間だけ録音）' : 'トグル（クリックで開始／停止）';
+
+  if (!pluginSettings.stt) pluginSettings.stt = {};
+  pluginSettings.stt.recording_mode = nextMode;
+  updateMascotMicButtonVisual();
+
+  try {
+    let latestConfigs = null;
+    try {
+      latestConfigs = await invoke('get_plugin_configs');
+    } catch (_) {}
+
+    const baseSetting = (latestConfigs && latestConfigs.setting && typeof latestConfigs.setting === 'object')
+      ? { ...latestConfigs.setting }
+      : { ...(pluginSettings || {}) };
+    const baseStt = (baseSetting.stt && typeof baseSetting.stt === 'object')
+      ? { ...baseSetting.stt }
+      : { ...(pluginSettings.stt || {}) };
+    baseStt.recording_mode = nextMode;
+    baseSetting.stt = baseStt;
+
+    const latestQuotes = (latestConfigs && latestConfigs.quotes && typeof latestConfigs.quotes === 'object')
+      ? latestConfigs.quotes
+      : {};
+
+    await invoke('save_plugin_configs', {
+      setting: baseSetting,
+      quotes: latestQuotes,
+    });
+    pluginSettings = baseSetting;
+    updateMascotMicButtonVisual();
+    setMascotSttStatus(`🎙️ 録音方式を「${nextLabel}」に切り替えました`, 'info', 2800);
+    playTouchReactionSound();
+    return true;
+  } catch (err) {
+    if (!pluginSettings.stt) pluginSettings.stt = {};
+    pluginSettings.stt.recording_mode = prevMode;
+    updateMascotMicButtonVisual();
+    const msg = (err && err.message) ? err.message : String(err);
+    setMascotSttStatus(`録音方式の保存に失敗しました: ${msg}`, 'error', 4000);
+    return false;
+  } finally {
+    isSttModeSwitching = false;
+  }
+}
+
+function cleanupPttListeners() {
+  if (typeof pttReleaseCleanup === 'function') {
+    pttReleaseCleanup();
+    pttReleaseCleanup = null;
+  }
+}
+
+function cancelMascotSttRecording() {
+  cleanupMicLongPress();
+  cleanupPttListeners();
+  isKeyboardPttActive = false;
+  isSttRecording = false;
+  isSttStarting = false;
+  isSttTranscribing = false;
+  pttReleaseRequested = false;
+  if (sttRecorder) {
+    try { sttRecorder.cancel(); } catch (_) {}
+  }
+  updateMascotMicButtonVisual();
+}
+
+async function startMascotSttRecording() {
+  if (!(pluginSettings?.stt?.enabled)) return false;
+  if (isSttRecording || isSttStarting || isSttTranscribing) return false;
+
+  const sttAudio = window.MascotSttAudio;
+  if (!sttAudio || typeof sttAudio.createMicRecorder !== 'function') {
+    setMascotSttStatus('音声録音モジュールの読み込みに失敗しました', 'error', 5000);
+    return false;
+  }
+
+  const sttCfg = pluginSettings.stt || {};
+  const silenceAutoStop = sttCfg.silence_auto_stop === true;
+  sttRecorder = sttAudio.createMicRecorder({
+    silenceAutoStop,
+    silenceDurationMs: 1800,
+    onAutoStop: () => {
+      if (isSttRecording && !isSttTranscribing) {
+        stopAndTranscribeMascotStt('silence');
+      }
+    },
+    onTick: (sec) => {
+      if (isSttRecording) {
+        setMascotSttStatus(`● 録音中 ${formatSttSeconds(sec)}（${getSttRecordingHintText()}）`, 'recording', 0);
+      }
+    }
+  });
+
+  try {
+    isSttStarting = true;
+    isSttRecording = true;
+    pttReleaseRequested = false;
+    updateMascotMicButtonVisual();
+    setMascotSttStatus(`● 録音中 0:00（${getSttRecordingHintText()}）`, 'recording', 0);
+    await sttRecorder.start();
+    isSttStarting = false;
+    if (pttReleaseRequested && isSttRecording) {
+      pttReleaseRequested = false;
+      await stopAndTranscribeMascotStt('ptt_release');
+    }
+    return true;
+  } catch (err) {
+    isSttStarting = false;
+    isSttRecording = false;
+    pttReleaseRequested = false;
+    cleanupPttListeners();
+    updateMascotMicButtonVisual();
+    const msg = (err && err.message) ? err.message : String(err);
+    setMascotSttStatus(`マイクを開始できませんでした: ${msg}`, 'error', 6000);
+    return false;
+  }
+}
+
+async function stopAndTranscribeMascotStt(triggerReason = 'manual') {
+  cleanupPttListeners();
+  if (isSttStarting) {
+    pttReleaseRequested = true;
+    return;
+  }
+  if (!isSttRecording || isSttTranscribing || !sttRecorder) return;
+
+  isSttRecording = false;
+  isSttTranscribing = true;
+  updateMascotMicButtonVisual();
+  const loadingText = triggerReason === 'silence'
+    ? '⏳ 無音を検知し認識中...'
+    : '⏳ 音声を認識中...';
+  setMascotSttStatus(loadingText, 'transcribing', 0);
+
+  try {
+    const recorded = await sttRecorder.stop();
+    const sttCfg = pluginSettings.stt || {};
+    const res = await invoke('transcribe_stt_audio', {
+      wavBase64: recorded.wavBase64,
+      endpointUrl: sttCfg.endpoint_url || STT_DEFAULT_ENDPOINT_URL,
+      timeoutSec: Number(sttCfg.timeout_sec) || 30
+    });
+    const recognizedText = (res && typeof res.text === 'string') ? res.text.trim() : '';
+    if (!recognizedText) {
+      setMascotSttStatus('音声を認識できませんでした。もう一度お試しください。', 'error', 5000);
+      return;
+    }
+    if (mascotInputField) {
+      const current = mascotInputField.value.trim();
+      mascotInputField.value = current ? `${current} ${recognizedText}` : recognizedText;
+      mascotInputField.focus();
+    }
+    if (sttCfg.auto_send === true) {
+      clearMascotSttStatus();
+      await sendMascotQuickMessage();
+    } else {
+      setMascotSttStatus('認識完了：内容を確認して Enter で送信できます', 'success', 4000);
+    }
+  } catch (err) {
+    const msg = (err && err.message) ? err.message : String(err);
+    if (getSttRecordingMode() === 'ptt' && msg.includes('音声データを取得できませんでした')) {
+      setMascotSttStatus(
+        `PTT モードです：ボタンまたは ${getSttPttKeyLabel()} を押したまま話して離してください`,
+        'error',
+        5000
+      );
+    } else {
+      setMascotSttStatus(`音声認識エラー: ${msg}`, 'error', 6000);
+    }
+  } finally {
+    isKeyboardPttActive = false;
+    isSttTranscribing = false;
+    updateMascotMicButtonVisual();
+  }
+}
+
+async function toggleMascotSttRecording() {
+  if (!(pluginSettings?.stt?.enabled)) return;
+  if (isSttTranscribing) return;
+  if (!isSttRecording && !isSttStarting) {
+    await startMascotSttRecording();
+  } else {
+    await stopAndTranscribeMascotStt('toggle');
+  }
 }
 
 function toggleMascotInput() {
@@ -1901,8 +2260,9 @@ function commitPendingAssistantMessage() {
       loadUsageLimit(true);
     }
   }, 2000);
-  // ただしセッション画面表示中はカタカタ音・吹き出し再生を抑止 (Issue #29)
-  if (document.body.classList.contains('mode-mascot') && !isSessionVisible) {
+  // ただしセッション画面表示中やクイック入力バー展開中は入力阻害を防ぐため吹き出し再生を抑止 (Issue #29)
+  const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+  if (document.body.classList.contains('mode-mascot') && !isSessionVisible && !isInputActive) {
     playLupinTyping(textToPlay, [], { speakOnCommit: true });
   }
 
@@ -2004,6 +2364,15 @@ let pluginSettings = {
     endpoint_url: 'http://127.0.0.1:8080/tts',
     volume: 80,
     timeout_sec: 30
+  },
+  stt: {
+    enabled: false,
+    endpoint_url: 'http://127.0.0.1:8081',
+    timeout_sec: 30,
+    auto_send: false,
+    recording_mode: 'toggle',
+    silence_auto_stop: false,
+    ptt_key: 'ControlRight'
   },
   live_quotes: {
     enabled: false,
@@ -2472,6 +2841,26 @@ function applyPluginConfigs(setting, quotes) {
         timeout_sec: Number.isFinite(rawTimeout) ? Math.max(2, Math.min(60, rawTimeout)) : 30
       };
     }
+    if (setting.stt && typeof setting.stt === 'object') {
+      const s = setting.stt;
+      const rawSttUrl = typeof s.endpoint_url === 'string' ? s.endpoint_url.trim() : '';
+      const rawSttTimeout = Number(s.timeout_sec);
+      const sttAudio = window.MascotSttAudio;
+      const rawPttKey = typeof s.ptt_key === 'string' ? s.ptt_key.trim() : '';
+      const validPttKey = (sttAudio && typeof sttAudio.isAllowedPttKeyCode === 'function')
+        ? (sttAudio.isAllowedPttKeyCode(rawPttKey) ? rawPttKey : sttAudio.DEFAULT_PTT_KEY)
+        : (rawPttKey || 'ControlRight');
+      pluginSettings.stt = {
+        enabled: s.enabled === true,
+        endpoint_url: rawSttUrl || STT_DEFAULT_ENDPOINT_URL,
+        timeout_sec: Number.isFinite(rawSttTimeout) ? Math.max(5, Math.min(120, rawSttTimeout)) : 30,
+        auto_send: s.auto_send === true,
+        recording_mode: s.recording_mode === 'ptt' ? 'ptt' : 'toggle',
+        silence_auto_stop: s.silence_auto_stop === true,
+        ptt_key: validPttKey
+      };
+    }
+    syncMascotSttMicVisibility();
     if (setting.live_quotes && typeof setting.live_quotes === 'object') {
       const lq = setting.live_quotes;
       pluginSettings.live_quotes = {
@@ -3733,6 +4122,237 @@ window.addEventListener('DOMContentLoaded', async () => {
       toggleMascotInput();
     });
   }
+  if (btnMascotInputMic) {
+    btnMascotInputMic.addEventListener('mousedown', (e) => {
+      e.stopPropagation();
+    });
+    btnMascotInputMic.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      cleanupMicLongPress();
+      suppressNextMicClick = false;
+      if (isSttRecording || isSttStarting || isSttTranscribing) return;
+      toggleSttRecordingMode();
+    });
+    btnMascotInputMic.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      e.stopPropagation();
+      suppressNextMicClick = false;
+      if (getSttRecordingMode() === 'ptt') {
+        e.preventDefault();
+        if (isSttRecording || isSttStarting || isSttTranscribing) return;
+        cleanupPttListeners();
+        const onRelease = () => {
+          cleanupPttListeners();
+          stopAndTranscribeMascotStt('ptt_release');
+        };
+        window.addEventListener('pointerup', onRelease, { once: true });
+        window.addEventListener('pointercancel', onRelease, { once: true });
+        pttReleaseCleanup = () => {
+          window.removeEventListener('pointerup', onRelease);
+          window.removeEventListener('pointercancel', onRelease);
+        };
+        startMascotSttRecording();
+        return;
+      }
+
+      // トグルモード時は長押し (MIC_MODE_LONG_PRESS_MS) で PTT へ切替（録音中は無視）
+      if (isSttRecording || isSttStarting || isSttTranscribing || isSttModeSwitching) return;
+      cleanupMicLongPress();
+      let longPressFired = false;
+      const onPressEnd = () => {
+        if (!longPressFired) {
+          cleanupMicLongPress();
+        } else {
+          // ポインタがボタン外に出て click が発生しないケースでも残留フラグをリセット
+          setTimeout(() => {
+            suppressNextMicClick = false;
+          }, 50);
+        }
+      };
+      const onLeave = () => {
+        if (!longPressFired) {
+          cleanupMicLongPress();
+        }
+      };
+      micLongPressTimer = setTimeout(() => {
+        micLongPressTimer = null;
+        longPressFired = true;
+        suppressNextMicClick = true;
+        cleanupMicLongPress();
+        window.addEventListener(
+          'pointerup',
+          () => {
+            setTimeout(() => {
+              suppressNextMicClick = false;
+            }, 50);
+          },
+          { once: true }
+        );
+        toggleSttRecordingMode();
+      }, MIC_MODE_LONG_PRESS_MS);
+      window.addEventListener('pointerup', onPressEnd, { once: true });
+      window.addEventListener('pointercancel', onPressEnd, { once: true });
+      btnMascotInputMic.addEventListener('pointerleave', onLeave, { once: true });
+      micLongPressCleanup = () => {
+        window.removeEventListener('pointerup', onPressEnd);
+        window.removeEventListener('pointercancel', onPressEnd);
+        btnMascotInputMic.removeEventListener('pointerleave', onLeave);
+      };
+    });
+    btnMascotInputMic.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      if (suppressNextMicClick) {
+        suppressNextMicClick = false;
+        return;
+      }
+      if (getSttRecordingMode() === 'ptt') return;
+      toggleMascotSttRecording();
+    });
+  }
+
+  // 吹き出し表示中のキー判定・クイック入力起動およびキーボード PTT 制御 (Issue #84 / 吹き出しクイック起動)
+  const NON_CHAR_MODIFIER_OR_CONTROL_KEYS = new Set([
+    'Shift', 'Control', 'Alt', 'Meta', 'OS', 'AltGraph',
+    'CapsLock', 'NumLock', 'ScrollLock', 'Fn', 'FnLock',
+    'Super', 'Hyper', 'Symbol', 'SymbolLock', 'Dead', 'Unidentified',
+  ]);
+  const classifyBubbleQuickOpenKey = (e, options = {}) => {
+    const key = typeof e?.key === 'string' ? e.key : '';
+    if (key === 'Escape') {
+      return { action: 'close_bubble' };
+    }
+    if (options.isPttKey) {
+      return { action: 'open_ptt' };
+    }
+    if (e?.ctrlKey || e?.altKey || e?.metaKey) {
+      return { action: 'ignore' };
+    }
+    if (NON_CHAR_MODIFIER_OR_CONTROL_KEYS.has(key)) {
+      return { action: 'ignore' };
+    }
+    if (key === 'Process' || e?.isComposing) {
+      return { action: 'open_ime' };
+    }
+    const activeTag = options.activeTag || '';
+    if (activeTag === 'BUTTON' && (key === 'Enter' || key === ' ')) {
+      return { action: 'ignore' };
+    }
+    if ([...key].length === 1) {
+      const cp = key.codePointAt(0) ?? 0;
+      if (cp >= 0x20 && cp !== 0x7f) {
+        return { action: 'open_char', text: key };
+      }
+    }
+    if (key === 'Enter') {
+      return { action: 'open_empty' };
+    }
+    return { action: 'ignore' };
+  };
+
+  if (typeof window.__MASCOT_PTT_KEY_LISTENERS_CLEANUP__ === 'function') {
+    window.__MASCOT_PTT_KEY_LISTENERS_CLEANUP__();
+  }
+  const handlePttKeyDown = (e) => {
+    if (e.key === 'Escape' && (isSttRecording || isSttStarting)) {
+      e.preventDefault();
+      cancelMascotSttRecording();
+      clearMascotSttStatus();
+      return;
+    }
+
+    const isInputBarHidden = !mascotInputBar || mascotInputBar.classList.contains('hidden');
+    const isBubbleVisible = Boolean(
+      document.body.classList.contains('mode-mascot')
+      && !isSessionVisible
+      && mascotBubble
+      && !mascotBubble.classList.contains('hidden')
+      && isInputBarHidden
+    );
+    const activeEl = document.activeElement;
+    const activeTag = activeEl && typeof activeEl.tagName === 'string' ? activeEl.tagName.toUpperCase() : '';
+    const isEditableFocus = Boolean(
+      activeEl && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || activeEl.isContentEditable)
+    );
+    const isPttConfiguredKey = Boolean(
+      pluginSettings?.stt?.enabled === true
+      && getSttRecordingMode() === 'ptt'
+      && !e.isComposing
+      && e.code === getSttPttKeyCode()
+    );
+
+    if (isBubbleVisible && !isEditableFocus) {
+      const decision = classifyBubbleQuickOpenKey(e, {
+        isPttKey: isPttConfiguredKey,
+        activeTag,
+      });
+      if (decision.action === 'close_bubble') {
+        e.preventDefault();
+        hideMascotBubble();
+        return;
+      }
+      if (decision.action === 'open_ptt') {
+        if (e.repeat || isSttRecording || isSttStarting || isSttTranscribing) return;
+        e.preventDefault();
+        openMascotInput();
+        isKeyboardPttActive = true;
+        startMascotSttRecording();
+        return;
+      }
+      if (decision.action === 'open_char') {
+        if (e.repeat) return;
+        e.preventDefault();
+        openMascotInput({ initialText: decision.text });
+        return;
+      }
+      if (decision.action === 'open_ime') {
+        if (e.repeat) return;
+        openMascotInput();
+        return;
+      }
+      if (decision.action === 'open_empty') {
+        if (e.repeat) return;
+        e.preventDefault();
+        openMascotInput();
+        return;
+      }
+      return;
+    }
+
+    if (pluginSettings?.stt?.enabled !== true) return;
+    if (getSttRecordingMode() !== 'ptt') return;
+    if (isInputBarHidden) return;
+    if (e.isComposing || e.repeat) return;
+    if (e.code !== getSttPttKeyCode()) return;
+    if (isSttRecording || isSttStarting || isSttTranscribing) return;
+
+    e.preventDefault();
+    isKeyboardPttActive = true;
+    startMascotSttRecording();
+  };
+  const handlePttKeyUp = (e) => {
+    if (!isKeyboardPttActive) return;
+    if (e.code !== getSttPttKeyCode()) return;
+    e.preventDefault();
+    isKeyboardPttActive = false;
+    stopAndTranscribeMascotStt('ptt_release');
+  };
+  const handlePttWindowBlur = () => {
+    if (isKeyboardPttActive) {
+      isKeyboardPttActive = false;
+      cancelMascotSttRecording();
+      clearMascotSttStatus();
+    }
+  };
+  window.addEventListener('keydown', handlePttKeyDown);
+  window.addEventListener('keyup', handlePttKeyUp);
+  window.addEventListener('blur', handlePttWindowBlur);
+  window.__MASCOT_PTT_KEY_LISTENERS_CLEANUP__ = () => {
+    window.removeEventListener('keydown', handlePttKeyDown);
+    window.removeEventListener('keyup', handlePttKeyUp);
+    window.removeEventListener('blur', handlePttWindowBlur);
+  };
   if (btnMascotInputSend) {
     btnMascotInputSend.addEventListener('click', (e) => {
       e.stopPropagation();

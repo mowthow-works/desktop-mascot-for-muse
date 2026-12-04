@@ -68,6 +68,13 @@ IDLE 中に気まぐれで再生されるアクション動画を追加できま
 | `tts.endpoint_url` | 外部 TTS ブリッジのエンドポイント URL（`POST` で UTF-8 テキストを送信し MP3/WAV を受信。デフォルト: `http://127.0.0.1:8080/tts`） |
 | `tts.volume` | TTS 読み上げの音量パーセント（`0`〜`100`、デフォルト: `80`） |
 | `tts.timeout_sec` | TTS 音声生成のタイムアウト秒数（`2`〜`60`、デフォルト: `30`）。超過・未接続時は無音フォールバック |
+| `stt.enabled` | 外部 STT ブリッジによるクイック入力バー音声入力の有効/無効（`true` / `false`、デフォルト: `false`） |
+| `stt.endpoint_url` | 外部 STT ブリッジのエンドポイント URL（`GET /health`・`POST /stt` を呼び出し。デフォルト: `http://127.0.0.1:8081`） |
+| `stt.timeout_sec` | STT 認識リクエストのタイムアウト秒数（`5`〜`120`、デフォルト: `30`） |
+| `stt.auto_send` | 音声認識完了後に確認せず自動送信するかどうか（`true` / `false`、デフォルト: `false`） |
+| `stt.recording_mode` | 録音方式（`"toggle"`：クリック開始／停止、`"ptt"`：押している間だけ録音。デフォルト: `"toggle"`） |
+| `stt.silence_auto_stop` | 発話後の連続無音（約 1.8 秒）を検知して自動で録音停止・認識へ進むかどうか（`true` / `false`、デフォルト: `false`） |
+| `stt.ptt_key` | PTT モード時のキーボードショートカット `KeyboardEvent.code`（デフォルト: `"ControlRight"`、設定画面から割り当て変更可） |
 
 ---
 

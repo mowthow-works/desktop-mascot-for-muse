@@ -98,6 +98,27 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               };
               return window.__MOCK_MCP_STATUS__;
             }
+            if (cmd === 'check_stt_bridge_health') {
+              if (window.__MOCK_STT_HEALTH__) return window.__MOCK_STT_HEALTH__;
+              return {
+                state: 'ready',
+                http_status: 200,
+                model: 'small',
+                device: 'cpu',
+                compute_type: 'int8',
+                message: '稼働中 (model: small, device: cpu)',
+              };
+            }
+            if (cmd === 'transcribe_stt_audio') {
+              if (window.__MOCK_STT_ERROR__) {
+                throw new Error(window.__MOCK_STT_ERROR__);
+              }
+              return {
+                text: window.__MOCK_STT_TEXT__ ?? '明日の予定を教えて',
+                language: 'ja',
+                duration_sec: 1.8,
+              };
+            }
             if (cmd === 'get_session_status') {
               return {
                 exists: true,
@@ -106,6 +127,12 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               };
             }
             if (cmd === 'get_avatar_video_pack') {
+              let persistedStt = null;
+              try {
+                const raw = sessionStorage.getItem('__MOCK_PERSISTED_STT_SETTING__');
+                if (raw) persistedStt = JSON.parse(raw);
+              } catch (_) {}
+              const resolvedStt = persistedStt || window.__MOCK_STT_SETTING__;
               return {
                 idle: 'data:video/mp4;base64,AAAA',
                 waking: 'data:video/mp4;base64,BBBB',
@@ -117,6 +144,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
                   sound_enabled: false,
                   bubble_display_duration_sec: 30,
                   idle_threshold_sec: 180,
+                  ...(resolvedStt ? { stt: resolvedStt } : {}),
                 },
                 quotes: {},
               };
@@ -146,6 +174,12 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               };
             }
             if (cmd === 'get_plugin_configs') {
+              let persistedStt = null;
+              try {
+                const raw = sessionStorage.getItem('__MOCK_PERSISTED_STT_SETTING__');
+                if (raw) persistedStt = JSON.parse(raw);
+              } catch (_) {}
+              const resolvedStt = persistedStt || window.__MOCK_STT_SETTING__;
               return {
                 setting: {
                   avatar_name: 'ラッキー',
@@ -156,6 +190,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
                   touch_reaction_duration_sec: 8,
                   sound_enabled: true,
                   sound_volume: 45,
+                  ...(resolvedStt ? { stt: resolvedStt } : {}),
                   live_quotes: {
                     enabled: false,
                     target_mode: 'main',
@@ -173,6 +208,15 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
                   videos: {},
                 },
               };
+            }
+            if (cmd === 'save_plugin_configs') {
+              if (args?.setting?.stt) {
+                window.__MOCK_STT_SETTING__ = { ...args.setting.stt };
+                try {
+                  sessionStorage.setItem('__MOCK_PERSISTED_STT_SETTING__', JSON.stringify(window.__MOCK_STT_SETTING__));
+                } catch (_) {}
+              }
+              return true;
             }
             if (cmd === 'sync_mascot_bubble_direction') return true;
             return true;
@@ -615,5 +659,404 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
 
     await page.locator('#btn-copy-mcp-snippet').click();
     await expect(page.locator('#status-message')).toContainText('mcp_config.json');
+  });
+
+  test('Issue #84: クイック入力バーで STT OFF 時はマイク非表示、ON 時はトグル録音→入力欄反映→送信および未接続フォールバックが機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__MOCK_STT_RECORDER__ = {};
+    });
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    // 既定 OFF 時はマイクボタン非表示
+    await page.locator('#avatar-container').click({ button: 'right' });
+    await expect(page.locator('#mascot-input-bar')).toBeVisible();
+    await expect(page.locator('#btn-mascot-input-mic')).toBeHidden();
+    await page.locator('#btn-mascot-input-close').click();
+
+    // 設定更新で STT を ON にする
+    await page.evaluate(async () => {
+      window.__MOCK_STT_SETTING__ = {
+        enabled: true,
+        endpoint_url: 'http://127.0.0.1:8081',
+        timeout_sec: 30,
+        auto_send: false,
+      };
+      await window.__TAURI_LISTENERS__['settings-updated']();
+    });
+
+    await page.locator('#avatar-container').click({ button: 'right' });
+    await expect(page.locator('#btn-mascot-input-mic')).toBeVisible();
+
+    // 1. トグル録音 → 停止 → 入力欄へ反映 → 確認して送信
+    await page.locator('#btn-mascot-input-mic').click();
+    await expect(page.locator('#btn-mascot-input-mic')).toHaveClass(/is-recording/);
+    await expect(page.locator('#mascot-stt-status')).toContainText('録音中');
+
+    await page.locator('#btn-mascot-input-mic').click();
+    await expect(page.locator('#mascot-input-field')).toHaveValue('明日の予定を教えて');
+    await expect(page.locator('#mascot-stt-status')).toContainText('認識完了');
+
+    await page.locator('#btn-mascot-input-send').click();
+    const sentCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'send_chat_message' && c.args?.text === '明日の予定を教えて'
+      );
+    });
+    expect(sentCall).toBeTruthy();
+
+    // 2. ブリッジ未接続エラー時は安全にエラー表示し、通常の手入力送信を阻害しない
+    await page.waitForTimeout(900);
+    await page.evaluate(() => {
+      window.__MOCK_STT_ERROR__ = 'STTBridge に接続できませんでした';
+    });
+    await page.locator('#avatar-container').click({ button: 'right' });
+    await page.locator('#btn-mascot-input-mic').click();
+    await page.locator('#btn-mascot-input-mic').click();
+    await expect(page.locator('#mascot-stt-status')).toContainText('接続できませんでした');
+
+    await page.locator('#mascot-input-field').fill('通常入力フォールバック');
+    await page.locator('#btn-mascot-input-send').click();
+    const fallbackCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'send_chat_message' && c.args?.text === '通常入力フォールバック'
+      );
+    });
+    expect(fallbackCall).toBeTruthy();
+  });
+
+  test('Issue #84, #88: 設定画面で STT 音声入力設定の保存・接続テスト・認識テストが機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__MOCK_STT_RECORDER__ = {};
+    });
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await expect(page.locator('#stt-bridge-card')).toBeVisible();
+    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('未確認');
+    await expect(page.locator('#toggle-stt-enabled')).not.toBeChecked();
+    await expect(page.locator('#toggle-stt-auto-send')).not.toBeChecked();
+    await expect(page.locator('#toggle-stt-silence-auto-stop')).not.toBeChecked();
+    await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
+    await expect(page.locator('#input-stt-ptt-key')).toHaveValue('右 Ctrl (ControlRight)');
+    await expect(page.locator('#input-stt-endpoint-url')).toHaveValue('http://127.0.0.1:8081');
+    await expect(page.locator('#input-stt-timeout')).toHaveValue('30');
+
+    // 接続テスト（未接続時の導線表示 → 稼働中への切替）
+    await page.evaluate(() => {
+      window.__MOCK_STT_HEALTH__ = {
+        state: 'offline',
+        http_status: 0,
+        message: '未接続（STTBridge が未起動または未導入です）',
+      };
+    });
+    await page.locator('#btn-test-stt-health').click();
+    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('未接続');
+    await expect(page.locator('#stt-bridge-guide-box')).toBeVisible();
+
+    await page.evaluate(() => {
+      window.__MOCK_STT_HEALTH__ = null;
+    });
+    await page.locator('#btn-test-stt-health').click();
+    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('稼働中');
+    await expect(page.locator('#stt-bridge-guide-box')).toBeHidden();
+
+    // 認識テスト（トグル録音 → 結果表示）
+    await page.locator('#btn-test-stt-recognize').click();
+    await expect(page.locator('#stt-test-result')).toContainText('録音中');
+    await page.locator('#btn-test-stt-recognize').click();
+    await expect(page.locator('#stt-test-result')).toContainText('明日の予定を教えて');
+
+    // 設定変更して保存（PTT + キー変更 F8 + 無音自動停止 ON）
+    await page.locator('label.toggle-switch:has(#toggle-stt-enabled)').click();
+    await page.locator('label.toggle-switch:has(#toggle-stt-auto-send)').click();
+    await page.locator('label.toggle-switch:has(#toggle-stt-silence-auto-stop)').click();
+    await page.locator('#select-stt-recording-mode').selectOption('ptt');
+    await page.locator('#btn-capture-stt-ptt-key').click();
+    await page.keyboard.press('F8');
+    await expect(page.locator('#input-stt-ptt-key')).toHaveValue('F8');
+    await page.locator('#input-stt-endpoint-url').fill('http://127.0.0.1:18081');
+    await page.locator('#input-stt-timeout').fill('45');
+    await page.locator('#btn-save').click();
+
+    const saveSttCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_plugin_configs');
+    });
+    expect(saveSttCall).toBeTruthy();
+    expect(saveSttCall.args.setting.stt).toEqual({
+      enabled: true,
+      endpoint_url: 'http://127.0.0.1:18081',
+      timeout_sec: 45,
+      auto_send: true,
+      recording_mode: 'ptt',
+      silence_auto_stop: true,
+      ptt_key: 'F8',
+    });
+  });
+
+  test('Issue #84: クイック入力バーで PTT 録音（マウス＆キーボードショートカット併用）および無音検知自動停止（発話後停止／フォールバック）が機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__MOCK_STT_RECORDER__ = {};
+      window.__MOCK_STT_SETTING__ = {
+        enabled: true,
+        endpoint_url: 'http://127.0.0.1:8081',
+        timeout_sec: 30,
+        auto_send: false,
+        recording_mode: 'ptt',
+        silence_auto_stop: false,
+        ptt_key: 'ControlRight',
+      };
+    });
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    await page.locator('#avatar-container').click({ button: 'right' });
+    const micBtn = page.locator('#btn-mascot-input-mic');
+    await expect(micBtn).toBeVisible();
+
+    // 1. マウス PTT: pointerdown で開始 -> pointerup で停止・入力欄反映
+    await micBtn.dispatchEvent('pointerdown', { button: 0, pointerType: 'mouse' });
+    await expect(micBtn).toHaveClass(/is-recording/);
+    await expect(page.locator('#mascot-stt-status')).toContainText('離すと停止');
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+    await expect(page.locator('#mascot-input-field')).toHaveValue('明日の予定を教えて');
+
+    // 1b. キーボード PTT（併用可）: ControlRight 長押し -> 離しで入力欄反映
+    await page.locator('#mascot-input-field').fill('');
+    await page.evaluate(() => {
+      window.__MOCK_STT_TEXT__ = '右CtrlキーPTT';
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlRight', bubbles: true }));
+    });
+    await expect(micBtn).toHaveClass(/is-recording/);
+    await page.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ControlRight', bubbles: true }));
+    });
+    await expect(page.locator('#mascot-input-field')).toHaveValue('右CtrlキーPTT');
+
+    // 2. 無音検知自動停止 ON（トグルモード + auto_send ON）
+    await page.evaluate(async () => {
+      window.__MOCK_STT_TEXT__ = '自動停止で送信';
+      window.__MOCK_STT_SETTING__ = {
+        enabled: true,
+        endpoint_url: 'http://127.0.0.1:8081',
+        timeout_sec: 30,
+        auto_send: true,
+        recording_mode: 'toggle',
+        silence_auto_stop: true,
+      };
+      await window.__TAURI_LISTENERS__['settings-updated']();
+    });
+    await page.locator('#mascot-input-field').fill('');
+    await micBtn.click();
+    await expect(micBtn).toHaveClass(/is-recording/);
+
+    await page.evaluate(() => {
+      window.__LAST_STT_RECORDER_HOOK__.triggerAutoStop();
+    });
+    await expect(page.locator('#mascot-input-bar')).toBeHidden();
+    const autoSentCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'send_chat_message' && c.args?.text === '自動停止で送信'
+      );
+    });
+    expect(autoSentCall).toBeTruthy();
+
+    // 3. 無音検知自動停止時に未接続エラーが起きても通常入力フォールバックが可能であること
+    await page.waitForTimeout(900);
+    await page.evaluate(() => {
+      window.__MOCK_STT_ERROR__ = 'STTBridge に接続できませんでした';
+    });
+    await page.locator('#avatar-container').click({ button: 'right' });
+    await micBtn.click();
+    await page.evaluate(() => {
+      window.__LAST_STT_RECORDER_HOOK__.triggerAutoStop();
+    });
+    await expect(page.locator('#mascot-stt-status')).toContainText('接続できませんでした');
+    await page.locator('#mascot-input-field').fill('無音エラー後の通常送信');
+    await page.locator('#btn-mascot-input-send').click();
+    const fallbackCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'send_chat_message' && c.args?.text === '無音エラー後の通常送信'
+      );
+    });
+    expect(fallbackCall).toBeTruthy();
+  });
+
+  test('吹き出し表示中のキー入力でクイック入力バーが開き最初の文字が入ること（Escape・非表示・修飾キー除外・PTT維持）', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__MOCK_STT_SETTING__ = {
+        enabled: true,
+        endpoint_url: 'http://127.0.0.1:8081',
+        timeout_sec: 30,
+        auto_send: false,
+        recording_mode: 'ptt',
+        silence_auto_stop: false,
+        ptt_key: 'ControlRight',
+      };
+      window.__MOCK_STT_TEXT__ = 'E2E吹き出しPTT';
+      window.__MOCK_STT_RECORDER__ = {};
+    });
+
+    await page.goto('/index.html');
+
+    const bubble = page.locator('#mascot-bubble');
+    const inputBar = page.locator('#mascot-input-bar');
+    const inputField = page.locator('#mascot-input-field');
+    const micBtn = page.locator('#btn-mascot-input-mic');
+
+    // 1) 吹き出しを表示する
+    await page.evaluate(async () => {
+      await loadChatMessages();
+      window.__MOCK_MESSAGES__ = [
+        { role: 'assistant', text: 'E2E テスト用の吹き出し返信です' },
+      ];
+      await loadChatMessages();
+    });
+    await expect(bubble).toBeVisible();
+
+    // 2) Escape で吹き出しが閉じ、入力バーは開かないこと
+    await page.keyboard.press('Escape');
+    await expect(bubble).toBeHidden();
+    await expect(inputBar).toBeHidden();
+
+    // 3) 吹き出し非表示中はキーを押しても入力バーが開かないこと
+    await page.keyboard.press('x');
+    await expect(inputBar).toBeHidden();
+
+    // 4) 再度吹き出しを表示 → 単独修飾キー・Ctrl+c では開かないこと
+    await page.evaluate(async () => {
+      window.__MOCK_MESSAGES__ = [
+        { role: 'assistant', text: 'E2E テスト用の吹き出し返信2です' },
+      ];
+      await loadChatMessages();
+    });
+    await expect(bubble).toBeVisible();
+
+    await page.keyboard.press('Shift');
+    await page.keyboard.press('Control+c');
+    await expect(bubble).toBeVisible();
+    await expect(inputBar).toBeHidden();
+
+    // 5) 文字キー 'h' を押すと入力バーが開き 'h' が入り、続けて 'ello' を入力して送信できること
+    await page.keyboard.press('h');
+    await expect(bubble).toBeHidden();
+    await expect(inputBar).toBeVisible();
+    await expect(inputField).toHaveValue('h');
+
+    await page.keyboard.type('ello');
+    await expect(inputField).toHaveValue('hello');
+    await page.keyboard.press('Enter');
+    await expect(inputBar).toBeHidden();
+
+    const sentCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'send_chat_message' && c.args?.text === 'hello'
+      );
+    });
+    expect(sentCall).toBeTruthy();
+
+    // 6) 吹き出し表示中に PTT キー (ControlRight) を押すと入力バーが開き録音開始・離すと認識されること
+    await page.evaluate(async () => {
+      window.__MOCK_MESSAGES__ = [
+        { role: 'assistant', text: 'E2E テスト用の吹き出し返信3です' },
+      ];
+      await loadChatMessages();
+    });
+    await expect(bubble).toBeVisible();
+
+    await page.keyboard.down('ControlRight');
+    await expect(bubble).toBeHidden();
+    await expect(inputBar).toBeVisible();
+    await expect(micBtn).toHaveClass(/is-recording/);
+
+    await page.keyboard.up('ControlRight');
+    await expect(micBtn).not.toHaveClass(/is-recording/);
+    await expect(inputField).toHaveValue('E2E吹き出しPTT');
+  });
+
+  test('Issue #84: マイクボタンの長押し／右クリックで録音方式が切り替わり、設定画面側と一致すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__MOCK_STT_RECORDER__ = {};
+      window.__MOCK_STT_SETTING__ = {
+        enabled: true,
+        endpoint_url: 'http://127.0.0.1:8081',
+        timeout_sec: 30,
+        auto_send: false,
+        recording_mode: 'toggle',
+        silence_auto_stop: false,
+        ptt_key: 'ControlRight',
+      };
+    });
+
+    await page.goto('/index.html');
+    await page.locator('#avatar-container').click({ button: 'right' });
+
+    const micBtn = page.locator('#btn-mascot-input-mic');
+    const micBadge = page.locator('#mascot-mic-mode-badge');
+    const sttStatus = page.locator('#mascot-stt-status');
+
+    await expect(micBtn).toBeVisible();
+    await expect(micBadge).toHaveText('トグル');
+    await expect(micBtn).not.toHaveClass(/is-mode-ptt/);
+
+    // 1. トグル状態でマイクボタンを 650ms 長押し → PTT へ切り替わり誤録音しないこと
+    const box = await micBtn.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+
+    await expect(micBadge).toHaveText('PTT');
+    await expect(micBtn).toHaveClass(/is-mode-ptt/);
+    await expect(micBtn).not.toHaveClass(/is-recording/);
+    await expect(sttStatus).toContainText('PTT');
+
+    const saveToPttCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find(
+        (c) => c.cmd === 'save_plugin_configs' && c.args?.setting?.stt?.recording_mode === 'ptt'
+      );
+    });
+    expect(saveToPttCall).toBeTruthy();
+
+    // 2. 設定画面 (/settings.html) を開いたとき、録音方式が PTT と一致すること
+    await page.goto('/settings.html');
+    await expect(page.locator('#select-stt-recording-mode')).toHaveValue('ptt');
+
+    // settings-updated イベントでさらにトグルへ外部変更されても即座に追従すること
+    await page.evaluate(async () => {
+      sessionStorage.setItem(
+        '__MOCK_PERSISTED_STT_SETTING__',
+        JSON.stringify({ ...window.__MOCK_STT_SETTING__, recording_mode: 'toggle' })
+      );
+      if (typeof window.__TAURI_LISTENERS__?.['settings-updated'] === 'function') {
+        await window.__TAURI_LISTENERS__['settings-updated']();
+      }
+    });
+    await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
+
+    // sessionStorage を PTT に戻してメイン画面へ戻り、右クリックでトグルへ戻せることを検証
+    await page.evaluate(() => {
+      sessionStorage.setItem(
+        '__MOCK_PERSISTED_STT_SETTING__',
+        JSON.stringify({ ...window.__MOCK_STT_SETTING__, recording_mode: 'ptt' })
+      );
+    });
+    await page.goto('/index.html');
+    await page.locator('#avatar-container').click({ button: 'right' });
+    await expect(micBadge).toHaveText('PTT');
+
+    // 3. PTT 状態で右クリック → トグルへ戻り設定保存されること
+    await micBtn.click({ button: 'right' });
+    await expect(micBadge).toHaveText('トグル');
+    await expect(micBtn).not.toHaveClass(/is-mode-ptt/);
+    await expect(sttStatus).toContainText('トグル');
+
+    // 4. 設定画面でもトグルと一致すること
+    await page.goto('/settings.html');
+    await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
   });
 });

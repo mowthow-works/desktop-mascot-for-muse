@@ -144,6 +144,21 @@ const inputTtsTimeout = document.getElementById('input-tts-timeout');
 const inputTtsVolume = document.getElementById('input-tts-volume');
 const ttsVolumeDisplay = document.getElementById('tts-volume-display');
 const btnTestTts = document.getElementById('btn-test-tts');
+const toggleSttEnabled = document.getElementById('toggle-stt-enabled');
+const toggleSttAutoSend = document.getElementById('toggle-stt-auto-send');
+const toggleSttSilenceAutoStop = document.getElementById('toggle-stt-silence-auto-stop');
+const selectSttRecordingMode = document.getElementById('select-stt-recording-mode');
+const inputSttPttKey = document.getElementById('input-stt-ptt-key');
+const btnCaptureSttPttKey = document.getElementById('btn-capture-stt-ptt-key');
+const btnResetSttPttKey = document.getElementById('btn-reset-stt-ptt-key');
+const inputSttEndpointUrl = document.getElementById('input-stt-endpoint-url');
+const inputSttTimeout = document.getElementById('input-stt-timeout');
+const btnTestSttHealth = document.getElementById('btn-test-stt-health');
+const btnTestSttRecognize = document.getElementById('btn-test-stt-recognize');
+const sttBridgeStatusPill = document.getElementById('stt-bridge-status-pill');
+const sttTestResultEl = document.getElementById('stt-test-result');
+const sttBridgeGuideBox = document.getElementById('stt-bridge-guide-box');
+const sttBridgeGuideText = document.getElementById('stt-bridge-guide-text');
 const toggleUpdateNotifyEnabled = document.getElementById('toggle-update-notify-enabled');
 const toggleMcpEnabled = document.getElementById('toggle-mcp-enabled');
 const inputMcpPort = document.getElementById('input-mcp-port');
@@ -458,6 +473,19 @@ async function loadConfigs() {
     if (inputTtsVolume) inputTtsVolume.value = ttsVol;
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
 
+    // 外部 STT ブリッジ音声入力設定のバインド (Issue #84)
+    const sttCfg = currentSetting.stt || {};
+    if (toggleSttEnabled) toggleSttEnabled.checked = sttCfg.enabled === true;
+    if (toggleSttAutoSend) toggleSttAutoSend.checked = sttCfg.auto_send === true;
+    if (toggleSttSilenceAutoStop) toggleSttSilenceAutoStop.checked = sttCfg.silence_auto_stop === true;
+    if (selectSttRecordingMode) selectSttRecordingMode.value = sttCfg.recording_mode === 'ptt' ? 'ptt' : 'toggle';
+    setSttPttKeyValue(sttCfg.ptt_key || 'ControlRight');
+    if (inputSttEndpointUrl) inputSttEndpointUrl.value = sttCfg.endpoint_url || 'http://127.0.0.1:8081';
+    if (inputSttTimeout) inputSttTimeout.value = sttCfg.timeout_sec ?? 30;
+    if (sttCfg.enabled === true) {
+      runSttHealthCheck({ silent: true });
+    }
+
     // ライブつぶやき生成（ウェイク方式）のバインド (Issue #37)
     const lq = currentSetting.live_quotes || {};
     if (liveQuotesEnabled) liveQuotesEnabled.checked = lq.enabled === true;
@@ -716,6 +744,266 @@ if (btnTestTts) {
     } finally {
       btnTestTts.disabled = false;
       btnTestTts.textContent = origText;
+    }
+  });
+}
+
+// ==========================================
+// 外部 STT ブリッジ 接続テスト・認識テスト・PTTキー設定 (Issue #84, #88)
+// ==========================================
+let sttTestRecorder = null;
+let isSttTestRecording = false;
+let currentSttPttKey = 'ControlRight';
+let isCapturingSttPttKey = false;
+let sttPttCaptureCleanup = null;
+
+function formatSttPttKeyDisplay(code) {
+  const sttAudio = window.MascotSttAudio;
+  const safeCode = (typeof code === 'string' && code.trim()) ? code.trim() : 'ControlRight';
+  const label = (sttAudio && typeof sttAudio.formatPttKeyLabel === 'function')
+    ? sttAudio.formatPttKeyLabel(safeCode)
+    : safeCode;
+  return label === safeCode ? safeCode : `${label} (${safeCode})`;
+}
+
+function setSttPttKeyValue(code) {
+  const sttAudio = window.MascotSttAudio;
+  const allowed = (sttAudio && typeof sttAudio.isAllowedPttKeyCode === 'function')
+    ? sttAudio.isAllowedPttKeyCode(code)
+    : (typeof code === 'string' && code.trim().length > 0);
+  currentSttPttKey = allowed ? String(code).trim() : 'ControlRight';
+  if (inputSttPttKey) {
+    inputSttPttKey.value = formatSttPttKeyDisplay(currentSttPttKey);
+  }
+}
+
+function stopSttPttKeyCapture() {
+  isCapturingSttPttKey = false;
+  if (typeof sttPttCaptureCleanup === 'function') {
+    sttPttCaptureCleanup();
+    sttPttCaptureCleanup = null;
+  }
+  if (btnCaptureSttPttKey) {
+    btnCaptureSttPttKey.textContent = '⌨️ キーを変更';
+  }
+}
+
+if (btnCaptureSttPttKey) {
+  btnCaptureSttPttKey.addEventListener('click', () => {
+    if (isCapturingSttPttKey) {
+      stopSttPttKeyCapture();
+      setSttPttKeyValue(currentSttPttKey);
+      return;
+    }
+    isCapturingSttPttKey = true;
+    btnCaptureSttPttKey.textContent = 'キーを押してください...';
+    if (inputSttPttKey) {
+      inputSttPttKey.value = '割り当てるキーを押してください（Esc でキャンセル）';
+    }
+
+    const onKeyDown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === 'Escape') {
+        stopSttPttKeyCapture();
+        setSttPttKeyValue(currentSttPttKey);
+        showStatus('PTT キーの変更をキャンセルしました');
+        return;
+      }
+      const sttAudio = window.MascotSttAudio;
+      const isAllowed = (sttAudio && typeof sttAudio.isAllowedPttKeyCode === 'function')
+        ? sttAudio.isAllowedPttKeyCode(e.code)
+        : !!e.code;
+      if (!isAllowed) {
+        showStatus(`「${e.code}」は基本操作と競合するため割り当てできません`, 'error', 4000);
+        return;
+      }
+      setSttPttKeyValue(e.code);
+      stopSttPttKeyCapture();
+      showStatus(`PTT キーを「${formatSttPttKeyDisplay(e.code)}」に変更しました（「保存して適用」で反映）`, 'success');
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    sttPttCaptureCleanup = () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  });
+}
+
+if (btnResetSttPttKey) {
+  btnResetSttPttKey.addEventListener('click', () => {
+    stopSttPttKeyCapture();
+    setSttPttKeyValue('ControlRight');
+    showStatus('PTT キーを既定（右 Ctrl）に戻しました');
+  });
+}
+
+function renderSttHealthResult(res, silent = false) {
+  const state = res?.state || 'offline';
+  const message = res?.message || '接続未確認';
+
+  if (sttBridgeStatusPill) {
+    sttBridgeStatusPill.classList.remove('is-unknown', 'is-ready', 'is-starting', 'is-offline', 'is-error');
+    if (state === 'ready') {
+      sttBridgeStatusPill.classList.add('is-ready');
+      sttBridgeStatusPill.textContent = '稼働中';
+    } else if (state === 'starting') {
+      sttBridgeStatusPill.classList.add('is-starting');
+      sttBridgeStatusPill.textContent = '準備中';
+    } else if (state === 'offline') {
+      sttBridgeStatusPill.classList.add('is-offline');
+      sttBridgeStatusPill.textContent = '未接続';
+    } else {
+      sttBridgeStatusPill.classList.add('is-error');
+      sttBridgeStatusPill.textContent = 'エラー';
+    }
+  }
+
+  if (sttTestResultEl) {
+    sttTestResultEl.classList.remove('is-ok', 'is-error');
+    if (state === 'ready') {
+      sttTestResultEl.classList.add('is-ok');
+    } else if (state === 'offline' || state === 'error') {
+      sttTestResultEl.classList.add('is-error');
+    }
+    sttTestResultEl.textContent = message;
+  }
+
+  if (sttBridgeGuideBox && sttBridgeGuideText) {
+    if (state === 'offline') {
+      sttBridgeGuideText.textContent = 'LocalSTTBridge が見つかりません。導入済みの場合は LocalSTTBridge を起動（初回はモデル読み込み・ウォームアップに約1分かかります）してから再度「接続テスト」を押してください。';
+      sttBridgeGuideBox.style.display = 'block';
+    } else if (state === 'starting') {
+      sttBridgeGuideText.textContent = 'LocalSTTBridge が起動準備中（ウォームアップ中）です。完了まで約1分ほどお待ちのうえ、再度「接続テスト」を押してください。';
+      sttBridgeGuideBox.style.display = 'block';
+    } else {
+      sttBridgeGuideText.textContent = '';
+      sttBridgeGuideBox.style.display = 'none';
+    }
+  }
+
+  if (!silent) {
+    if (state === 'ready') {
+      showStatus(`STT ブリッジに接続できました: ${message}`, 'success');
+    } else {
+      showStatus(message, 'error', 5000);
+    }
+  }
+}
+
+async function runSttHealthCheck({ silent = false } = {}) {
+  const endpointUrl = (inputSttEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8081';
+  const timeoutSec = Math.max(5, Math.min(120, parseInt(inputSttTimeout?.value, 10) || 30));
+  if (btnTestSttHealth) {
+    btnTestSttHealth.disabled = true;
+    btnTestSttHealth.textContent = '🔍 確認中...';
+  }
+  try {
+    const res = await invoke('check_stt_bridge_health', { endpointUrl, timeoutSec });
+    renderSttHealthResult(res, silent);
+  } catch (err) {
+    const msg = (err && err.message) ? err.message : String(err);
+    renderSttHealthResult({ state: 'error', message: `接続テスト失敗: ${msg}` }, silent);
+  } finally {
+    if (btnTestSttHealth) {
+      btnTestSttHealth.disabled = false;
+      btnTestSttHealth.textContent = '🔍 接続テスト';
+    }
+  }
+}
+
+if (btnTestSttHealth) {
+  btnTestSttHealth.addEventListener('click', () => {
+    runSttHealthCheck({ silent: false });
+  });
+}
+
+if (toggleSttEnabled) {
+  toggleSttEnabled.addEventListener('change', () => {
+    if (toggleSttEnabled.checked) {
+      runSttHealthCheck({ silent: true });
+    }
+  });
+}
+
+if (btnTestSttRecognize) {
+  btnTestSttRecognize.addEventListener('click', async () => {
+    const sttAudio = window.MascotSttAudio;
+    if (!sttAudio || typeof sttAudio.createMicRecorder !== 'function') {
+      showStatus('音声録音モジュールが読み込まれていません', 'error');
+      return;
+    }
+
+    if (!isSttTestRecording) {
+      sttTestRecorder = sttAudio.createMicRecorder({
+        onTick: (sec) => {
+          if (isSttTestRecording && sttTestResultEl) {
+            sttTestResultEl.classList.remove('is-ok', 'is-error');
+            sttTestResultEl.textContent = `● テスト録音中 (${sec}秒)... もう一度押すと認識します`;
+          }
+        }
+      });
+      try {
+        isSttTestRecording = true;
+        btnTestSttRecognize.textContent = '⏹ 停止して認識';
+        if (sttTestResultEl) {
+          sttTestResultEl.classList.remove('is-ok', 'is-error');
+          sttTestResultEl.textContent = '● テスト録音中... 日本語で話しかけてください';
+        }
+        await sttTestRecorder.start();
+      } catch (err) {
+        isSttTestRecording = false;
+        btnTestSttRecognize.textContent = '🎤 認識テスト';
+        const msg = (err && err.message) ? err.message : String(err);
+        if (sttTestResultEl) {
+          sttTestResultEl.classList.add('is-error');
+          sttTestResultEl.textContent = `マイク開始エラー: ${msg}`;
+        }
+        showStatus(`マイク開始エラー: ${msg}`, 'error', 5000);
+      }
+      return;
+    }
+
+    isSttTestRecording = false;
+    btnTestSttRecognize.disabled = true;
+    btnTestSttRecognize.textContent = '⏳ 認識中...';
+    if (sttTestResultEl) {
+      sttTestResultEl.classList.remove('is-ok', 'is-error');
+      sttTestResultEl.textContent = '⏳ STTBridge で文字起こし中...';
+    }
+
+    try {
+      const recorded = await sttTestRecorder.stop();
+      const endpointUrl = (inputSttEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8081';
+      const timeoutSec = Math.max(5, Math.min(120, parseInt(inputSttTimeout?.value, 10) || 30));
+      const res = await invoke('transcribe_stt_audio', {
+        wavBase64: recorded.wavBase64,
+        endpointUrl,
+        timeoutSec
+      });
+      const text = (res && typeof res.text === 'string') ? res.text.trim() : '';
+      if (!text) {
+        if (sttTestResultEl) {
+          sttTestResultEl.classList.add('is-error');
+          sttTestResultEl.textContent = '認識結果が空でした（無音または聞き取れませんでした）';
+        }
+        showStatus('音声を認識できませんでした', 'error', 4000);
+      } else {
+        if (sttTestResultEl) {
+          sttTestResultEl.classList.add('is-ok');
+          sttTestResultEl.textContent = `認識結果: 「${text}」`;
+        }
+        showStatus(`認識テスト成功: 「${text}」`, 'success');
+      }
+    } catch (err) {
+      const msg = (err && err.message) ? err.message : String(err);
+      if (sttTestResultEl) {
+        sttTestResultEl.classList.add('is-error');
+        sttTestResultEl.textContent = `認識エラー: ${msg}`;
+      }
+      showStatus(`認識エラー: ${msg}`, 'error', 5000);
+    } finally {
+      btnTestSttRecognize.disabled = false;
+      btnTestSttRecognize.textContent = '🎤 認識テスト';
     }
   });
 }
@@ -1835,6 +2123,14 @@ btnResetDefaults.addEventListener('click', () => {
   if (inputTtsTimeout) inputTtsTimeout.value = 30;
   if (inputTtsVolume) inputTtsVolume.value = 80;
   if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = '80%';
+  if (toggleSttEnabled) toggleSttEnabled.checked = false;
+  if (toggleSttAutoSend) toggleSttAutoSend.checked = false;
+  if (toggleSttSilenceAutoStop) toggleSttSilenceAutoStop.checked = false;
+  if (selectSttRecordingMode) selectSttRecordingMode.value = 'toggle';
+  stopSttPttKeyCapture();
+  setSttPttKeyValue('ControlRight');
+  if (inputSttEndpointUrl) inputSttEndpointUrl.value = 'http://127.0.0.1:8081';
+  if (inputSttTimeout) inputSttTimeout.value = 30;
 
   if (liveQuotesEnabled) liveQuotesEnabled.checked = false;
   const mainTargetRadio = document.querySelector('input[name="live-quotes-target-mode"][value="main"]');
@@ -1998,6 +2294,15 @@ btnSave.addEventListener('click', async () => {
       volume: Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))),
       timeout_sec: Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30))
     };
+    currentSetting.stt = {
+      enabled: toggleSttEnabled ? toggleSttEnabled.checked : false,
+      endpoint_url: (inputSttEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8081',
+      timeout_sec: Math.max(5, Math.min(120, parseInt(inputSttTimeout?.value, 10) || 30)),
+      auto_send: toggleSttAutoSend ? toggleSttAutoSend.checked : false,
+      recording_mode: selectSttRecordingMode?.value === 'ptt' ? 'ptt' : 'toggle',
+      silence_auto_stop: toggleSttSilenceAutoStop ? toggleSttSilenceAutoStop.checked : false,
+      ptt_key: currentSttPttKey || 'ControlRight'
+    };
 
     const checkedTargetMode = document.querySelector('input[name="live-quotes-target-mode"]:checked');
     currentSetting.live_quotes = {
@@ -2051,6 +2356,11 @@ btnSave.addEventListener('click', async () => {
 
 // キャンセル / 閉じる
 btnCancel.addEventListener('click', async () => {
+  stopSttPttKeyCapture();
+  if (isSttTestRecording && sttTestRecorder) {
+    isSttTestRecording = false;
+    try { await sttTestRecorder.cancel(); } catch (_) {}
+  }
   try {
     await invoke('close_settings_window');
   } catch (err) {
@@ -2177,4 +2487,20 @@ document.addEventListener('DOMContentLoaded', () => {
   loadLipsyncSourceVideos();
   refreshLipsyncStatus();
   loadPartCutoutBaseImage();
+
+  // クイック入力バーなど外部からの録音方式変更を即座に同期 (Issue #84)
+  if (window.__TAURI__?.event?.listen) {
+    window.__TAURI__.event.listen('settings-updated', async () => {
+      try {
+        const res = await invoke('get_plugin_configs');
+        const sttCfg = res?.setting?.stt;
+        if (sttCfg && typeof sttCfg === 'object') {
+          currentSetting.stt = { ...(currentSetting.stt || {}), ...sttCfg };
+          if (selectSttRecordingMode) {
+            selectSttRecordingMode.value = sttCfg.recording_mode === 'ptt' ? 'ptt' : 'toggle';
+          }
+        }
+      } catch (_) {}
+    });
+  }
 });
