@@ -1,0 +1,1672 @@
+use crate::{
+    ensure_session_window, load_config_internal, run_bridge_action, update_config_internal,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+pub const DEFAULT_MCP_PORT: u16 = 18765;
+const PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_STORED_JOBS: usize = 50;
+const JOB_MAX_AGE_SECS: u64 = 300;
+const DEFAULT_WAIT_SECONDS: u64 = 30;
+const MAX_WAIT_SECONDS: u64 = 60;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct McpServerStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub port: u16,
+    pub endpoint_url: String,
+    pub auth_token: String,
+    pub last_error: Option<String>,
+    pub active_job_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobStatus {
+    Pending,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct McpJob {
+    pub job_id: String,
+    pub sent_at: Instant,
+    pub anchor_user_index: isize,
+    pub seen_user_at_tail: bool,
+    pub baseline_total_count: usize,
+    pub baseline_assistant_count: usize,
+    pub baseline_assistant_text: Option<String>,
+    pub status: JobStatus,
+    pub reply_text: Option<String>,
+    pub error_message: Option<String>,
+    pub last_observed_assistant_text: Option<String>,
+    pub stable_poll_count: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct BridgeMessageItem {
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct BridgeMessagesMeta {
+    pub total_count: usize,
+    pub assistant_count: usize,
+    pub user_count: usize,
+    pub last_user_index: isize,
+    pub last_assistant_index: isize,
+    pub latest_assistant: Option<BridgeMessageItem>,
+    #[serde(default)]
+    pub messages: Vec<BridgeMessageItem>,
+}
+
+#[derive(Default)]
+struct JobStore {
+    jobs: HashMap<String, McpJob>,
+    order: VecDeque<String>,
+}
+
+impl JobStore {
+    fn insert(&mut self, job: McpJob) {
+        let id = job.job_id.clone();
+        if !self.jobs.contains_key(&id) {
+            self.order.push_back(id.clone());
+        }
+        self.jobs.insert(id, job);
+        while self.order.len() > MAX_STORED_JOBS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.jobs.remove(&oldest);
+            }
+        }
+    }
+
+    fn latest_job_id(&self) -> Option<String> {
+        self.order.back().cloned()
+    }
+
+    fn active_pending_job_id(&mut self) -> Option<String> {
+        let mut expired = Vec::new();
+        for (id, job) in &self.jobs {
+            if job.status == JobStatus::Pending
+                && job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS)
+            {
+                expired.push(id.clone());
+            }
+        }
+        for id in expired {
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.status = JobStatus::Failed;
+                job.error_message = Some(
+                    "Muse からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。"
+                        .to_string(),
+                );
+            }
+        }
+        self.order
+            .iter()
+            .rev()
+            .find(|id| {
+                self.jobs
+                    .get(*id)
+                    .map(|j| j.status == JobStatus::Pending)
+                    .unwrap_or(false)
+            })
+            .cloned()
+    }
+}
+
+struct ServerRuntime {
+    running: bool,
+    port: u16,
+    auth_token: String,
+    last_error: Option<String>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    sessions: HashSet<String>,
+}
+
+impl Default for ServerRuntime {
+    fn default() -> Self {
+        Self {
+            running: false,
+            port: DEFAULT_MCP_PORT,
+            auth_token: String::new(),
+            last_error: None,
+            shutdown_tx: None,
+            sessions: HashSet::new(),
+        }
+    }
+}
+
+static SERVER_RUNTIME: OnceLock<Mutex<ServerRuntime>> = OnceLock::new();
+static JOB_STORE: OnceLock<Mutex<JobStore>> = OnceLock::new();
+static LIFECYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn runtime_mutex() -> &'static Mutex<ServerRuntime> {
+    SERVER_RUNTIME.get_or_init(|| Mutex::new(ServerRuntime::default()))
+}
+
+fn job_store_mutex() -> &'static Mutex<JobStore> {
+    JOB_STORE.get_or_init(|| Mutex::new(JobStore::default()))
+}
+
+fn lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
+    LIFECYCLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// 32 バイトの暗号論的乱数から 64 文字の小文字 hex トークンを生成する。
+pub fn generate_auth_token() -> String {
+    let mut buf = [0u8; 32];
+    if getrandom::fill(&mut buf).is_err() {
+        // フォールバックとして UUID v4 を 2 つ連結
+        return format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    }
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+/// タイミング攻撃を避けるための定数時間バイト列比較。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 現在 pending 中の MCP ジョブが存在するか（自動リロードやウェイク干渉抑止用）。
+pub fn has_pending_job() -> bool {
+    if let Ok(mut store) = job_store_mutex().lock() {
+        store.active_pending_job_id().is_some()
+    } else {
+        false
+    }
+}
+
+pub fn endpoint_url_for_port(port: u16) -> String {
+    format!("http://127.0.0.1:{}/mcp", port)
+}
+
+pub fn init_from_config(app: AppHandle) {
+    let mut cfg = load_config_internal(&app);
+    if cfg.mcp_port < 1024 {
+        cfg.mcp_port = DEFAULT_MCP_PORT;
+    }
+    if cfg.mcp_enabled
+        && cfg
+            .mcp_auth_token
+            .as_deref()
+            .map(|t| t.trim().is_empty())
+            .unwrap_or(true)
+    {
+        let new_tok = generate_auth_token();
+        cfg = update_config_internal(&app, |c| {
+            c.mcp_auth_token = Some(new_tok.clone());
+        });
+    }
+
+    let enabled = cfg.mcp_enabled;
+    let port = cfg.mcp_port;
+    let token = cfg.mcp_auth_token.clone().unwrap_or_default();
+
+    tauri::async_runtime::spawn(async move {
+        let _ = apply_config(&app, enabled, port, Some(token)).await;
+    });
+}
+
+pub async fn apply_config(
+    app: &AppHandle,
+    enabled: bool,
+    port: u16,
+    auth_token: Option<String>,
+) -> McpServerStatus {
+    let _guard = lifecycle_lock().lock().await;
+
+    let prev_tx = if let Ok(mut rt) = runtime_mutex().lock() {
+        rt.running = false;
+        rt.last_error = None;
+        rt.sessions.clear();
+        rt.shutdown_tx.take()
+    } else {
+        None
+    };
+
+    if let Some(tx) = prev_tx {
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let effective_token = auth_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+
+    if !enabled {
+        if let Ok(mut rt) = runtime_mutex().lock() {
+            rt.running = false;
+            rt.port = port;
+            rt.auth_token = effective_token.clone();
+            rt.last_error = None;
+        }
+        return get_status(app);
+    }
+
+    if effective_token.is_empty() {
+        let err = "MCP 認証トークンが未設定のため起動できません。".to_string();
+        if let Ok(mut rt) = runtime_mutex().lock() {
+            rt.running = false;
+            rt.port = port;
+            rt.auth_token = String::new();
+            rt.last_error = Some(err);
+        }
+        return get_status(app);
+    }
+
+    let bind_addr = format!("127.0.0.1:{}", port);
+    match TcpListener::bind(&bind_addr).await {
+        Ok(listener) => {
+            let (tx, mut rx) = oneshot::channel::<()>();
+            if let Ok(mut rt) = runtime_mutex().lock() {
+                rt.running = true;
+                rt.port = port;
+                rt.auth_token = effective_token;
+                rt.last_error = None;
+                rt.shutdown_tx = Some(tx);
+            }
+
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx.try_recv() {
+                        Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
+                        Ok(Ok((stream, _addr))) => {
+                            let app_req = app_clone.clone();
+                            tauri::async_runtime::spawn(async move {
+                                handle_tcp_connection(stream, app_req).await;
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            if let Ok(mut rt) = runtime_mutex().lock() {
+                                rt.running = false;
+                                rt.last_error = Some(format!("MCP accept エラー: {}", e));
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            // 200ms ごとに shutdown シグナルを確認
+                        }
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            let err_msg = format!(
+                "ポート {} のバインドに失敗しました（他プロセスが使用中の可能性があります）: {}",
+                port, e
+            );
+            if let Ok(mut rt) = runtime_mutex().lock() {
+                rt.running = false;
+                rt.port = port;
+                rt.auth_token = effective_token;
+                rt.last_error = Some(err_msg);
+            }
+        }
+    }
+
+    get_status(app)
+}
+
+pub fn get_status(app: &AppHandle) -> McpServerStatus {
+    let cfg = load_config_internal(app);
+    let active_job_id = if let Ok(mut store) = job_store_mutex().lock() {
+        store.active_pending_job_id()
+    } else {
+        None
+    };
+
+    let (running, last_error, runtime_port, runtime_token) =
+        if let Ok(rt) = runtime_mutex().lock() {
+            (
+                rt.running,
+                rt.last_error.clone(),
+                rt.port,
+                rt.auth_token.clone(),
+            )
+        } else {
+            (false, None, cfg.mcp_port, String::new())
+        };
+
+    let port = if running { runtime_port } else { cfg.mcp_port };
+    let auth_token = if !runtime_token.is_empty() {
+        runtime_token
+    } else {
+        cfg.mcp_auth_token.unwrap_or_default()
+    };
+
+    McpServerStatus {
+        enabled: cfg.mcp_enabled,
+        running,
+        port,
+        endpoint_url: endpoint_url_for_port(port),
+        auth_token,
+        last_error,
+        active_job_id,
+    }
+}
+
+// =========================================================================
+// HTTP パーサ & セキュリティ検証
+// =========================================================================
+
+#[derive(Debug, PartialEq)]
+pub struct HttpRejection {
+    pub status_code: u16,
+    pub reason: &'static str,
+    pub message: String,
+    pub extra_headers: Vec<(&'static str, String)>,
+}
+
+pub fn validate_http_request(
+    method: &str,
+    target: &str,
+    headers: &HashMap<String, String>,
+    expected_port: u16,
+    expected_token: &str,
+) -> Result<(), HttpRejection> {
+    // 1. Host ヘッダ検証 (DNS Rebinding 対策)
+    let host = headers.get("host").map(|s| s.trim()).unwrap_or("");
+    let expected_ip = format!("127.0.0.1:{}", expected_port);
+    let expected_localhost = format!("localhost:{}", expected_port);
+    if !host.eq_ignore_ascii_case(&expected_ip) && !host.eq_ignore_ascii_case(&expected_localhost)
+    {
+        return Err(HttpRejection {
+            status_code: 403,
+            reason: "Forbidden",
+            message: "Forbidden: Invalid Host header".to_string(),
+            extra_headers: vec![],
+        });
+    }
+
+    // 2. Origin ヘッダ拒否 (ブラウザからのクロスオリジン CSRF 対策)
+    if headers.contains_key("origin") {
+        return Err(HttpRejection {
+            status_code: 403,
+            reason: "Forbidden",
+            message: "Forbidden: Browser Origin header is not allowed".to_string(),
+            extra_headers: vec![],
+        });
+    }
+
+    // 3. Bearer トークン検証 (必須 + 定数時間比較)
+    let auth_val = headers.get("authorization").map(|s| s.trim()).unwrap_or("");
+    let provided_token = auth_val
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_val.strip_prefix("bearer "))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if expected_token.is_empty()
+        || provided_token.is_empty()
+        || !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes())
+    {
+        return Err(HttpRejection {
+            status_code: 401,
+            reason: "Unauthorized",
+            message: "Unauthorized: Invalid or missing Bearer token".to_string(),
+            extra_headers: vec![("WWW-Authenticate", "Bearer".to_string())],
+        });
+    }
+
+    // 4. パス検証 (/mcp のみ許可)
+    let path_only = target.split('?').next().unwrap_or(target);
+    if path_only != "/mcp" {
+        return Err(HttpRejection {
+            status_code: 404,
+            reason: "Not Found",
+            message: "Not Found: Use /mcp endpoint".to_string(),
+            extra_headers: vec![],
+        });
+    }
+
+    // 5. メソッド検証 (POST / DELETE のみ許可、GET 等は 405)
+    if method != "POST" && method != "DELETE" {
+        return Err(HttpRejection {
+            status_code: 405,
+            reason: "Method Not Allowed",
+            message: "Method Not Allowed: Use POST /mcp or DELETE /mcp".to_string(),
+            extra_headers: vec![("Allow", "POST, DELETE".to_string())],
+        });
+    }
+
+    Ok(())
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, HashMap<String, String>, Vec<u8>), HttpRejection> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let read_line_len = tokio::time::timeout(
+        Duration::from_secs(10),
+        reader.read_line(&mut request_line),
+    )
+    .await
+    .map_err(|_| HttpRejection {
+        status_code: 408,
+        reason: "Request Timeout",
+        message: "Request timeout".to_string(),
+        extra_headers: vec![],
+    })?
+    .map_err(|e| HttpRejection {
+        status_code: 400,
+        reason: "Bad Request",
+        message: format!("Read error: {}", e),
+        extra_headers: vec![],
+    })?;
+
+    if read_line_len == 0 {
+        return Err(HttpRejection {
+            status_code: 400,
+            reason: "Bad Request",
+            message: "Empty request".to_string(),
+            extra_headers: vec![],
+        });
+    }
+
+    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let method = parts.next().unwrap_or("").to_uppercase();
+    let target = parts.next().unwrap_or("").to_string();
+    let _version = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() {
+        return Err(HttpRejection {
+            status_code: 400,
+            reason: "Bad Request",
+            message: "Malformed HTTP request line".to_string(),
+            extra_headers: vec![],
+        });
+    }
+
+    let mut headers = HashMap::new();
+    let mut total_header_bytes = request_line.len();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.map_err(|e| HttpRejection {
+            status_code: 400,
+            reason: "Bad Request",
+            message: format!("Header read error: {}", e),
+            extra_headers: vec![],
+        })?;
+        total_header_bytes += n;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(HttpRejection {
+                status_code: 431,
+                reason: "Request Header Fields Too Large",
+                message: "Headers exceed maximum size".to_string(),
+                extra_headers: vec![],
+            });
+        }
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let mut body = Vec::new();
+    if let Some(te) = headers.get("transfer-encoding") {
+        if te.to_ascii_lowercase().contains("chunked") {
+            loop {
+                let mut size_line = String::new();
+                let n = reader.read_line(&mut size_line).await.map_err(|e| HttpRejection {
+                    status_code: 400,
+                    reason: "Bad Request",
+                    message: format!("Chunk size read error: {}", e),
+                    extra_headers: vec![],
+                })?;
+                if n == 0 {
+                    break;
+                }
+                let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+                let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| HttpRejection {
+                    status_code: 400,
+                    reason: "Bad Request",
+                    message: "Invalid chunk size".to_string(),
+                    extra_headers: vec![],
+                })?;
+                if chunk_len == 0 {
+                    let mut trail = String::new();
+                    let _ = reader.read_line(&mut trail).await;
+                    break;
+                }
+                if body.len() + chunk_len > MAX_BODY_BYTES {
+                    return Err(HttpRejection {
+                        status_code: 413,
+                        reason: "Payload Too Large",
+                        message: "Request body too large".to_string(),
+                        extra_headers: vec![],
+                    });
+                }
+                let mut chunk_buf = vec![0u8; chunk_len];
+                reader.read_exact(&mut chunk_buf).await.map_err(|e| HttpRejection {
+                    status_code: 400,
+                    reason: "Bad Request",
+                    message: format!("Chunk body read error: {}", e),
+                    extra_headers: vec![],
+                })?;
+                body.extend_from_slice(&chunk_buf);
+                let mut crlf = [0u8; 2];
+                let _ = reader.read_exact(&mut crlf).await;
+            }
+            return Ok((method, target, headers, body));
+        }
+    }
+
+    if let Some(cl_str) = headers.get("content-length") {
+        let cl = cl_str.trim().parse::<usize>().map_err(|_| HttpRejection {
+            status_code: 400,
+            reason: "Bad Request",
+            message: "Invalid Content-Length".to_string(),
+            extra_headers: vec![],
+        })?;
+        if cl > MAX_BODY_BYTES {
+            return Err(HttpRejection {
+                status_code: 413,
+                reason: "Payload Too Large",
+                message: "Request body too large".to_string(),
+                extra_headers: vec![],
+            });
+        }
+        if cl > 0 {
+            body.resize(cl, 0);
+            tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut body))
+                .await
+                .map_err(|_| HttpRejection {
+                    status_code: 408,
+                    reason: "Request Timeout",
+                    message: "Body read timeout".to_string(),
+                    extra_headers: vec![],
+                })?
+                .map_err(|e| HttpRejection {
+                    status_code: 400,
+                    reason: "Bad Request",
+                    message: format!("Body read error: {}", e),
+                    extra_headers: vec![],
+                })?;
+        }
+    }
+
+    Ok((method, target, headers, body))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
+        status_code,
+        reason,
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        head.push_str(&format!("Content-Type: {}\r\n", ct));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    head.push_str("\r\n");
+
+    let _ = stream.write_all(head.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let _ = stream.flush().await;
+}
+
+/// Bearer 認証・Host/Origin 検証を通過したリクエストに対し、
+/// Mcp-Session-Id を透過的に受け入れる（サーバー再起動後の旧 ID や未提示でも継続可能にする）。
+pub fn resolve_session_acceptance(
+    headers: &HashMap<String, String>,
+    known_sessions: &mut HashSet<String>,
+) -> Option<String> {
+    let sid = headers
+        .get("mcp-session-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    known_sessions.insert(sid.clone());
+    Some(sid)
+}
+
+async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
+    let (method, target, headers, body) = match read_http_request(&mut stream).await {
+        Ok(req) => req,
+        Err(rej) => {
+            let err_json = json!({ "error": rej.message }).to_string();
+            write_http_response(
+                &mut stream,
+                rej.status_code,
+                rej.reason,
+                Some("application/json; charset=utf-8"),
+                &rej.extra_headers,
+                err_json.as_bytes(),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (expected_port, expected_token) = if let Ok(rt) = runtime_mutex().lock() {
+        (rt.port, rt.auth_token.clone())
+    } else {
+        (DEFAULT_MCP_PORT, String::new())
+    };
+
+    if let Err(rej) = validate_http_request(
+        &method,
+        &target,
+        &headers,
+        expected_port,
+        &expected_token,
+    ) {
+        let err_json = json!({ "error": rej.message }).to_string();
+        write_http_response(
+            &mut stream,
+            rej.status_code,
+            rej.reason,
+            Some("application/json; charset=utf-8"),
+            &rej.extra_headers,
+            err_json.as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    if method == "DELETE" {
+        if let Some(sid) = headers.get("mcp-session-id") {
+            if let Ok(mut rt) = runtime_mutex().lock() {
+                rt.sessions.remove(sid.trim());
+            }
+        }
+        write_http_response(&mut stream, 204, "No Content", None, &[], &[]).await;
+        return;
+    }
+
+    // POST /mcp (JSON-RPC 2.0)
+    let rpc_val: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = jsonrpc_error(Value::Null, -32700, format!("Parse error: {}", e));
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                Some("application/json; charset=utf-8"),
+                &[],
+                err.to_string().as_bytes(),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let req_id = rpc_val.get("id").cloned();
+    let rpc_method = rpc_val
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let params = rpc_val.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // 再起動耐性（ステートレス／認証済みセッション透過受け入れ）:
+    // すでに Host / Origin / Bearer 認証を通過しているため、サーバー再起動等で
+    // インメモリの sessions が消えた後の旧 Mcp-Session-Id（または未提示）でも 404 で拒否せず受け入れる。
+    if rpc_method != "initialize" {
+        if let Ok(mut rt) = runtime_mutex().lock() {
+            let _ = resolve_session_acceptance(&headers, &mut rt.sessions);
+        }
+    }
+
+    // JSON-RPC 通知 (id なし)
+    if req_id.is_none() || req_id.as_ref() == Some(&Value::Null) && rpc_method.starts_with("notifications/") {
+        write_http_response(&mut stream, 202, "Accepted", None, &[], &[]).await;
+        return;
+    }
+
+    let id = req_id.unwrap_or(Value::Null);
+    let mut extra_headers: Vec<(&'static str, String)> = Vec::new();
+
+    let response_json = match rpc_method {
+        "initialize" => {
+            let new_sid = Uuid::new_v4().to_string();
+            if let Ok(mut rt) = runtime_mutex().lock() {
+                rt.sessions.insert(new_sid.clone());
+            }
+            extra_headers.push(("Mcp-Session-Id", new_sid));
+            handle_initialize(id)
+        }
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => handle_tools_list(id),
+        "tools/call" => handle_tools_call(&app, id, &params).await,
+        _ => jsonrpc_error(id, -32601, format!("Method not found: {}", rpc_method)),
+    };
+
+    let body_bytes = response_json.to_string().into_bytes();
+    write_http_response(
+        &mut stream,
+        200,
+        "OK",
+        Some("application/json; charset=utf-8"),
+        &extra_headers,
+        &body_bytes,
+    )
+    .await;
+}
+
+// =========================================================================
+// JSON-RPC 2.0 ハンドラ & 完了判定ロジック
+// =========================================================================
+
+pub fn jsonrpc_error(id: Value, code: i64, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+pub fn jsonrpc_tool_text(id: Value, text: String, is_error: bool) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": text
+                }
+            ],
+            "isError": is_error
+        }
+    })
+}
+
+pub fn handle_initialize(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": {
+                    "listChanged": false
+                }
+            },
+            "serverInfo": {
+                "name": "desktop-mascot-for-muse",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+}
+
+pub fn handle_tools_list(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "tools": [
+                {
+                    "name": "muse_send_message",
+                    "description": "今開いている Muse チャットにメッセージを送信し、非同期返信待ちジョブを開始します。送信後は返却された job_id を使って muse_get_reply を呼び出してください。",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "text": {
+                                "type": "string",
+                                "description": "Muse に送信するメッセージ本文"
+                            }
+                        },
+                        "required": ["text"]
+                    }
+                },
+                {
+                    "name": "muse_get_reply",
+                    "description": "muse_send_message で送信したメッセージに対する Muse からの返信を取得します。サーバー側で最大 wait_seconds 秒（既定30秒）待機します。取得した返信は要約・言い換えをせず、そのまま発言としてユーザーに中継してください。",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "job_id": {
+                                "type": "string",
+                                "description": "省略時は直近のジョブを対象とします"
+                            },
+                            "wait_seconds": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 60,
+                                "default": 30,
+                                "description": "サーバー側ハイブリッド待機の上限秒数（1〜60、既定30）"
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    })
+}
+
+pub fn is_busy_avatar_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "thinking" | "working" | "tool" | "making_something" | "generating" | "busy"
+    )
+}
+
+pub fn format_reply_plain_text(msg: &BridgeMessageItem) -> String {
+    let mut out = msg.text.trim().to_string();
+    if !msg.options.is_empty() {
+        out.push_str("\n\n[選択肢]");
+        for opt in &msg.options {
+            out.push_str(&format!("\n- {}", opt));
+        }
+    }
+    out
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CompletionEval {
+    Waiting,
+    Completed(String),
+}
+
+/// 完了判定の純粋ステートマシン。
+/// 1) 送信後に末尾 user 状態を観測後の末尾 assistant 反転、またはアンカー位置・件数・本文変化による新規返信出現
+/// 2) avatar_state が非ビジーであること
+/// 3) 直近 2 回連続のポーリングで latest_assistant.text が一致していること
+pub fn evaluate_reply_completion(
+    job: &mut McpJob,
+    meta: &BridgeMessagesMeta,
+    avatar_state: &str,
+) -> CompletionEval {
+    // 送信メッセージが末尾に表示中（まだ assistant がその後に来ていない）ならフラグを立てて待機
+    if meta.last_user_index > meta.last_assistant_index {
+        job.seen_user_at_tail = true;
+        return CompletionEval::Waiting;
+    }
+
+    let Some(latest) = meta.latest_assistant.as_ref() else {
+        return CompletionEval::Waiting;
+    };
+    let latest_trimmed = latest.text.trim();
+    if latest_trimmed.is_empty() {
+        return CompletionEval::Waiting;
+    }
+
+    let tail_is_assistant = meta.last_assistant_index > meta.last_user_index;
+    let new_reply_detected = if job.seen_user_at_tail {
+        tail_is_assistant
+    } else {
+        meta.last_assistant_index > job.anchor_user_index
+            || (tail_is_assistant
+                && (meta.assistant_count > job.baseline_assistant_count
+                    || meta.total_count > job.baseline_total_count
+                    || job.baseline_assistant_text.as_deref() != Some(latest_trimmed)))
+    };
+
+    if !new_reply_detected {
+        return CompletionEval::Waiting;
+    }
+
+    // 条件2: アバターが非ビジー状態
+    if is_busy_avatar_state(avatar_state) {
+        job.last_observed_assistant_text = Some(latest_trimmed.to_string());
+        job.stable_poll_count = 0;
+        return CompletionEval::Waiting;
+    }
+
+    // 条件3: 直近 2 回連続で本文変化なし（ストリーミング途中打ち切り防止）
+    if job.last_observed_assistant_text.as_deref() == Some(latest_trimmed) {
+        job.stable_poll_count = job.stable_poll_count.saturating_add(1);
+    } else {
+        job.last_observed_assistant_text = Some(latest_trimmed.to_string());
+        job.stable_poll_count = 1;
+    }
+
+    if job.stable_poll_count >= 2 {
+        let formatted = format_reply_plain_text(latest);
+        return CompletionEval::Completed(formatted);
+    }
+
+    CompletionEval::Waiting
+}
+
+async fn handle_tools_call(app: &AppHandle, id: Value, params: &Value) -> Value {
+    let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    match tool_name {
+        "muse_send_message" => handle_send_message_tool(app, id, &args).await,
+        "muse_get_reply" => handle_get_reply_tool(app, id, &args).await,
+        _ => jsonrpc_error(id, -32602, format!("Unknown tool: {}", tool_name)),
+    }
+}
+
+async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> Value {
+    let text = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if text.is_empty() {
+        return jsonrpc_tool_text(
+            id,
+            "送信テキスト (text) が空です。送信するメッセージを指定してください。".to_string(),
+            true,
+        );
+    }
+
+    if let Ok(mut store) = job_store_mutex().lock() {
+        if let Some(pending_id) = store.active_pending_job_id() {
+            return jsonrpc_tool_text(
+                id,
+                format!(
+                    "現在別のメッセージに対する Muse の返信を待機中です（job_id: {}）。先に muse_get_reply で完了を確認してください。",
+                    pending_id
+                ),
+                true,
+            );
+        }
+    }
+
+    let session = match ensure_session_window(app) {
+        Ok(w) => w,
+        Err(e) => {
+            return jsonrpc_tool_text(
+                id,
+                format!("Muse セッション画面を取得できませんでした: {}", e),
+                true,
+            );
+        }
+    };
+
+    // 1. 入力欄・ログイン確認
+    match run_bridge_action(&session, "check_health", &json!({}), 5000).await {
+        Ok(health) => {
+            let input_ok = health
+                .get("r3_input")
+                .and_then(|v| v.get("ok"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !input_ok {
+                return jsonrpc_tool_text(
+                    id,
+                    "Muse チャットの入力欄が見つかりません。セッション画面でログインおよびチャット画面が開かれているか確認してください。"
+                        .to_string(),
+                    true,
+                );
+            }
+        }
+        Err(e) => {
+            return jsonrpc_tool_text(
+                id,
+                format!(
+                    "Muse セッション画面の状態確認に失敗しました（未ログインまたは読み込み中の可能性があります）: {}",
+                    e
+                ),
+                true,
+            );
+        }
+    }
+
+    // 2. Muse 応答生成中ビジーチェック
+    if let Ok(state_val) = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await {
+        let state = state_val
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("idle");
+        if is_busy_avatar_state(state) {
+            return jsonrpc_tool_text(
+                id,
+                format!(
+                    "Muse は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
+                    state
+                ),
+                true,
+            );
+        }
+    }
+    if let Ok(safety) =
+        run_bridge_action(&session, "inspect_reload_safety", &json!({}), 3000).await
+    {
+        if safety
+            .get("isGenerating")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return jsonrpc_tool_text(
+                id,
+                "Muse は現在回答を生成中です。完了後に再度送信してください。".to_string(),
+                true,
+            );
+        }
+    }
+
+    // 3. 送信前ベースライン取得
+    let pre_meta: BridgeMessagesMeta = match run_bridge_action(
+        &session,
+        "get_messages_meta",
+        &json!({ "limit": 5, "includeMessages": false }),
+        8000,
+    )
+    .await
+    {
+        Ok(val) => serde_json::from_value(val).unwrap_or(BridgeMessagesMeta {
+            total_count: 0,
+            assistant_count: 0,
+            user_count: 0,
+            last_user_index: -1,
+            last_assistant_index: -1,
+            latest_assistant: None,
+            messages: vec![],
+        }),
+        Err(e) => {
+            return jsonrpc_tool_text(
+                id,
+                format!("送信前のチャット履歴取得に失敗しました: {}", e),
+                true,
+            );
+        }
+    };
+
+    // 4. メッセージ送信
+    if let Err(e) =
+        run_bridge_action(&session, "send_message", &json!({ "text": text }), 8000).await
+    {
+        return jsonrpc_tool_text(id, format!("Muse へのメッセージ送信に失敗しました: {}", e), true);
+    }
+
+    // 5. 送信反映を短時間待ち、末尾 user メッセージのインデックスと観測フラグを確定する
+    let mut anchor_user_index = pre_meta.total_count as isize;
+    let mut seen_user_at_tail = false;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(val) = run_bridge_action(
+            &session,
+            "get_messages_meta",
+            &json!({ "limit": 5, "includeMessages": false }),
+            4000,
+        )
+        .await
+        {
+            if let Ok(post_meta) = serde_json::from_value::<BridgeMessagesMeta>(val) {
+                if post_meta.last_user_index > post_meta.last_assistant_index {
+                    seen_user_at_tail = true;
+                    anchor_user_index = post_meta.last_user_index;
+                    break;
+                }
+                if post_meta.last_user_index > pre_meta.last_user_index {
+                    anchor_user_index = post_meta.last_user_index;
+                    if post_meta.last_assistant_index > post_meta.last_user_index {
+                        // 既に新しいアシスタント応答が始まっている場合
+                        seen_user_at_tail = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let job_id = Uuid::new_v4().to_string();
+    let job = McpJob {
+        job_id: job_id.clone(),
+        sent_at: Instant::now(),
+        anchor_user_index,
+        seen_user_at_tail,
+        baseline_total_count: pre_meta.total_count,
+        baseline_assistant_count: pre_meta.assistant_count,
+        baseline_assistant_text: pre_meta.latest_assistant.map(|m| m.text),
+        status: JobStatus::Pending,
+        reply_text: None,
+        error_message: None,
+        last_observed_assistant_text: None,
+        stable_poll_count: 0,
+    };
+
+    if let Ok(mut store) = job_store_mutex().lock() {
+        store.insert(job);
+    }
+
+    jsonrpc_tool_text(
+        id,
+        format!(
+            "Muse にメッセージを送信しました（job_id: {}）。続けて muse_get_reply を呼び出して返信を取得してください。",
+            job_id
+        ),
+        false,
+    )
+}
+
+fn resolve_job_id_in_store(
+    store: &JobStore,
+    requested_job_id: Option<&str>,
+) -> Result<String, String> {
+    match requested_job_id {
+        Some(jid) => {
+            if !store.jobs.contains_key(jid) {
+                return Err(format!(
+                    "指定された job_id ({}) が見つかりません（マスコット再起動による消失、または無効な ID の可能性があります）。必要に応じて muse_send_message からやり直してください。",
+                    jid
+                ));
+            }
+            Ok(jid.to_string())
+        }
+        None => store.latest_job_id().ok_or_else(|| {
+            "対象となるジョブが見つかりません。先に muse_send_message でメッセージを送信してください。"
+                .to_string()
+        }),
+    }
+}
+
+async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Value {
+    let requested_job_id = args
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let wait_seconds = args
+        .get("wait_seconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .clamp(1, MAX_WAIT_SECONDS);
+
+    let target_job_id = {
+        let Ok(store) = job_store_mutex().lock() else {
+            return jsonrpc_tool_text(id, "ジョブストアのロックに失敗しました。".to_string(), true);
+        };
+        match resolve_job_id_in_store(&store, requested_job_id.as_deref()) {
+            Ok(jid) => jid,
+            Err(err_msg) => return jsonrpc_tool_text(id, err_msg, true),
+        }
+    };
+
+    // 既に完了 / 失敗済みなら即返却
+    if let Ok(store) = job_store_mutex().lock() {
+        if let Some(job) = store.jobs.get(&target_job_id) {
+            match job.status {
+                JobStatus::Completed => {
+                    return jsonrpc_tool_text(
+                        id,
+                        job.reply_text.clone().unwrap_or_default(),
+                        false,
+                    );
+                }
+                JobStatus::Failed => {
+                    return jsonrpc_tool_text(
+                        id,
+                        job.error_message
+                            .clone()
+                            .unwrap_or_else(|| "Muse の返信取得に失敗しました。".to_string()),
+                        true,
+                    );
+                }
+                JobStatus::Pending => {}
+            }
+        }
+    }
+
+    let session = match ensure_session_window(app) {
+        Ok(w) => w,
+        Err(e) => {
+            return jsonrpc_tool_text(
+                id,
+                format!("Muse セッション画面を取得できませんでした: {}", e),
+                true,
+            );
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(wait_seconds);
+    let mut last_state = "unknown".to_string();
+
+    loop {
+        // 5分超過チェック
+        if let Ok(mut store) = job_store_mutex().lock() {
+            if let Some(job) = store.jobs.get_mut(&target_job_id) {
+                if job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS) {
+                    let msg = "Muse からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。"
+                        .to_string();
+                    job.status = JobStatus::Failed;
+                    job.error_message = Some(msg.clone());
+                    return jsonrpc_tool_text(id, msg, true);
+                }
+            }
+        }
+
+        let state_res = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await;
+        if let Ok(sv) = state_res {
+            if let Some(s) = sv.get("state").and_then(|v| v.as_str()) {
+                last_state = s.to_string();
+            }
+        }
+
+        if let Ok(meta_val) = run_bridge_action(
+            &session,
+            "get_messages_meta",
+            &json!({ "limit": 5, "includeMessages": false }),
+            10000,
+        )
+        .await
+        {
+            if let Ok(meta) = serde_json::from_value::<BridgeMessagesMeta>(meta_val) {
+                if let Ok(mut store) = job_store_mutex().lock() {
+                    if let Some(job) = store.jobs.get_mut(&target_job_id) {
+                        if let CompletionEval::Completed(reply_text) =
+                            evaluate_reply_completion(job, &meta, &last_state)
+                        {
+                            job.status = JobStatus::Completed;
+                            job.reply_text = Some(reply_text.clone());
+                            return jsonrpc_tool_text(id, reply_text, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+
+    jsonrpc_tool_text(
+        id,
+        format!(
+            "status: pending\nMuse はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 muse_get_reply を呼び出してください。",
+            target_job_id, last_state
+        ),
+        false,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_headers(host: &str, token: Option<&str>, origin: Option<&str>) -> HashMap<String, String> {
+        let mut h = HashMap::new();
+        h.insert("host".to_string(), host.to_string());
+        if let Some(t) = token {
+            h.insert("authorization".to_string(), format!("Bearer {}", t));
+        }
+        if let Some(o) = origin {
+            h.insert("origin".to_string(), o.to_string());
+        }
+        h
+    }
+
+    fn make_job(anchor_user_index: isize, base_total: usize, base_asst: usize) -> McpJob {
+        McpJob {
+            job_id: "job-1".to_string(),
+            sent_at: Instant::now(),
+            anchor_user_index,
+            seen_user_at_tail: false,
+            baseline_total_count: base_total,
+            baseline_assistant_count: base_asst,
+            baseline_assistant_text: Some("うん".to_string()),
+            status: JobStatus::Pending,
+            reply_text: None,
+            error_message: None,
+            last_observed_assistant_text: None,
+            stable_poll_count: 0,
+        }
+    }
+
+    #[test]
+    fn test_constant_time_eq_and_token_generation() {
+        let tok1 = generate_auth_token();
+        let tok2 = generate_auth_token();
+        assert_eq!(tok1.len(), 64);
+        assert_ne!(tok1, tok2);
+        assert!(constant_time_eq(tok1.as_bytes(), tok1.as_bytes()));
+        assert!(!constant_time_eq(tok1.as_bytes(), tok2.as_bytes()));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn test_validate_http_request_security_checks() {
+        let tok = "secret_token_123";
+        // OK (127.0.0.1 / localhost)
+        assert!(validate_http_request(
+            "POST",
+            "/mcp",
+            &base_headers("127.0.0.1:18765", Some(tok), None),
+            18765,
+            tok
+        )
+        .is_ok());
+        assert!(validate_http_request(
+            "DELETE",
+            "/mcp",
+            &base_headers("localhost:18765", Some(tok), None),
+            18765,
+            tok
+        )
+        .is_ok());
+
+        // Host 不正 -> 403
+        let rej_host = validate_http_request(
+            "POST",
+            "/mcp",
+            &base_headers("evil.example:18765", Some(tok), None),
+            18765,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(rej_host.status_code, 403);
+
+        // Origin ヘッダあり -> 403
+        let rej_origin = validate_http_request(
+            "POST",
+            "/mcp",
+            &base_headers("127.0.0.1:18765", Some(tok), Some("https://evil.com")),
+            18765,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(rej_origin.status_code, 403);
+
+        // トークン不一致 / 欠如 -> 401
+        let rej_auth = validate_http_request(
+            "POST",
+            "/mcp",
+            &base_headers("127.0.0.1:18765", Some("wrong"), None),
+            18765,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(rej_auth.status_code, 401);
+
+        // 別パス -> 404
+        let rej_path = validate_http_request(
+            "POST",
+            "/other",
+            &base_headers("127.0.0.1:18765", Some(tok), None),
+            18765,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(rej_path.status_code, 404);
+
+        // GET -> 405
+        let rej_method = validate_http_request(
+            "GET",
+            "/mcp",
+            &base_headers("127.0.0.1:18765", Some(tok), None),
+            18765,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(rej_method.status_code, 405);
+    }
+
+    #[test]
+    fn test_jsonrpc_initialize_and_tools_list() {
+        let init_res = handle_initialize(json!(1));
+        assert_eq!(init_res["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(
+            init_res["result"]["serverInfo"]["name"],
+            "desktop-mascot-for-muse"
+        );
+
+        let list_res = handle_tools_list(json!(2));
+        let tools = list_res["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "muse_send_message");
+        assert_eq!(tools[1]["name"], "muse_get_reply");
+        assert!(tools[1]["description"]
+            .as_str()
+            .unwrap()
+            .contains("要約・言い換えをせず"));
+    }
+
+    #[test]
+    fn test_evaluate_reply_completion_identical_short_reply_and_repeat_prompt() {
+        // 送信前: [..., assistant("うん")] (total=10, asst=5, last_asst_idx=9)
+        // 送信後: [..., assistant("うん"), user("こんにちは")] (anchor_user_index=10, total=11)
+        let mut job = make_job(10, 10, 5);
+
+        // まだ assistant がアンカーより後ろに出ていない -> Waiting
+        let meta_before_reply = BridgeMessagesMeta {
+            total_count: 11,
+            assistant_count: 5,
+            user_count: 6,
+            last_user_index: 10,
+            last_assistant_index: 9,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "うん".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+        };
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_before_reply, "idle"),
+            CompletionEval::Waiting
+        );
+
+        // 前回と一言一句同じ「うん」が index=11 で出現（ただし thinking 中） -> Waiting
+        let meta_streaming = BridgeMessagesMeta {
+            total_count: 12,
+            assistant_count: 6,
+            user_count: 6,
+            last_user_index: 10,
+            last_assistant_index: 11,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "うん".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+        };
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_streaming, "thinking"),
+            CompletionEval::Waiting
+        );
+
+        // idle になった 1 回目のポーリング -> 安定カウント=1 なので Waiting
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_streaming, "idle"),
+            CompletionEval::Waiting
+        );
+
+        // idle かつ同一本文の 2 回目のポーリング -> 完了！
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_streaming, "idle"),
+            CompletionEval::Completed("うん".to_string())
+        );
+    }
+
+    #[test]
+    fn test_evaluate_reply_completion_resets_stability_while_streaming_text_changes() {
+        let mut job = make_job(10, 10, 5);
+        let meta1 = BridgeMessagesMeta {
+            total_count: 12,
+            assistant_count: 6,
+            user_count: 6,
+            last_user_index: 10,
+            last_assistant_index: 11,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "はい、確認".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+        };
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta1, "idle"),
+            CompletionEval::Waiting
+        );
+
+        // 本文が伸びた（ストリーミング継続）場合はカウントが 1 にリセットされる
+        let meta2 = BridgeMessagesMeta {
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "はい、確認しました！".to_string(),
+                options: vec!["次へ".to_string()],
+            }),
+            ..meta1.clone()
+        };
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta2, "idle"),
+            CompletionEval::Waiting
+        );
+        // 次のポーリングで安定 -> 完了（選択肢も付記）
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta2, "idle"),
+            CompletionEval::Completed("はい、確認しました！\n\n[選択肢]\n- 次へ".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolve_job_id_in_store_unknown_and_empty() {
+        let mut store = JobStore::default();
+        // 空ストア + job_id 省略
+        let err_empty = resolve_job_id_in_store(&store, None).unwrap_err();
+        assert!(err_empty.contains("muse_send_message"));
+
+        // 未知 job_id（再起動による消失想定）
+        let err_unknown = resolve_job_id_in_store(&store, Some("missing-job-999")).unwrap_err();
+        assert!(err_unknown.contains("missing-job-999"));
+        assert!(err_unknown.contains("再起動"));
+
+        // 登録後は取得可能
+        store.insert(make_job(3, 3, 1));
+        assert_eq!(resolve_job_id_in_store(&store, None).unwrap(), "job-1");
+        assert_eq!(
+            resolve_job_id_in_store(&store, Some("job-1")).unwrap(),
+            "job-1"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_reply_completion_virtual_scroll_shifted_indices() {
+        // 仮想スクロールで DOM 件数が 20 で頭打ちのケース
+        // 送信直前: total=20, asst=10, last_asst_idx=19, last_user_idx=18
+        // 送信直後: 古い要素が押し出され total=20 のまま last_user_idx=19, last_assistant_idx=18
+        let mut job = make_job(19, 20, 10);
+
+        let meta_after_send = BridgeMessagesMeta {
+            total_count: 20,
+            assistant_count: 10,
+            user_count: 10,
+            last_user_index: 19,
+            last_assistant_index: 18,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "うん".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+        };
+        // 送信直後の状態観測で seen_user_at_tail = true になる
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_after_send, "idle"),
+            CompletionEval::Waiting
+        );
+        assert!(job.seen_user_at_tail);
+
+        // 返信後: さらに押し出され total=20 のまま last_user_idx=18, last_assistant_idx=19 (== anchor_user_index)
+        // かつ返信が前回と同じ「うん」でも、末尾反転により完了検知できること
+        let meta_after_reply = BridgeMessagesMeta {
+            total_count: 20,
+            assistant_count: 10,
+            user_count: 10,
+            last_user_index: 18,
+            last_assistant_index: 19,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "うん".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+        };
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
+            CompletionEval::Completed("うん".to_string())
+        );
+    }
+
+    #[test]
+    fn test_stateless_session_accepts_stale_or_missing_session_id_after_restart() {
+        let tok = "valid_bearer_token_abc";
+
+        // 1. Mcp-Session-Id 未提示 + 正当 Bearer トークン -> 許可
+        let headers_no_sid = base_headers("127.0.0.1:18765", Some(tok), None);
+        assert!(validate_http_request("POST", "/mcp", &headers_no_sid, 18765, tok).is_ok());
+        let mut restarted_sessions: HashSet<String> = HashSet::new();
+        assert_eq!(
+            resolve_session_acceptance(&headers_no_sid, &mut restarted_sessions),
+            None
+        );
+        assert!(restarted_sessions.is_empty());
+
+        // 2. サーバー再起動後（空の sessions）に旧 Mcp-Session-Id を提示 + 正当 Bearer トークン -> 透過受け入れ（404 にしない）
+        let mut headers_stale_sid = base_headers("127.0.0.1:18765", Some(tok), None);
+        headers_stale_sid.insert(
+            "mcp-session-id".to_string(),
+            "stale-session-from-previous-process".to_string(),
+        );
+        assert!(validate_http_request("POST", "/mcp", &headers_stale_sid, 18765, tok).is_ok());
+        let accepted_sid = resolve_session_acceptance(&headers_stale_sid, &mut restarted_sessions);
+        assert_eq!(
+            accepted_sid.as_deref(),
+            Some("stale-session-from-previous-process")
+        );
+        assert!(restarted_sessions.contains("stale-session-from-previous-process"));
+
+        // 3. 旧 Mcp-Session-Id があっても Bearer トークン不正なら 401 拒否される
+        let mut headers_bad_auth = base_headers("127.0.0.1:18765", Some("wrong_token"), None);
+        headers_bad_auth.insert(
+            "mcp-session-id".to_string(),
+            "stale-session-from-previous-process".to_string(),
+        );
+        let rej = validate_http_request("POST", "/mcp", &headers_bad_auth, 18765, tok).unwrap_err();
+        assert_eq!(rej.status_code, 401);
+    }
+}

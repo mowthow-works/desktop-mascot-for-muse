@@ -1,6 +1,6 @@
 # Desktop Mascot for Muse
 
-[![Release](https://img.shields.io/badge/version-v1.2.2-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
+[![Release](https://img.shields.io/badge/version-v1.3.0-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -36,6 +36,7 @@ Muse（パーソナルAIエージェント `https://muse.ai`）の Windows 向�
 - **クイック1行入力＆おまかせショートカット**：セッション画面を開かず、マスコット横のミニ入力バーからそのまま質問を送信（日本語打鍵音つき）。「物忘れが多いから改善して」「会話を仕切り直して」などの初心者向け定型リクエストもワンクリックで呼び出し可能
 - **利用枠の可視化**：残り利用枠に応じてマスコット外周枠の色が変化し、ネームプレートに残量 % を常時表示
 - **外部 TTS ブリッジ読み上げ（任意機能）**：外部のローカル TTS ブリッジサーバー（`POST /tts` → MP3/WAV、既定 OFF）へ吹き出しのテキスト（ひとりごと・タッチ反応・Muse 返信）を文単位で非同期送信して先読み連続再生。コードブロック・URL・1,000 文字超は自動除外し、未接続・タイムアウト時は無音で従来どおり動作 → [詳細](#-外部-tts-ブリッジによる音声読み上げ任意機能)
+- **内蔵 MCP サーバー連携（任意機能）**：Antigravity などの外部 MCP クライアントから、ログイン済み Muse チャットへ直接メッセージを送信・返信取得できる Streamable HTTP MCP サーバーを内蔵（`http://127.0.0.1:18765/mcp`、Bearer 認証必須、既定 OFF）→ [詳細](#-内蔵-mcp-サーバー連携任意機能)
 - **アップデート通知**：起動時・定期チェックで新バージョンを検知するとマスコットの吹き出しで1回お知らせし、ネームプレート横に `↑` バッジを表示。クリックで配布ページ（`https://mowthow-works.com/desktop-mascot-for-muse/`）を開けるほか、24時間スヌーズ・スキップ・設定画面からの ON/OFF 切替に対応
 
 <div align="center">
@@ -174,6 +175,23 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 `LocalTTSBridge` 以外の自作・既存ブリッジでも、以下の仕様を満たせば接続できます（Rust バックエンド経由で送信するため、サーバー側の CORS 設定は不要です）：
 - **リクエスト**: `POST <設定したURL>` / `Content-Type: text/plain; charset=utf-8` / ボディに UTF-8 テキスト
 - **レスポンス**: `200 OK` / 音声バイナリ（`audio/mpeg`・`audio/wav`・`audio/ogg`・`audio/flac` を自動判別）
+
+---
+
+## 🔌 内蔵 MCP サーバー連携（任意機能）
+
+Desktop Mascot が保持している Muse のログイン済みセッションをそのまま活かし、**Antigravity** などの外部 MCP クライアントから Muse チャットへ直接メッセージ送信・返信取得を行える **Streamable HTTP MCP サーバー**を内蔵しています（既定 OFF）。
+
+### 有効化・接続手順
+1. トレイメニュー **「設定...」** → **「⏱️ タイマー・基本設定」** タブ → **「🔌 MCP サーバー連携」** を開きます。
+2. **「内蔵 MCP サーバーを有効にする」** を ON にし、必要に応じて待ち受けポート（既定: `18765`、範囲 `1024〜65535`）を調整して **「保存して適用」** をクリックします。
+3. ステータスが **「稼働中」** になり Bearer 認証トークンが自動生成されたら、**「📋 スニペットをコピー」** をクリックし、Antigravity 等の `mcp_config.json`（`~/.gemini/config/mcp_config.json` など）の `mcpServers` に貼り付けます。
+
+### 公開ツールと特徴（Phase 1）
+- **`muse_send_message`**：今開いている Muse チャットへメッセージを送信し、非同期返信待ちジョブ（`job_id`）を発行します。
+- **`muse_get_reply`**：`job_id`（省略時は直近ジョブ）の返信をサーバー側ハイブリッド待機（既定 30 秒・最大 60 秒）で取得し、要約なしでプレーンテキストのまま返却します。
+- **再起動耐性**：`Host`/`Origin`/Bearer トークン認証を通過したクライアントからのリクエストは、マスコット再起動後の旧 `Mcp-Session-Id` でも透過的に受け入れ、Antigravity 側の手動再読み込みなしで継続利用できます。
+- **セキュリティ**：`127.0.0.1` バインド固定、`Host`/`Origin` ヘッダ検証、自動生成された 32 バイト Bearer トークンの定数時間検証を必須としています（設定・トークンはローカル専用の `config.json` に保存され、`avatars/setting.json` には書き込まれません）。
 
 ---
 

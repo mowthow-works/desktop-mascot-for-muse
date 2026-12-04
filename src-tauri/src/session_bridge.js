@@ -780,7 +780,7 @@ window.__MUSE_BRIDGE__ = {
   /**
    * 2. メインチャットのメッセージ一覧読み取り (R2)
    */
-  async getMessages(limit = 5) {
+  collectAllMessages() {
     const { list: messageEls } = queryAllFirst(SELECTORS.messageItems);
     const { el: inputEl } = queryFirst(SELECTORS.chatInput);
 
@@ -874,8 +874,46 @@ window.__MUSE_BRIDGE__ = {
       }
     }
 
+    return messages;
+  },
+
+  async getMessages(limit = 5) {
+    const messages = this.collectAllMessages();
     const parsedLimit = Number(limit) || 5;
     return messages.slice(-parsedLimit);
+  },
+
+  async getMessagesMeta(limit = 5, includeMessages = false) {
+    const allMessages = this.collectAllMessages();
+    const parsedLimit = Number(limit) || 5;
+
+    let assistantCount = 0;
+    let userCount = 0;
+    let lastUserIndex = -1;
+    let lastAssistantIndex = -1;
+    let latestAssistant = null;
+
+    for (let i = 0; i < allMessages.length; i++) {
+      const m = allMessages[i];
+      if (m.role === 'user') {
+        userCount += 1;
+        lastUserIndex = i;
+      } else if (m.role === 'assistant') {
+        assistantCount += 1;
+        lastAssistantIndex = i;
+        latestAssistant = m;
+      }
+    }
+
+    return {
+      total_count: allMessages.length,
+      assistant_count: assistantCount,
+      user_count: userCount,
+      last_user_index: lastUserIndex,
+      last_assistant_index: lastAssistantIndex,
+      latest_assistant: latestAssistant,
+      messages: includeMessages ? allMessages.slice(-parsedLimit) : []
+    };
   },
 
   /**
@@ -1317,6 +1355,9 @@ window.__MUSE_BRIDGE__ = {
           break;
         case 'get_messages':
           result = await this.getMessages(args?.limit);
+          break;
+        case 'get_messages_meta':
+          result = await this.getMessagesMeta(args?.limit, !!args?.includeMessages);
           break;
         case 'inspect_latest':
           result = await this.inspectLatestMessage();

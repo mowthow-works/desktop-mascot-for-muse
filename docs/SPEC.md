@@ -332,6 +332,27 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく Muse 本人が
 - サーバー未接続・エラー・タイムアウト時はエラー表示を行わず無音で従来どおり動作する（フォールバック）。
 - 設定画面の「⏱️ タイマー・基本設定」タブ内「🗣️ 音声読み上げ（外部 TTS ブリッジ）設定」から ON/OFF・URL・タイムアウト・音量・テスト再生を操作でき、`setting.json` の `tts` に保存される。
 
+### 13.3 内蔵 MCP サーバー連携（任意機能・Phase 1）
+
+- **構成とトランスポート**（Issue #86）：
+  - Desktop Mascot 本体（Rust バックエンド：`src-tauri/src/mcp_server.rs`）に Streamable HTTP（Protocol `2025-03-26`）準拠の MCP サーバーを内蔵し、既存の `ensure_session_window`・`run_bridge_action`・`acquire_bridge_lock` を共用する。
+  - エンドポイントは `http://127.0.0.1:<port>/mcp`（既定ポート `18765`、設定範囲 `1024〜65535`）。`POST /mcp` で JSON-RPC 2.0 リクエスト（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`）を処理して `application/json`（通知は `202 Accepted`）を返し、`DELETE /mcp` は `204 No Content`、`GET /mcp` 等は `405 Method Not Allowed` を返す。
+  - ポート競合等でバインドに失敗してもアプリ本体の起動は阻害せず、エラー内容をステータス（`last_error`）として設定画面に表示する。
+- **セキュリティ・アクセス制御・設定保存**：
+  - `127.0.0.1` バインド固定に加え、`Host` ヘッダ（`127.0.0.1:<port>` / `localhost:<port>` のみ許可）、`Origin` ヘッダ存在時の `403 Forbidden` 拒否、および `Authorization: Bearer <token>` の定数時間比較（不一致・欠如は `401 Unauthorized`）を必須とする。
+  - トークンは初回有効化時に 32 バイト暗号論的乱数（`getrandom` による 64 文字小文字 hex）で自動生成し、共有・配布対象の `avatars/setting.json` ではなくローカル専用の `config.json`（`GadgetConfig` の `mcp_enabled` / `mcp_port` / `mcp_auth_token`）に保存する（既定 `mcp_enabled = false`）。
+- **ステートレス再起動耐性**：
+  - `Host` / `Origin` / Bearer トークン検証を通過したリクエストについては、サーバー再起動等でインメモリの `sessions` が消えた後の旧 `Mcp-Session-Id` 提示または未提示であっても `404` で拒否せず透過的に受け入れ、クライアント側の手動 Refresh なしで継続利用可能とする。
+- **公開ツール仕様（Phase 1：最小 2 ツール）**：
+  - 対象セッションは現在開いている Muse チャットとし、ジョブはインメモリ（上限 50 件、制限時間 5 分）で管理する（未知の `job_id` 指定時またはジョブ未存在時は `isError: true` で明確なエラーを返却）。
+  - **`muse_send_message`**：入力欄の生存・非ビジー（応答生成中でないこと）を確認したうえで `get_messages_meta` により送信前ベースラインを取得して `send_message` を実行し、送信反映後の `anchor_user_index`・`seen_user_at_tail` を記録して `job_id` を返す。
+  - **`muse_get_reply`**：`wait_seconds`（1〜60 秒、既定 30 秒）まで 1.5 秒間隔でハイブリッド待機し、① 送信後末尾 `user` 観測からの末尾 `assistant` 反転（仮想スクロール時のインデックスシフト・同一短文返信「うん」・同一文面連投に対応）またはアンカー・件数・本文変化、② 非ビジー状態、③ 直近 2 回連続ポーリングで `latest_assistant` 本文一致、の 3 条件成立で要約なしのプレーンテキスト（選択肢があれば末尾に付記）を返却する。`wait_seconds` 到達時は `status: pending` を返却しクライアントタイムアウトを回避する。
+  - `session_bridge.js` の `get_messages_meta` はデフォルトで `messages` 配列を空にし（`includeMessages: false`）、`latest_assistant` と件数・インデックスのみを返す軽量構造として通信負荷を抑える。
+- **既存機能との干渉防止**：
+  - `pending` 中の MCP ジョブが存在する間は、セッション自動リロード（`reload_session` / `inspect_session_reload_safety`）およびライブつぶやきウェイク（`send_live_quotes_wake`）を抑止する。
+- **GUI 設定画面**：
+  - 「⏱️ タイマー・基本設定」タブ内「🔌 MCP サーバー連携」カードから ON/OFF トグル、ポート設定、稼働ステータス確認、Bearer トークン再生成、`mcp_config.json` スニペットのワンクリックコピーが行える。
+
 ## 14. トレイとホットキー
 
 ### 14.1 トレイメニュー（右クリック）
@@ -430,6 +451,7 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく Muse 本人が
 | v1.2.0 | 外部TTSブリッジ方式による吹き出し音声読み上げ対応 (Issue #72)、文単位チャンク分割・先読みパイプライン再生とテキスト整形 (Issue #73)、吹き出しヘッダーの波形SVG状態表示・クリック停止 (Issue #74)、LocalTTSBridge導入手順・動作デモ動画のREADME追記 (Issue #75, #76) |
 | v1.2.1 | アバターステータス抽出のサイドバー履歴誤爆防止＆ピル見切れ修正 (Issue #77)、異種DPIマルチモニタ環境・初回起動時のセッション画面巨大化修正 (Issue #78)、リップシンク基準画像の動画フレーム書き出し＆2×2一括分割 (Issue #79)、TTS連動PNGTuber方式リップシンク再生 (Issue #80)、目・口パーツ分離レイヤー描画＆楕円マスク切り出しツール実装 (Issue #81)、設定画面のリップシンクUI STEP 1/2整理＆表示崩れ修正 (Issue #82)、リップシンク画像の作り方ガイド追加 (Issue #83) |
 | v1.2.2 | Meta/Facebook 認証リダイレクト誤ブロックによる起動時ブラウザ勝手起動およびセッション画面真っ白不具合の修正・非表示中/SSO リダイレクトの外部ブラウザ起動防止 2 層ガード追加 (Issue #85) |
+| v1.3.0 | Desktop Mascot 内蔵 Streamable HTTP MCP サーバー（Phase 1: `muse_send_message` / `muse_get_reply`、Bearer 認証、ステートレス再起動耐性、仮想スクロール対応完了判定、設定画面 UI・`mcp_config.json` スニペットコピー）を追加 (Issue #86) |
 
 ---
 
