@@ -817,4 +817,44 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     document.getElementById('ext-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     expect(document.title).toBe('__MUSE_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-muse');
   });
+
+  it('getMessagesMeta (Issue #86): limit を超える件数でも DOM 総件数と末尾 user/assistant インデックスを正確に返す', async () => {
+    const items = [
+      { role: 'user', text: '1つ目' },
+      { role: 'assistant', text: 'うん' },
+      { role: 'user', text: '2つ目' },
+      { role: 'assistant', text: '了解' },
+      { role: 'user', text: '同じ質問' },
+      { role: 'assistant', text: 'うん' },
+      { role: 'user', text: '同じ質問' },
+    ];
+    document.body.innerHTML = `
+      <main>
+        ${items
+          .map((m, idx) => {
+            const label = m.role === 'user' ? '自分:' : 'アシスタントメッセージ:';
+            return `<div class="group/msg" id="m-${idx}"><span class="sr-only">${label}</span><div class="prose">${m.text}</div></div>`;
+          })
+          .join('')}
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+    items.forEach((m, idx) => {
+      const prose = document.querySelector(`#m-${idx} .prose`);
+      Object.defineProperty(prose, 'innerText', { value: m.text, configurable: true });
+    });
+
+    const metaLight = await window.__MUSE_BRIDGE__.getMessagesMeta(3);
+    expect(metaLight.total_count).toBe(7);
+    expect(metaLight.user_count).toBe(4);
+    expect(metaLight.assistant_count).toBe(3);
+    expect(metaLight.last_user_index).toBe(6);
+    expect(metaLight.last_assistant_index).toBe(5);
+    expect(metaLight.latest_assistant.text).toBe('うん');
+    expect(metaLight.messages).toEqual([]);
+
+    const metaWithList = await window.__MUSE_BRIDGE__.getMessagesMeta(3, true);
+    expect(metaWithList.messages.length).toBe(3);
+    expect(metaWithList.messages[2].text).toBe('同じ質問');
+  });
 });
