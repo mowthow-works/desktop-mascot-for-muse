@@ -238,6 +238,64 @@
             </div>
           </div>
         </div>
+
+        <!-- MCP サーバー連携（お試し） (Issue #86) -->
+        <div class="card">
+          <div class="card-header">
+            <h3>🔌 MCP サーバー連携（お試し）</h3>
+          </div>
+          <p class="card-desc">Antigravity などの外部 MCP クライアントから、ログイン済み Muse チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。</p>
+
+          <div class="sound-setting-group">
+            <div class="sound-toggle-row">
+              <div class="sound-label-area">
+                <span class="sound-title">内蔵 MCP サーバーを有効にする</span>
+                <span class="form-hint">ON にして保存すると、設定したローカルポートで Streamable HTTP 待機を開始します</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggle-mcp-enabled">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="mcp-status-row">
+              <span class="mcp-status-badge is-stopped" id="mcp-status-badge">停止中</span>
+              <span class="mcp-endpoint-text" id="mcp-endpoint-display">http://127.0.0.1:18765/mcp</span>
+            </div>
+            <div class="mcp-error-banner" id="mcp-error-display" style="display: none;"></div>
+
+            <div class="form-grid" style="margin-top: 8px;">
+              <div class="form-group">
+                <label for="input-mcp-port">
+                  待ち受けポート
+                  <span class="unit">1024〜65535</span>
+                </label>
+                <input type="number" id="input-mcp-port" min="1024" max="65535" step="1" value="18765">
+                <p class="form-hint">既定は 18765 です。他アプリと競合する場合は変更してください。</p>
+              </div>
+
+              <div class="form-group">
+                <label for="input-mcp-token">
+                  Bearer 認証トークン
+                  <span class="unit">自動生成</span>
+                </label>
+                <div class="mcp-token-row">
+                  <input type="text" id="input-mcp-token" readonly placeholder="有効化時に自動生成されます">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-regenerate-mcp-token">🔄 再生成</button>
+                </div>
+                <p class="form-hint">外部への共有を避け、ローカルの mcp_config.json にのみ設定してください。</p>
+              </div>
+            </div>
+
+            <div class="form-group full-width" style="margin-top: 8px;">
+              <div class="mcp-snippet-header">
+                <label for="mcp-config-snippet">Antigravity 用 <code>mcp_config.json</code> スニペット</label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mcp-snippet">📋 スニペットをコピー</button>
+              </div>
+              <textarea id="mcp-config-snippet" class="mcp-snippet-box" rows="9" readonly spellcheck="false"></textarea>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- タブ2: 放置アクション ＆ セリフ -->

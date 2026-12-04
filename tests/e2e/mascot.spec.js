@@ -56,6 +56,48 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
                 show_bubble: false,
               };
             }
+            if (cmd === 'get_mcp_status') {
+              return window.__MOCK_MCP_STATUS__ || {
+                enabled: false,
+                running: false,
+                port: 18765,
+                endpoint_url: 'http://127.0.0.1:18765/mcp',
+                auth_token: '',
+                last_error: null,
+                active_job_id: null,
+              };
+            }
+            if (cmd === 'update_mcp_config') {
+              const port = Number(args?.port) || 18765;
+              const enabled = !!args?.enabled;
+              const prevToken = window.__MOCK_MCP_STATUS__?.auth_token || '';
+              const authToken = enabled && !prevToken ? 'generated_mcp_token_abc123' : prevToken;
+              window.__MOCK_MCP_STATUS__ = {
+                enabled,
+                running: enabled,
+                port,
+                endpoint_url: `http://127.0.0.1:${port}/mcp`,
+                auth_token: authToken,
+                last_error: null,
+                active_job_id: null,
+              };
+              return window.__MOCK_MCP_STATUS__;
+            }
+            if (cmd === 'regenerate_mcp_token') {
+              const cur = window.__MOCK_MCP_STATUS__ || {
+                enabled: true,
+                running: true,
+                port: 18765,
+                endpoint_url: 'http://127.0.0.1:18765/mcp',
+              };
+              window.__MOCK_MCP_STATUS__ = {
+                ...cur,
+                auth_token: 'regenerated_mcp_token_xyz789',
+                last_error: null,
+                active_job_id: null,
+              };
+              return window.__MOCK_MCP_STATUS__;
+            }
             if (cmd === 'get_session_status') {
               return {
                 exists: true,
@@ -538,5 +580,40 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
 
     await page.locator('#btn-copy-part-prompt').click();
     await expect(page.locator('#status-message')).toContainText('eye_close.png');
+  });
+
+  test('Issue #86: 設定画面で MCP サーバー連携を有効化・ポート変更・保存・トークン再生成・スニペットコピーができること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+
+    await expect(page.locator('#toggle-mcp-enabled')).not.toBeChecked();
+    await expect(page.locator('#mcp-status-badge')).toHaveText('停止中');
+    await expect(page.locator('#input-mcp-port')).toHaveValue('18765');
+
+    // 有効化してポートを変更して保存
+    await page.locator('label.toggle-switch:has(#toggle-mcp-enabled)').click();
+    await expect(page.locator('#toggle-mcp-enabled')).toBeChecked();
+    await page.locator('#input-mcp-port').fill('19876');
+    await page.locator('#btn-save').click();
+
+    await expect(page.locator('#mcp-status-badge')).toHaveText('稼働中');
+    await expect(page.locator('#mcp-endpoint-display')).toHaveText('http://127.0.0.1:19876/mcp');
+    await expect(page.locator('#input-mcp-token')).toHaveValue('generated_mcp_token_abc123');
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/http:\/\/127\.0\.0\.1:19876\/mcp/);
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/Bearer generated_mcp_token_abc123/);
+
+    const updateCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find((c) => c.cmd === 'update_mcp_config');
+    });
+    expect(updateCall).toBeTruthy();
+    expect(updateCall.args).toEqual({ enabled: true, port: 19876 });
+
+    // トークン再生成とスニペットコピー
+    await page.locator('#btn-regenerate-mcp-token').click();
+    await expect(page.locator('#input-mcp-token')).toHaveValue('regenerated_mcp_token_xyz789');
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/Bearer regenerated_mcp_token_xyz789/);
+
+    await page.locator('#btn-copy-mcp-snippet').click();
+    await expect(page.locator('#status-message')).toContainText('mcp_config.json');
   });
 });

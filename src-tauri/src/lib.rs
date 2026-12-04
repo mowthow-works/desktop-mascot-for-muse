@@ -13,6 +13,8 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_autostart::ManagerExt;
 use base64::prelude::*;
 
+mod mcp_server;
+
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
 const EMBEDDED_QUOTES_JSON: &str = include_str!("../assets/avatars/plugin/quotes.json");
 
@@ -173,6 +175,10 @@ fn default_update_notify_enabled() -> bool {
     true
 }
 
+fn default_mcp_port() -> u16 {
+    mcp_server::DEFAULT_MCP_PORT
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UpdateCheckResponse {
     pub update_available: bool,
@@ -222,6 +228,12 @@ pub struct GadgetConfig {
     pub update_skipped_version: Option<String>,
     #[serde(default)]
     pub update_snooze_until_epoch: Option<i64>,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_auth_token: Option<String>,
 }
 
 impl Default for GadgetConfig {
@@ -247,6 +259,9 @@ impl Default for GadgetConfig {
             update_notified_version: None,
             update_skipped_version: None,
             update_snooze_until_epoch: None,
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
+            mcp_auth_token: None,
         }
     }
 }
@@ -434,7 +449,7 @@ fn get_avatar_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("avatar_cache.txt"))
 }
 
-fn load_config_internal(app: &AppHandle) -> GadgetConfig {
+pub(crate) fn load_config_internal(app: &AppHandle) -> GadgetConfig {
     if let Ok(mut guard) = config_mutex().lock() {
         if let Some(cfg) = guard.as_ref() {
             return cfg.clone();
@@ -505,7 +520,7 @@ fn save_config_internal(app: &AppHandle, config: &GadgetConfig) -> Result<(), St
     Ok(())
 }
 
-fn update_config_internal<F>(app: &AppHandle, updater: F) -> GadgetConfig
+pub(crate) fn update_config_internal<F>(app: &AppHandle, updater: F) -> GadgetConfig
 where
     F: FnOnce(&mut GadgetConfig),
 {
@@ -774,7 +789,7 @@ fn apply_session_window_bounds(session: &WebviewWindow, config: &GadgetConfig) {
     let _ = session.set_size(target_phys_size);
 }
 
-fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("session") {
         return Ok(win);
     }
@@ -990,7 +1005,7 @@ fn parse_bridge_payload(val: serde_json::Value) -> Result<serde_json::Value, Str
     }
 }
 
-async fn run_bridge_action(
+pub(crate) async fn run_bridge_action(
     session: &WebviewWindow,
     action: &str,
     args: &serde_json::Value,
@@ -1420,6 +1435,9 @@ async fn send_live_quotes_wake(
     text: String,
     chat_url: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    if mcp_server::has_pending_job() {
+        return Err("MCP job is pending; live quotes wake skipped".to_string());
+    }
     let session = ensure_session_window(&app)?;
     if let Some(ref url_str) = chat_url {
         let trimmed = url_str.trim();
@@ -2792,6 +2810,13 @@ fn log_session_recovery_event(app: AppHandle, event: String, detail: String) -> 
 
 #[tauri::command]
 async fn inspect_session_reload_safety(app: AppHandle) -> Result<serde_json::Value, String> {
+    if mcp_server::has_pending_job() {
+        return Ok(serde_json::json!({
+            "safe": false,
+            "isGenerating": true,
+            "reason": "mcp_job_pending"
+        }));
+    }
     let session = ensure_session_window(&app)?;
     run_bridge_action(&session, "inspect_reload_safety", &serde_json::json!({}), 3000).await
 }
@@ -2829,6 +2854,24 @@ async fn reload_session(
 
     let session = ensure_session_window(&app)?;
     let before_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+
+    if !is_force && mcp_server::has_pending_job() {
+        append_recovery_log(
+            &app,
+            "reload_skipped",
+            &format!("reason={}, guard=mcp_job_pending, url={}", reason_str, before_url),
+        );
+        return Ok(SessionReloadResult {
+            executed: false,
+            success: false,
+            reason: reason_str,
+            skipped_reason: Some("mcp_job_pending".to_string()),
+            before_url: before_url.clone(),
+            after_url: before_url,
+            url_matched: true,
+            ready: false,
+        });
+    }
 
     if !is_force {
         let is_visible = session.is_visible().unwrap_or(false) && !session.is_minimized().unwrap_or(false);
@@ -3463,6 +3506,66 @@ async fn synthesize_tts_audio(
     ))
 }
 
+#[tauri::command]
+fn get_mcp_status(app: AppHandle) -> Result<mcp_server::McpServerStatus, String> {
+    Ok(mcp_server::get_status(&app))
+}
+
+#[tauri::command]
+async fn update_mcp_config(
+    app: AppHandle,
+    enabled: bool,
+    port: u16,
+) -> Result<mcp_server::McpServerStatus, String> {
+    if port < 1024 {
+        return Err("ポート番号は 1024〜65535 の範囲で指定してください。".to_string());
+    }
+    let current = load_config_internal(&app);
+    let token = if enabled
+        && current
+            .mcp_auth_token
+            .as_deref()
+            .map(|t| t.trim().is_empty())
+            .unwrap_or(true)
+    {
+        mcp_server::generate_auth_token()
+    } else {
+        current.mcp_auth_token.unwrap_or_default()
+    };
+
+    let updated = update_config_internal(&app, |cfg| {
+        cfg.mcp_enabled = enabled;
+        cfg.mcp_port = port;
+        if !token.is_empty() {
+            cfg.mcp_auth_token = Some(token.clone());
+        }
+    });
+
+    Ok(mcp_server::apply_config(
+        &app,
+        updated.mcp_enabled,
+        updated.mcp_port,
+        updated.mcp_auth_token,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn regenerate_mcp_token(app: AppHandle) -> Result<mcp_server::McpServerStatus, String> {
+    let new_token = mcp_server::generate_auth_token();
+    let updated = update_config_internal(&app, |cfg| {
+        cfg.mcp_auth_token = Some(new_token.clone());
+    });
+
+    Ok(mcp_server::apply_config(
+        &app,
+        updated.mcp_enabled,
+        updated.mcp_port,
+        updated.mcp_auth_token,
+    )
+    .await)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AutostartReconcilePlan {
     desired_enabled: bool,
@@ -3879,6 +3982,9 @@ pub fn run() {
                 }
             });
 
+            // MCP サーバー初期化 (Issue #86)
+            mcp_server::init_from_config(handle.clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3929,7 +4035,10 @@ pub fn run() {
             synthesize_tts_audio,
             get_lipsync_status,
             get_lipsync_pack,
-            save_lipsync_image
+            save_lipsync_image,
+            get_mcp_status,
+            update_mcp_config,
+            regenerate_mcp_token
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4017,6 +4126,9 @@ mod tests {
         assert!(def.update_notified_version.is_none());
         assert!(def.update_skipped_version.is_none());
         assert!(def.update_snooze_until_epoch.is_none());
+        assert!(!def.mcp_enabled);
+        assert_eq!(def.mcp_port, mcp_server::DEFAULT_MCP_PORT);
+        assert!(def.mcp_auth_token.is_none());
 
         // 旧バージョンの設定JSON（新規フィールド欠落）からのデシリアライズ互換性検証
         let legacy_json = r#"{
@@ -4039,6 +4151,9 @@ mod tests {
         assert!(parsed.update_notified_version.is_none());
         assert!(parsed.update_skipped_version.is_none());
         assert!(parsed.update_snooze_until_epoch.is_none());
+        assert!(!parsed.mcp_enabled);
+        assert_eq!(parsed.mcp_port, mcp_server::DEFAULT_MCP_PORT);
+        assert!(parsed.mcp_auth_token.is_none());
     }
 
     #[test]

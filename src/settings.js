@@ -3,6 +3,17 @@
 const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, args) => {
   console.log(`[Mock Settings Invoke] ${cmd}`, args);
   if (cmd === 'get_plugin_configs') {
+    if (cmd === 'get_mcp_status' || cmd === 'update_mcp_config' || cmd === 'regenerate_mcp_token') {
+      return {
+        enabled: !!args?.enabled,
+        running: !!args?.enabled,
+        port: Number(args?.port) || 18765,
+        endpoint_url: `http://127.0.0.1:${Number(args?.port) || 18765}/mcp`,
+        auth_token: cmd === 'regenerate_mcp_token' ? 'mock_regenerated_token_0123456789' : 'mock_token_0123456789',
+        last_error: null,
+        active_job_id: null
+      };
+    }
     return {
       setting: {
         idle_threshold_sec: 180,
@@ -134,6 +145,15 @@ const inputTtsVolume = document.getElementById('input-tts-volume');
 const ttsVolumeDisplay = document.getElementById('tts-volume-display');
 const btnTestTts = document.getElementById('btn-test-tts');
 const toggleUpdateNotifyEnabled = document.getElementById('toggle-update-notify-enabled');
+const toggleMcpEnabled = document.getElementById('toggle-mcp-enabled');
+const inputMcpPort = document.getElementById('input-mcp-port');
+const inputMcpToken = document.getElementById('input-mcp-token');
+const btnRegenerateMcpToken = document.getElementById('btn-regenerate-mcp-token');
+const btnCopyMcpSnippet = document.getElementById('btn-copy-mcp-snippet');
+const mcpConfigSnippetEl = document.getElementById('mcp-config-snippet');
+const mcpStatusBadgeEl = document.getElementById('mcp-status-badge');
+const mcpEndpointDisplayEl = document.getElementById('mcp-endpoint-display');
+const mcpErrorDisplayEl = document.getElementById('mcp-error-display');
 
 const scaleRadios = document.querySelectorAll('input[name="mascot-scale"]');
 
@@ -465,6 +485,8 @@ async function loadConfigs() {
         }
       }
     } catch (_) {}
+
+    await refreshMcpStatus();
 
     renderAllQuotes();
   } catch (err) {
@@ -2003,6 +2025,23 @@ btnSave.addEventListener('click', async () => {
       await invoke('set_update_notify_enabled', { enabled: toggleUpdateNotifyEnabled.checked });
     }
 
+    if (toggleMcpEnabled && inputMcpPort) {
+      const mcpPort = parseInt(inputMcpPort.value, 10);
+      if (!Number.isInteger(mcpPort) || mcpPort < 1024 || mcpPort > 65535) {
+        showStatus('MCP ポート番号は 1024〜65535 の範囲で指定してください', 'error');
+        return;
+      }
+      const mcpStatus = await invoke('update_mcp_config', {
+        enabled: toggleMcpEnabled.checked,
+        port: mcpPort
+      });
+      renderMcpStatus(mcpStatus);
+      if (mcpStatus && mcpStatus.last_error) {
+        showStatus(`MCP サーバー起動エラー: ${mcpStatus.last_error}`, 'error');
+        return;
+      }
+    }
+
     showStatus('設定を保存してマスコットへ適用しました！', 'success');
   } catch (err) {
     console.error('Failed to save configs:', err);
@@ -2019,6 +2058,118 @@ btnCancel.addEventListener('click', async () => {
     window.close();
   }
 });
+
+// ==========================================
+// MCP サーバー連携UIロジック (Issue #86)
+// ==========================================
+function buildMcpConfigSnippet(port, token) {
+  const safePort = Number.isInteger(Number(port)) && Number(port) >= 1024 && Number(port) <= 65535
+    ? Number(port)
+    : 18765;
+  const safeToken = (token && String(token).trim()) ? String(token).trim() : '<保存すると自動生成されます>';
+  return JSON.stringify({
+    mcpServers: {
+      'muse-mascot': {
+        serverUrl: `http://127.0.0.1:${safePort}/mcp`,
+        headers: {
+          Authorization: `Bearer ${safeToken}`
+        }
+      }
+    }
+  }, null, 2);
+}
+
+function updateMcpSnippetPreview() {
+  const portVal = inputMcpPort ? parseInt(inputMcpPort.value, 10) : 18765;
+  const tokenVal = inputMcpToken ? inputMcpToken.value : '';
+  const safePort = Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535 ? portVal : 18765;
+  if (mcpEndpointDisplayEl) {
+    mcpEndpointDisplayEl.textContent = `http://127.0.0.1:${safePort}/mcp`;
+  }
+  if (mcpConfigSnippetEl) {
+    mcpConfigSnippetEl.value = buildMcpConfigSnippet(safePort, tokenVal);
+  }
+}
+
+function renderMcpStatus(status) {
+  if (!status) return;
+  if (toggleMcpEnabled) {
+    toggleMcpEnabled.checked = !!status.enabled;
+  }
+  if (inputMcpPort && status.port) {
+    inputMcpPort.value = String(status.port);
+  }
+  if (inputMcpToken) {
+    inputMcpToken.value = status.auth_token || '';
+  }
+  if (mcpStatusBadgeEl) {
+    mcpStatusBadgeEl.classList.remove('is-running', 'is-stopped', 'is-error');
+    if (status.last_error) {
+      mcpStatusBadgeEl.classList.add('is-error');
+      mcpStatusBadgeEl.textContent = 'エラー';
+    } else if (status.running) {
+      mcpStatusBadgeEl.classList.add('is-running');
+      mcpStatusBadgeEl.textContent = '稼働中';
+    } else {
+      mcpStatusBadgeEl.classList.add('is-stopped');
+      mcpStatusBadgeEl.textContent = '停止中';
+    }
+  }
+  if (mcpErrorDisplayEl) {
+    if (status.last_error) {
+      mcpErrorDisplayEl.textContent = status.last_error;
+      mcpErrorDisplayEl.style.display = 'block';
+    } else {
+      mcpErrorDisplayEl.textContent = '';
+      mcpErrorDisplayEl.style.display = 'none';
+    }
+  }
+  updateMcpSnippetPreview();
+}
+
+async function refreshMcpStatus() {
+  if (!toggleMcpEnabled) return;
+  try {
+    const status = await invoke('get_mcp_status');
+    renderMcpStatus(status);
+  } catch (err) {
+    console.warn('get_mcp_status failed:', err);
+    updateMcpSnippetPreview();
+  }
+}
+
+if (inputMcpPort) {
+  inputMcpPort.addEventListener('input', updateMcpSnippetPreview);
+}
+
+if (btnRegenerateMcpToken) {
+  btnRegenerateMcpToken.addEventListener('click', async () => {
+    try {
+      const status = await invoke('regenerate_mcp_token');
+      renderMcpStatus(status);
+      showStatus('MCP 認証トークンを再生成しました（mcp_config.json の更新を忘れずに）', 'success');
+    } catch (err) {
+      showStatus(`トークン再生成エラー: ${err}`, 'error');
+    }
+  });
+}
+
+if (btnCopyMcpSnippet) {
+  btnCopyMcpSnippet.addEventListener('click', async () => {
+    try {
+      const text = mcpConfigSnippetEl ? mcpConfigSnippetEl.value : buildMcpConfigSnippet(inputMcpPort?.value, inputMcpToken?.value);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else if (mcpConfigSnippetEl) {
+        mcpConfigSnippetEl.select();
+        document.execCommand('copy');
+      }
+      showStatus('mcp_config.json スニペットをコピーしました！', 'success');
+    } catch (err) {
+      showStatus(`コピーに失敗しました: ${err}`, 'error');
+    }
+  });
+}
 
 // 初期ロード
 document.addEventListener('DOMContentLoaded', () => {
