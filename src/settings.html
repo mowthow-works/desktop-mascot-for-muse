@@ -218,6 +218,105 @@
           </div>
         </div>
 
+        <!-- 外部 STT ブリッジ音声入力設定 (Issue #84, #88 音声セクション整合) -->
+        <div class="card" id="stt-bridge-card">
+          <div class="card-header stt-card-header">
+            <h3>🎤 音声入力（外部 STT ブリッジ）設定</h3>
+            <span class="stt-bridge-pill is-unknown" id="stt-bridge-status-pill">未確認</span>
+          </div>
+          <p class="card-desc">外部のローカル STT ブリッジサーバー（LocalSTTBridge：`POST /stt`、日本語固定）へ音声を送り、クイック入力バーから音声入力できます（既定 OFF）。</p>
+
+          <div class="sound-setting-group">
+            <div class="sound-toggle-row">
+              <div class="sound-label-area">
+                <span class="sound-title">マイクによる音声入力を有効にする</span>
+                <span class="form-hint">ON にするとクイック入力バーにマイクボタン（トグル録音）が表示されます</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggle-stt-enabled">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="sound-toggle-row">
+              <div class="sound-label-area">
+                <span class="sound-title">認識完了後に確認せず自動送信する</span>
+                <span class="form-hint">OFF（既定）の場合は入力欄に文字を入れてユーザーが確認してから Enter で送信します</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggle-stt-auto-send">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="sound-toggle-row">
+              <div class="sound-label-area">
+                <span class="sound-title">無音検知で自動停止する</span>
+                <span class="form-hint">ON にすると発話後に約1.8秒無音が続いた時点で自動停止して認識します（話し始める前は発動しません）</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggle-stt-silence-auto-stop">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="form-grid" style="margin-top: 8px;">
+              <div class="form-group full-width">
+                <label for="select-stt-recording-mode">
+                  録音方式
+                  <span class="unit">マイクボタン操作</span>
+                </label>
+                <select id="select-stt-recording-mode">
+                  <option value="toggle">トグル（クリックで録音開始／もう一度クリックで停止）</option>
+                  <option value="ptt">PTT（ボタンを押している間だけ録音・離すと認識）</option>
+                </select>
+                <p class="form-hint">既定はトグル方式です。短い発話をテンポよく送りたい場合は PTT 方式も選べます。</p>
+              </div>
+
+              <div class="form-group full-width">
+                <label for="input-stt-ptt-key">
+                  PTT ショートカットキー
+                  <span class="unit">キーボード長押し</span>
+                </label>
+                <div class="mcp-token-row">
+                  <input type="text" id="input-stt-ptt-key" readonly value="右 Ctrl (ControlRight)" placeholder="右 Ctrl (ControlRight)">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-capture-stt-ptt-key">⌨️ キーを変更</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-stt-ptt-key">既定に戻す</button>
+                </div>
+                <p class="form-hint">PTT モードでクイック入力バーを開いている間、このキーを押している間だけ録音します（既定: 右 Ctrl）。</p>
+              </div>
+
+              <div class="form-group">
+                <label for="input-stt-endpoint-url">
+                  STT エンドポイント URL
+                  <span class="unit">http://...</span>
+                </label>
+                <input type="text" id="input-stt-endpoint-url" value="http://127.0.0.1:8081" placeholder="http://127.0.0.1:8081">
+                <p class="form-hint">LocalSTTBridge のベース URL（既定: http://127.0.0.1:8081）を指定します。</p>
+              </div>
+
+              <div class="form-group">
+                <label for="input-stt-timeout">
+                  認識タイムアウト
+                  <span class="unit">秒</span>
+                </label>
+                <input type="number" id="input-stt-timeout" min="5" max="120" step="1" value="30">
+                <p class="form-hint">認識応答の待機上限秒数（5〜120秒、既定: 30秒）</p>
+              </div>
+            </div>
+
+            <div class="stt-test-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-stt-health">🔍 接続テスト</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-stt-recognize">🎤 認識テスト</button>
+              <span class="stt-test-result" id="stt-test-result">接続未確認</span>
+            </div>
+
+            <div class="stt-guide-box" id="stt-bridge-guide-box" style="display: none;">
+              <span id="stt-bridge-guide-text"></span>
+            </div>
+          </div>
+        </div>
+
         <!-- アップデート通知設定 (Issue #70) -->
         <div class="card">
           <div class="card-header">
@@ -688,6 +787,7 @@
     </footer>
   </div>
 
+  <script src="stt_audio.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

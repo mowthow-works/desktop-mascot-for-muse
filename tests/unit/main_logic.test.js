@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const indexHtml = fs.readFileSync(path.resolve(__dirname, '../../src/index.html'), 'utf-8');
+const sttAudioJs = fs.readFileSync(path.resolve(__dirname, '../../src/stt_audio.js'), 'utf-8');
 const mainJs = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf-8');
 
 describe('main.js UI Logic & Regression Suite', () => {
@@ -92,7 +93,9 @@ describe('main.js UI Logic & Regression Suite', () => {
     document.body.className = 'mode-mascot';
     document.body.innerHTML = bodyMatch ? bodyMatch[1].replace(/<script[\s\S]*?<\/script>/gi, '') : '';
 
-    // Execute main.js in current window context
+    // Execute stt_audio.js and main.js in current window context
+    const runSttAudio = new Function(sttAudioJs);
+    runSttAudio();
     const runMain = new Function(mainJs);
     runMain();
 
@@ -1470,6 +1473,588 @@ describe('main.js UI Logic & Regression Suite', () => {
       expect(lipsyncCanvas.classList.contains('is-active')).toBe(false);
     } finally {
       window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #84: stt_audio.js が 48kHz PCM を 16kHz モノラル 16bit WAV へ正確にダウンサンプル・エンコードできること', () => {
+    const { encodePcm16kMonoToWavBytes, uint8ArrayToBase64 } = window.MascotSttAudio;
+    // 48kHz で 0.5 秒分 (24000 サンプル) のサイン波
+    const src = new Float32Array(24000);
+    for (let i = 0; i < src.length; i++) {
+      src[i] = Math.sin((2 * Math.PI * 440 * i) / 48000) * 0.5;
+    }
+    const wav = encodePcm16kMonoToWavBytes(src, 48000);
+    expect(String.fromCharCode(...wav.slice(0, 4))).toBe('RIFF');
+    expect(String.fromCharCode(...wav.slice(8, 12))).toBe('WAVE');
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    expect(view.getUint16(20, true)).toBe(1); // PCM
+    expect(view.getUint16(22, true)).toBe(1); // mono
+    expect(view.getUint32(24, true)).toBe(16000); // 16kHz
+    expect(view.getUint16(34, true)).toBe(16); // 16bit
+    expect(wav.byteLength).toBe(44 + 8000 * 2); // 0.5s * 16000 * 2 bytes
+    const b64 = uint8ArrayToBase64(wav);
+    expect(b64.startsWith('UklGR')).toBe(true);
+  });
+
+  it('Issue #84: クイック入力バーの音声入力が確認送信・自動送信・未接続フォールバックを正しく処理すること', async () => {
+    const micBtn = document.getElementById('btn-mascot-input-mic');
+    const quickBtn = document.getElementById('btn-mascot-quick-input');
+    const inputField = document.getElementById('mascot-input-field');
+    const sttStatus = document.getElementById('mascot-stt-status');
+
+    // 既定(OFF)ではマイクボタン非表示
+    expect(micBtn.classList.contains('hidden')).toBe(true);
+
+    let sttEnabled = true;
+    let sttAutoSend = false;
+    let sttMode = 'ok';
+    const sentTexts = [];
+
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: {
+            sound_enabled: false,
+            bubble_display_duration_sec: 30,
+            stt: {
+              enabled: sttEnabled,
+              endpoint_url: 'http://127.0.0.1:8081',
+              timeout_sec: 30,
+              auto_send: sttAutoSend,
+            },
+          },
+          quotes: {},
+        };
+      }
+      if (cmd === 'transcribe_stt_audio') {
+        if (sttMode === 'offline') {
+          throw new Error('STTBridge に接続できませんでした');
+        }
+        if (sttMode === 'empty') {
+          return { text: '', language: 'ja', duration_sec: 0.5 };
+        }
+        return { text: '今日の天気はどうかな', language: 'ja', duration_sec: 1.5 };
+      }
+      if (cmd === 'send_chat_message') {
+        sentTexts.push(args.text);
+        return { ok: true };
+      }
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+      if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+      return {};
+    });
+
+    window.__MOCK_STT_RECORDER__ = {};
+    try {
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      expect(micBtn.classList.contains('hidden')).toBe(false);
+      quickBtn.click();
+
+      // 1) 既定（確認送信）: 録音開始 -> 停止 -> 入力欄に入り自動送信されない
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+      expect(sttStatus.classList.contains('is-recording')).toBe(true);
+
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(inputField.value).toBe('今日の天気はどうかな');
+      expect(sentTexts).toEqual([]);
+      expect(sttStatus.classList.contains('is-success')).toBe(true);
+
+      // Enter で確認送信できる
+      inputField.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sentTexts).toEqual(['今日の天気はどうかな']);
+
+      // 2) 未接続エラー時もエラー表示にとどまり、通常テキスト送信に影響しない
+      await vi.advanceTimersByTimeAsync(900);
+      quickBtn.click();
+      sttMode = 'offline';
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sttStatus.classList.contains('is-error')).toBe(true);
+      expect(sttStatus.textContent).toContain('接続できませんでした');
+
+      inputField.value = '手入力メッセージ';
+      inputField.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sentTexts).toEqual(['今日の天気はどうかな', '手入力メッセージ']);
+
+      // 3) 自動送信 ON 時は認識完了後にそのまま送信される
+      await vi.advanceTimersByTimeAsync(900);
+      sttAutoSend = true;
+      sttMode = 'ok';
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+      quickBtn.click();
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sentTexts).toEqual(['今日の天気はどうかな', '手入力メッセージ', '今日の天気はどうかな']);
+    } finally {
+      delete window.__MOCK_STT_RECORDER__;
+    }
+  });
+
+  it('Issue #84: createSilenceDetector が開始直後の無音で発動せず、発話後の連続無音でのみ1回発動すること', () => {
+    const detector = window.MascotSttAudio.createSilenceDetector({
+      speechThresholdRms: 0.02,
+      silenceDurationMs: 1800,
+    });
+
+    // 録音開始直後（発話前）に 5 秒無音が続いても発動しない
+    for (let i = 0; i < 20; i++) {
+      const res = detector.feed(0.003, 250);
+      expect(res.shouldStop).toBe(false);
+      expect(res.hasSpoken).toBe(false);
+    }
+
+    // 発話を検知 → hasSpoken = true
+    expect(detector.feed(0.08, 250).hasSpoken).toBe(true);
+
+    // 1.0 秒無音 → まだ閾値 (1.8s) 未満
+    for (let i = 0; i < 4; i++) {
+      expect(detector.feed(0.005, 250).shouldStop).toBe(false);
+    }
+
+    // 再発話で無音カウンタがリセットされる
+    const resetRes = detector.feed(0.06, 250);
+    expect(resetRes.shouldStop).toBe(false);
+    expect(resetRes.silenceAccumMs).toBe(0);
+
+    // 1.75 秒無音 → まだ発動しない
+    for (let i = 0; i < 7; i++) {
+      expect(detector.feed(0.004, 250).shouldStop).toBe(false);
+    }
+
+    // 1.8 秒到達（+250ms）でちょうど 1 回だけ発動
+    expect(detector.feed(0.004, 250).shouldStop).toBe(true);
+    // 2回目以降は重複発火しない
+    expect(detector.feed(0.004, 250).shouldStop).toBe(false);
+  });
+
+  it('Issue #84: PTT モードと無音検知自動停止（auto_send 連動・未接続フォールバック）が正しく動作すること', async () => {
+    const micBtn = document.getElementById('btn-mascot-input-mic');
+    const quickBtn = document.getElementById('btn-mascot-quick-input');
+    const inputField = document.getElementById('mascot-input-field');
+    const sttStatus = document.getElementById('mascot-stt-status');
+
+    let sttConfig = {
+      enabled: true,
+      endpoint_url: 'http://127.0.0.1:8081',
+      timeout_sec: 30,
+      auto_send: false,
+      recording_mode: 'ptt',
+      silence_auto_stop: false,
+    };
+    let shouldFailStt = false;
+    const sentTexts = [];
+
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: {
+            sound_enabled: false,
+            bubble_display_duration_sec: 30,
+            stt: { ...sttConfig },
+          },
+          quotes: {},
+        };
+      }
+      if (cmd === 'transcribe_stt_audio') {
+        if (shouldFailStt) {
+          throw new Error('STTBridge に接続できませんでした');
+        }
+        return { text: 'PTT音声テスト', language: 'ja', duration_sec: 1.2 };
+      }
+      if (cmd === 'send_chat_message') {
+        sentTexts.push(args.text);
+        return { ok: true };
+      }
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+      if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+      return {};
+    });
+
+    window.__MOCK_STT_RECORDER__ = {};
+    try {
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      quickBtn.click();
+
+      // 1) PTT モード: click では開始せず、pointerdown で開始 -> window pointerup で停止・入力欄反映
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+
+      const pd = Object.assign(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }), {
+        pointerType: 'mouse',
+      });
+      micBtn.dispatchEvent(pd);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+      expect(sttStatus.textContent).toContain('離すと停止');
+
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+      expect(inputField.value).toBe('PTT音声テスト');
+      expect(sentTexts).toEqual([]);
+
+      // 2) 無音検知 ON + auto_send OFF -> 自動停止して入力欄へ反映（上書き追記確認のため一度クリア）
+      inputField.value = '';
+      sttConfig = { ...sttConfig, recording_mode: 'toggle', silence_auto_stop: true, auto_send: false };
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(window.__LAST_STT_RECORDER_HOOK__.silenceAutoStop).toBe(true);
+      window.__LAST_STT_RECORDER_HOOK__.triggerAutoStop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(inputField.value).toBe('PTT音声テスト');
+      expect(sentTexts).toEqual([]);
+
+      // 3) 無音検知 ON + auto_send ON -> 自動停止後にそのまま自動送信
+      inputField.value = '';
+      sttConfig = { ...sttConfig, auto_send: true };
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      window.__LAST_STT_RECORDER_HOOK__.triggerAutoStop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sentTexts).toEqual(['PTT音声テスト']);
+
+      // 4) 無音検知 ON でブリッジ未接続エラー時は安全にエラー表示し、通常の手入力送信を阻害しない
+      await vi.advanceTimersByTimeAsync(900);
+      shouldFailStt = true;
+      quickBtn.click();
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      window.__LAST_STT_RECORDER_HOOK__.triggerAutoStop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sttStatus.classList.contains('is-error')).toBe(true);
+
+      inputField.value = 'エラー後の通常送信';
+      inputField.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sentTexts).toEqual(['PTT音声テスト', 'エラー後の通常送信']);
+    } finally {
+      delete window.__MOCK_STT_RECORDER__;
+      delete window.__LAST_STT_RECORDER_HOOK__;
+    }
+  });
+
+  it('Issue #84: PTT モード時のキーボードショートカット（既定 ControlRight・カスタム F8・バー非表示/IME/Escキャンセル）が正しく動作すること', async () => {
+    const micBtn = document.getElementById('btn-mascot-input-mic');
+    const quickBtn = document.getElementById('btn-mascot-quick-input');
+    const inputField = document.getElementById('mascot-input-field');
+    const inputBar = document.getElementById('mascot-input-bar');
+    const sttStatus = document.getElementById('mascot-stt-status');
+
+    let sttConfig = {
+      enabled: true,
+      endpoint_url: 'http://127.0.0.1:8081',
+      timeout_sec: 30,
+      auto_send: false,
+      recording_mode: 'ptt',
+      silence_auto_stop: false,
+      ptt_key: 'ControlRight',
+    };
+
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: {
+            sound_enabled: false,
+            bubble_display_duration_sec: 30,
+            stt: { ...sttConfig },
+          },
+          quotes: {},
+        };
+      }
+      if (cmd === 'transcribe_stt_audio') {
+        return { text: 'キーボードPTT入力', language: 'ja', duration_sec: 1.1 };
+      }
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+      if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+      return {};
+    });
+
+    window.__MOCK_STT_RECORDER__ = {};
+    try {
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      // 1) クイック入力バーが閉じているときは ControlRight でも録音開始しない
+      expect(inputBar.classList.contains('hidden')).toBe(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlRight', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+
+      // 2) クイック入力バー展開中は ControlRight 長押しで録音開始、repeat 無視、keyup で停止・入力欄反映
+      quickBtn.click();
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlRight', isComposing: true, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlRight', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+      expect(sttStatus.textContent).toContain('離すと停止');
+
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ControlRight', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+      expect(inputField.value).toBe('キーボードPTT入力');
+
+      // 3) カスタムキー F8 に変更 → F8 で開始、Escape でキャンセルできること
+      inputField.value = '';
+      sttConfig = { ...sttConfig, ptt_key: 'F8' };
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'F8', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+      expect(inputField.value).toBe('');
+    } finally {
+      delete window.__MOCK_STT_RECORDER__;
+      delete window.__LAST_STT_RECORDER_HOOK__;
+    }
+  });
+
+  it('吹き出し表示中のキー入力でクイック入力バーが開き最初の文字が入る（Escape・修飾キー・非表示時・PTT維持を検証）', async () => {
+    const bubble = document.getElementById('mascot-bubble');
+    const inputBar = document.getElementById('mascot-input-bar');
+    const inputField = document.getElementById('mascot-input-field');
+    const micBtn = document.getElementById('btn-mascot-input-mic');
+
+    let sttConfig = {
+      enabled: true,
+      endpoint_url: 'http://127.0.0.1:8081',
+      timeout_sec: 30,
+      auto_send: false,
+      recording_mode: 'ptt',
+      silence_auto_stop: false,
+      ptt_key: 'ControlRight',
+    };
+    let currentMessages = [{ role: 'assistant', text: '初期メッセージ' }];
+
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: {
+            sound_enabled: false,
+            bubble_display_duration_sec: 30,
+            stt: { ...sttConfig },
+          },
+          quotes: {},
+        };
+      }
+      if (cmd === 'get_chat_messages') return currentMessages;
+      if (cmd === 'get_session_status') return { exists: true, visible: false, url: 'https://muse.ai/?__pwa=1' };
+      if (cmd === 'get_avatar_state') return { state: 'idle', statusText: 'リンク済み' };
+      if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      if (cmd === 'transcribe_stt_audio') {
+        return { text: '吹き出しからPTT', language: 'ja', duration_sec: 1.0 };
+      }
+      return {};
+    });
+
+    window.__MOCK_STT_RECORDER__ = {};
+    try {
+      await eventListeners['settings-updated']();
+      // 初回ベースライン同期を完了させる
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // 1) 新着メッセージで吹き出し表示
+      currentMessages = [...currentMessages, { role: 'assistant', text: '吹き出し返信1' }];
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+      expect(inputBar.classList.contains('hidden')).toBe(true);
+
+      // 2) Escape は吹き出しを閉じる動作を優先し、入力バーは開かない
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(bubble.classList.contains('hidden')).toBe(true);
+      expect(inputBar.classList.contains('hidden')).toBe(true);
+
+      // 3) 吹き出し非表示中は文字キーを押しても入力バーは開かない
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', code: 'KeyX', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(inputBar.classList.contains('hidden')).toBe(true);
+
+      // 4) 再度吹き出し表示 → 単独修飾キー・Ctrl複合キーでは開かない
+      currentMessages = [...currentMessages, { role: 'assistant', text: '吹き出し返信2' }];
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', code: 'ControlLeft', ctrlKey: true, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', code: 'KeyC', ctrlKey: true, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+      expect(inputBar.classList.contains('hidden')).toBe(true);
+
+      // 5) 文字キー 'a' を押すと吹き出しを閉じて入力バーが開き、最初の文字 'a' が入る
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(bubble.classList.contains('hidden')).toBe(true);
+      expect(inputBar.classList.contains('hidden')).toBe(false);
+      expect(inputField.value).toBe('a');
+      expect(document.activeElement).toBe(inputField);
+
+      // 6) 入力バーを閉じ、再度吹き出し表示中に PTT キー (ControlRight) を押すとバーが開いて音声録音開始
+      inputField.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      expect(inputBar.classList.contains('hidden')).toBe(true);
+
+      currentMessages = [...currentMessages, { role: 'assistant', text: '吹き出し返信3' }];
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', code: 'ControlRight', ctrlKey: true, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(bubble.classList.contains('hidden')).toBe(true);
+      expect(inputBar.classList.contains('hidden')).toBe(false);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', code: 'ControlRight', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+      expect(inputField.value).toBe('吹き出しからPTT');
+    } finally {
+      delete window.__MOCK_STT_RECORDER__;
+      delete window.__LAST_STT_RECORDER_HOOK__;
+    }
+  });
+
+  it('Issue #84: マイクボタンの長押し・右クリックで録音方式（トグル ⇔ PTT）が切り替わり、設定保存と既存録音操作が競合しないこと', async () => {
+    const quickBtn = document.getElementById('btn-mascot-quick-input');
+    const micBtn = document.getElementById('btn-mascot-input-mic');
+    const micBadge = document.getElementById('mascot-mic-mode-badge');
+    const sttStatus = document.getElementById('mascot-stt-status');
+
+    let persistedSetting = {
+      sound_enabled: false,
+      bubble_display_duration_sec: 30,
+      stt: {
+        enabled: true,
+        endpoint_url: 'http://127.0.0.1:8081',
+        timeout_sec: 30,
+        auto_send: false,
+        recording_mode: 'toggle',
+        silence_auto_stop: false,
+        ptt_key: 'ControlRight',
+      },
+    };
+    const savedCalls = [];
+
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: JSON.parse(JSON.stringify(persistedSetting)),
+          quotes: { touch_reactions: ['はーい'] },
+        };
+      }
+      if (cmd === 'save_plugin_configs') {
+        savedCalls.push(JSON.parse(JSON.stringify(args)));
+        persistedSetting = JSON.parse(JSON.stringify(args.setting));
+        return true;
+      }
+      if (cmd === 'transcribe_stt_audio') {
+        return { text: '競合チェック音声', language: 'ja', duration_sec: 1.0 };
+      }
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+      if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+      return {};
+    });
+
+    window.__MOCK_STT_RECORDER__ = {};
+    try {
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+      quickBtn.click();
+
+      // 1) 初期状態はトグル表示
+      expect(micBadge.textContent).toBe('トグル');
+      expect(micBtn.classList.contains('is-mode-ptt')).toBe(false);
+      expect(micBtn.dataset.recordingMode).toBe('toggle');
+
+      // 2) トグル時の短いクリック（600ms未満）ではモード切替せず従来通り録音開始・停止すること
+      const shortDown = new Event('pointerdown', { bubbles: true, cancelable: true });
+      Object.defineProperty(shortDown, 'button', { value: 0 });
+      micBtn.dispatchEvent(shortDown);
+      await vi.advanceTimersByTimeAsync(150);
+      window.dispatchEvent(new Event('pointerup', { bubbles: true }));
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(30);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+      expect(savedCalls.length).toBe(0);
+
+      // 停止して認識完了させる
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+
+      // 3) トグル時に 600ms 以上長押しすると PTT へ切り替わり、直後の click でも誤録音しないこと
+      const longDown = new Event('pointerdown', { bubbles: true, cancelable: true });
+      Object.defineProperty(longDown, 'button', { value: 0 });
+      micBtn.dispatchEvent(longDown);
+      await vi.advanceTimersByTimeAsync(650);
+      window.dispatchEvent(new Event('pointerup', { bubbles: true }));
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(30);
+
+      expect(micBadge.textContent).toBe('PTT');
+      expect(micBtn.classList.contains('is-mode-ptt')).toBe(true);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+      expect(persistedSetting.stt.recording_mode).toBe('ptt');
+      expect(savedCalls.length).toBe(1);
+      expect(savedCalls[0].quotes).toEqual({ touch_reactions: ['はーい'] });
+      expect(sttStatus.textContent).toContain('PTT');
+
+      // 4) PTT モード時は 600ms 以上の長押しでも録音動作が維持され、モードはトグルへ勝手に戻らないこと
+      const pttHold = new Event('pointerdown', { bubbles: true, cancelable: true });
+      Object.defineProperty(pttHold, 'button', { value: 0 });
+      micBtn.dispatchEvent(pttHold);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(micBtn.classList.contains('is-recording')).toBe(true);
+      expect(micBadge.textContent).toBe('PTT');
+      window.dispatchEvent(new Event('pointerup', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(micBtn.classList.contains('is-recording')).toBe(false);
+      expect(savedCalls.length).toBe(1);
+
+      // 5) PTT モードで右クリック（contextmenu）するとトグルへ戻り、save_plugin_configs が呼ばれること
+      micBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+      await vi.advanceTimersByTimeAsync(30);
+      expect(micBadge.textContent).toBe('トグル');
+      expect(micBtn.classList.contains('is-mode-ptt')).toBe(false);
+      expect(persistedSetting.stt.recording_mode).toBe('toggle');
+      expect(savedCalls.length).toBe(2);
+      expect(sttStatus.textContent).toContain('トグル');
+    } finally {
+      delete window.__MOCK_STT_RECORDER__;
+      delete window.__LAST_STT_RECORDER_HOOK__;
     }
   });
 });

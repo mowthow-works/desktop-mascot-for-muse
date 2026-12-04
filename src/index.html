@@ -61,9 +61,11 @@
         <div class="mascot-input-row">
           <span class="mascot-input-icon">💬</span>
           <input type="text" class="mascot-input-field" id="mascot-input-field" placeholder="Museに質問... (Enterで送信 / Escで閉じる)" autocomplete="off" />
+          <button type="button" class="mascot-input-btn-mic hidden" id="btn-mascot-input-mic" title="音声入力 [トグル]（クリックで録音開始／停止・長押しまたは右クリックでPTTへ切替）"><span class="mascot-mic-icon" id="mascot-mic-icon">🎤</span><span class="mascot-mic-mode-badge" id="mascot-mic-mode-badge">トグル</span></button>
           <button class="mascot-input-btn-send" id="btn-mascot-input-send" title="送信 (Enter)">➤</button>
           <button class="mascot-input-btn-close" id="btn-mascot-input-close" title="閉じる (Esc)">×</button>
         </div>
+        <div class="mascot-stt-status hidden" id="mascot-stt-status" role="status" aria-live="polite"></div>
         <div class="mascot-shortcut-panel" id="mascot-shortcut-panel">
           <div class="mascot-shortcut-header">
             <span class="mascot-shortcut-title">✨ おまかせショートカット</span>
@@ -161,6 +163,7 @@
     </footer>
   </div>
 
+  <script src="stt_audio.js"></script>
   <script src="main.js"></script>
 </body>
 </html>
