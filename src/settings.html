@@ -222,9 +222,56 @@
         <div class="card" id="stt-bridge-card">
           <div class="card-header stt-card-header">
             <h3>🎤 音声入力（外部 STT ブリッジ）設定</h3>
-            <span class="stt-bridge-pill is-unknown" id="stt-bridge-status-pill">未確認</span>
+            <div class="stt-header-actions">
+              <span class="stt-bridge-pill is-unknown" id="stt-bridge-status-pill">未確認</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-redetect-stt-bridge">🔄 再検出</button>
+            </div>
           </div>
           <p class="card-desc">外部のローカル STT ブリッジサーバー（LocalSTTBridge：`POST /stt`、日本語固定）へ音声を送り、クイック入力バーから音声入力できます（既定 OFF）。</p>
+
+          <!-- 状態に応じた 1 行案内バナー -->
+          <div class="stt-guide-box" id="stt-bridge-guide-box" style="display: none;">
+            <span id="stt-bridge-guide-text"></span>
+          </div>
+
+          <!-- 未検出時の案内＆STEP 1〜4 導入導線 (Issue #88) -->
+          <div class="stt-install-guide" id="stt-install-guide" style="display: none;">
+            <p class="stt-install-lead">
+              LocalSTTBridge が応答していません。インストール済みの場合は、スタートメニューから起動してください。トレイアイコンが緑になったら準備完了です（右上の「🔄 再検出」で反映されます）。
+            </p>
+            <details class="stt-install-details" id="stt-install-details">
+              <summary class="stt-install-summary">📦 まだインストールしていない方はこちら（導入手順 STEP 1〜4）</summary>
+              <ol class="stt-install-steps">
+                <li>
+                  <div class="stt-step-title">STEP 1：ダウンロード</div>
+                  <div class="stt-step-body">
+                    公式ページからインストーラ（<code>LocalSTTBridge-Setup.exe</code>）をダウンロードします。
+                    <div class="stt-step-actions">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-open-stt-download">🌐 ダウンロードページを開く</button>
+                    </div>
+                  </div>
+                </li>
+                <li>
+                  <div class="stt-step-title">STEP 2：インストール</div>
+                  <div class="stt-step-body">
+                    <code>LocalSTTBridge-Setup.exe</code> を実行してインストールします。Windows SmartScreen（「Windows によって PC が保護されました」）が表示された場合は、<b>「詳細情報」→「実行」</b>をクリックしてください。
+                  </div>
+                </li>
+                <li>
+                  <div class="stt-step-title">STEP 3：起動と準備</div>
+                  <div class="stt-step-body">
+                    起動するとタスクトレイに常駐します。初回のみ音声認識モデル（small 約 480MB）のダウンロードとウォームアップ（約 60 秒）が自動で行われます。
+                  </div>
+                </li>
+                <li>
+                  <div class="stt-step-title">STEP 4：接続確認</div>
+                  <div class="stt-step-body">
+                    タスクトレイの LocalSTTBridge アイコンが緑になったら、右上の<b>「🔄 再検出」</b>を押してください。「稼働中」と表示されたら、下の「マイクによる音声入力を有効にする」を ON にして使えます。
+                  </div>
+                </li>
+              </ol>
+            </details>
+          </div>
 
           <div class="sound-setting-group">
             <div class="sound-toggle-row">
@@ -285,35 +332,39 @@
                 </div>
                 <p class="form-hint">PTT モードでクイック入力バーを開いている間、このキーを押している間だけ録音します（既定: 右 Ctrl）。</p>
               </div>
+            </div>
 
-              <div class="form-group">
-                <label for="input-stt-endpoint-url">
-                  STT エンドポイント URL
-                  <span class="unit">http://...</span>
-                </label>
-                <input type="text" id="input-stt-endpoint-url" value="http://127.0.0.1:8081" placeholder="http://127.0.0.1:8081">
-                <p class="form-hint">LocalSTTBridge のベース URL（既定: http://127.0.0.1:8081）を指定します。</p>
+            <!-- 詳細設定（折りたたみ） (Issue #88) -->
+            <details class="stt-advanced-details" id="stt-advanced-details">
+              <summary class="stt-advanced-summary">⚙️ 詳細設定（接続先 URL・タイムアウト・接続/認識テスト）</summary>
+              <div class="stt-advanced-body">
+                <div class="form-grid">
+                  <div class="form-group">
+                    <label for="input-stt-endpoint-url">
+                      STT エンドポイント URL
+                      <span class="unit">http://...</span>
+                    </label>
+                    <input type="text" id="input-stt-endpoint-url" value="http://127.0.0.1:8081" placeholder="http://127.0.0.1:8081">
+                    <p class="form-hint">LocalSTTBridge のベース URL（既定: http://127.0.0.1:8081）を指定します。</p>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="input-stt-timeout">
+                      認識タイムアウト
+                      <span class="unit">秒</span>
+                    </label>
+                    <input type="number" id="input-stt-timeout" min="5" max="120" step="1" value="30">
+                    <p class="form-hint">認識応答の待機上限秒数（5〜120秒、既定: 30秒）</p>
+                  </div>
+                </div>
+
+                <div class="stt-test-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-test-stt-health">🔍 接続テスト</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-test-stt-recognize">🎤 認識テスト</button>
+                  <span class="stt-test-result" id="stt-test-result">接続未確認</span>
+                </div>
               </div>
-
-              <div class="form-group">
-                <label for="input-stt-timeout">
-                  認識タイムアウト
-                  <span class="unit">秒</span>
-                </label>
-                <input type="number" id="input-stt-timeout" min="5" max="120" step="1" value="30">
-                <p class="form-hint">認識応答の待機上限秒数（5〜120秒、既定: 30秒）</p>
-              </div>
-            </div>
-
-            <div class="stt-test-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-stt-health">🔍 接続テスト</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-stt-recognize">🎤 認識テスト</button>
-              <span class="stt-test-result" id="stt-test-result">接続未確認</span>
-            </div>
-
-            <div class="stt-guide-box" id="stt-bridge-guide-box" style="display: none;">
-              <span id="stt-bridge-guide-text"></span>
-            </div>
+            </details>
           </div>
         </div>
 

@@ -1,7 +1,7 @@
 {
   "name": "desktop-mascot-for-muse",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Windows Desktop Mascot for Muse AI",
   "license": "MIT",
   "type": "module",

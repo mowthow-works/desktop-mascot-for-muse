@@ -725,7 +725,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(fallbackCall).toBeTruthy();
   });
 
-  test('Issue #84, #88: 設定画面で STT 音声入力設定の保存・接続テスト・認識テストが機能すること', async ({ page }) => {
+  test('Issue #84, #88: 設定画面で STT 音声入力設定の保存・導入導線・接続テスト・認識テストが機能すること', async ({ page }) => {
     await page.addInitScript(() => {
       window.__MOCK_STT_RECORDER__ = {};
     });
@@ -733,33 +733,51 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.goto('/settings.html');
 
     await expect(page.locator('#stt-bridge-card')).toBeVisible();
-    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('未確認');
+    // Issue #88: 設定画面オープン時に自動検出が走り、稼働中でもトグルは自動で ON にしない
+    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('稼働中');
     await expect(page.locator('#toggle-stt-enabled')).not.toBeChecked();
+    await expect(page.locator('#stt-bridge-guide-box')).toBeVisible();
+    await expect(page.locator('#stt-bridge-guide-text')).toContainText('稼働中です');
+    await expect(page.locator('#stt-install-guide')).toBeHidden();
     await expect(page.locator('#toggle-stt-auto-send')).not.toBeChecked();
     await expect(page.locator('#toggle-stt-silence-auto-stop')).not.toBeChecked();
     await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
     await expect(page.locator('#input-stt-ptt-key')).toHaveValue('右 Ctrl (ControlRight)');
+
+    // 詳細設定を開いて接続先 URL・タイムアウト・接続テストを確認
+    await page.locator('#stt-advanced-details > summary').click();
     await expect(page.locator('#input-stt-endpoint-url')).toHaveValue('http://127.0.0.1:8081');
     await expect(page.locator('#input-stt-timeout')).toHaveValue('30');
 
-    // 接続テスト（未接続時の導線表示 → 稼働中への切替）
+    // 接続テスト（未検出時の案内表示 → 折りたたみ展開で STEP 1〜4 ＆ ダウンロードボタン → 稼働中への切替）
     await page.evaluate(() => {
       window.__MOCK_STT_HEALTH__ = {
         state: 'offline',
         http_status: 0,
-        message: '未接続（STTBridge が未起動または未導入です）',
+        message: '未検出（LocalSTTBridge が応答していません）',
       };
     });
     await page.locator('#btn-test-stt-health').click();
-    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('未接続');
-    await expect(page.locator('#stt-bridge-guide-box')).toBeVisible();
+    await expect(page.locator('#stt-bridge-status-pill')).toHaveText('未検出');
+    await expect(page.locator('#stt-install-guide')).toBeVisible();
+    await expect(page.locator('#stt-install-guide')).toContainText('スタートメニューから起動');
+    await page.locator('#stt-install-details > summary').click();
+    await expect(page.locator('#stt-install-guide')).toContainText('LocalSTTBridge-Setup.exe');
+    await expect(page.locator('#stt-install-guide')).toContainText('SmartScreen');
+
+    // ダウンロードボタン押下時のみ外部ブラウザ起動コマンドが呼ばれること
+    await page.locator('#btn-open-stt-download').click();
+    const openDownloadCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find((c) => c.cmd === 'open_stt_bridge_download_page');
+    });
+    expect(openDownloadCall).toBeTruthy();
 
     await page.evaluate(() => {
       window.__MOCK_STT_HEALTH__ = null;
     });
-    await page.locator('#btn-test-stt-health').click();
+    await page.locator('#btn-redetect-stt-bridge').click();
     await expect(page.locator('#stt-bridge-status-pill')).toHaveText('稼働中');
-    await expect(page.locator('#stt-bridge-guide-box')).toBeHidden();
+    await expect(page.locator('#stt-install-guide')).toBeHidden();
 
     // 認識テスト（トグル録音 → 結果表示）
     await page.locator('#btn-test-stt-recognize').click();

@@ -1,6 +1,6 @@
 [package]
 name = "desktop-mascot-for-muse"
-version = "1.4.0"
+version = "1.4.1"
 description = "Desktop mascot for Windows to interact with Muse AI"
 license = "MIT"
 authors = ["kusak"]

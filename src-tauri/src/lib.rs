@@ -3370,6 +3370,14 @@ async fn open_release_page(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+const STT_BRIDGE_DOWNLOAD_URL: &str = "https://mowthow-works.com/local-stt-bridge/";
+
+#[tauri::command]
+async fn open_stt_bridge_download_page(app: AppHandle) -> Result<(), String> {
+    spawn_open_external_url(&app, "open_stt_bridge_download_page", STT_BRIDGE_DOWNLOAD_URL);
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_update_notify_enabled(
     app: AppHandle,
@@ -3655,14 +3663,24 @@ fn parse_stt_health_response(http_code: u16, body: &str) -> SttHealthResponse {
     }
 
     if http_code == 503 {
+        let phase = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let message = match phase {
+            "downloading" => "起動中（音声認識モデルをダウンロード中です。初回は約480MBのため数分かかります）".to_string(),
+            "loading" => "起動中（音声認識モデルを読み込み中です）".to_string(),
+            "warming_up" => "起動中（ウォームアップ中です。完了まで約60秒ほどお待ちください）".to_string(),
+            _ => "起動中（モデル読み込みまたはウォームアップ中です。約1分後に再検出してください）".to_string(),
+        };
         return SttHealthResponse {
             state: "starting".to_string(),
             http_status: 503,
             model,
             device,
             compute_type,
-            message: "準備中（モデル読み込みまたはウォームアップ中です。約1分後に再試行してください）"
-                .to_string(),
+            message,
         };
     }
 
@@ -3673,7 +3691,7 @@ fn parse_stt_health_response(http_code: u16, body: &str) -> SttHealthResponse {
             model: None,
             device: None,
             compute_type: None,
-            message: "未接続（STTBridge が未起動または未導入です）".to_string(),
+            message: "未検出（LocalSTTBridge が応答していません）".to_string(),
         };
     }
 
@@ -4429,7 +4447,8 @@ pub fn run() {
             update_mcp_config,
             regenerate_mcp_token,
             check_stt_bridge_health,
-            transcribe_stt_audio
+            transcribe_stt_audio,
+            open_stt_bridge_download_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -5290,6 +5309,17 @@ mod tests {
 
         let h_starting = parse_stt_health_response(503, r#"{"status":"starting"}"#);
         assert_eq!(h_starting.state, "starting");
+
+        let h_downloading = parse_stt_health_response(
+            503,
+            r#"{"state":"downloading","download_progress":0.42}"#,
+        );
+        assert_eq!(h_downloading.state, "starting");
+        assert!(h_downloading.message.contains("ダウンロード"));
+
+        let h_warming = parse_stt_health_response(503, r#"{"state":"warming_up"}"#);
+        assert_eq!(h_warming.state, "starting");
+        assert!(h_warming.message.contains("ウォームアップ"));
 
         let h_other = parse_stt_health_response(200, r#"{"hello":"world"}"#);
         assert_eq!(h_other.state, "error");

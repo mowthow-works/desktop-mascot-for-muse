@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-mascot-for-muse"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
