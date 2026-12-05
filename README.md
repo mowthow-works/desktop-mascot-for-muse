@@ -181,7 +181,11 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
 ## 🎙️ 外部 STT ブリッジによる音声入力（任意機能）
 
-外部のローカル STT ブリッジサーバー（**LocalSTTBridge** 互換、`http://127.0.0.1:8081`）と連携し、クイック入力バーのマイクボタンやショートカットキーから音声入力を行えます（アプリ本体に STT エンジンは内蔵せず、**既定は OFF** のオプトイン機能です）。
+外部のローカル STT ブリッジサーバー（**LocalSTTBridge** 互換、`http://127.0.0.1:8081`）と連携し、クイック入力バーのマイクボタンやショートカットキーから音声入力を行えます（アプリ本体に STT エンジンは内蔵せず、**既定は OFF** のオプトイン機能です）。設定画面を開くと稼働状態を自動検出し、未検出時には導入ガイド（STEP 1〜4）が表示されます。
+
+<div align="center">
+  <img src="docs/screenshot_settings.png" alt="Desktop Mascot for Muse 設定画面（音声入力・STT ブリッジ設定）" width="460" />
+</div>
 
 ### 有効化手順
 1. ローカル環境で **LocalSTTBridge**（`GET /health`、`POST /stt`）を起動します（既定: `http://127.0.0.1:8081`）。
