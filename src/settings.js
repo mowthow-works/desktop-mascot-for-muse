@@ -155,10 +155,13 @@ const inputSttEndpointUrl = document.getElementById('input-stt-endpoint-url');
 const inputSttTimeout = document.getElementById('input-stt-timeout');
 const btnTestSttHealth = document.getElementById('btn-test-stt-health');
 const btnTestSttRecognize = document.getElementById('btn-test-stt-recognize');
+const btnRedetectSttBridge = document.getElementById('btn-redetect-stt-bridge');
+const btnOpenSttDownload = document.getElementById('btn-open-stt-download');
 const sttBridgeStatusPill = document.getElementById('stt-bridge-status-pill');
 const sttTestResultEl = document.getElementById('stt-test-result');
 const sttBridgeGuideBox = document.getElementById('stt-bridge-guide-box');
 const sttBridgeGuideText = document.getElementById('stt-bridge-guide-text');
+const sttInstallGuide = document.getElementById('stt-install-guide');
 const toggleUpdateNotifyEnabled = document.getElementById('toggle-update-notify-enabled');
 const toggleMcpEnabled = document.getElementById('toggle-mcp-enabled');
 const inputMcpPort = document.getElementById('input-mcp-port');
@@ -473,7 +476,7 @@ async function loadConfigs() {
     if (inputTtsVolume) inputTtsVolume.value = ttsVol;
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
 
-    // 外部 STT ブリッジ音声入力設定のバインド (Issue #84)
+    // 外部 STT ブリッジ音声入力設定のバインド (Issue #84, #88)
     const sttCfg = currentSetting.stt || {};
     if (toggleSttEnabled) toggleSttEnabled.checked = sttCfg.enabled === true;
     if (toggleSttAutoSend) toggleSttAutoSend.checked = sttCfg.auto_send === true;
@@ -482,9 +485,8 @@ async function loadConfigs() {
     setSttPttKeyValue(sttCfg.ptt_key || 'ControlRight');
     if (inputSttEndpointUrl) inputSttEndpointUrl.value = sttCfg.endpoint_url || 'http://127.0.0.1:8081';
     if (inputSttTimeout) inputSttTimeout.value = sttCfg.timeout_sec ?? 30;
-    if (sttCfg.enabled === true) {
-      runSttHealthCheck({ silent: true });
-    }
+    // 設定画面を開いたときに自動検出を実行（常時ポーリングはしない）
+    runSttHealthCheck({ silent: true, maxOfflineRetries: 1, maxStartingRetries: 6 });
 
     // ライブつぶやき生成（ウェイク方式）のバインド (Issue #37)
     const lq = currentSetting.live_quotes || {};
@@ -837,21 +839,32 @@ if (btnResetSttPttKey) {
   });
 }
 
+let lastSttHealthResult = null;
+let sttHealthCheckToken = 0;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function renderSttHealthResult(res, silent = false) {
   const state = res?.state || 'offline';
   const message = res?.message || '接続未確認';
+  lastSttHealthResult = { state, message };
 
   if (sttBridgeStatusPill) {
-    sttBridgeStatusPill.classList.remove('is-unknown', 'is-ready', 'is-starting', 'is-offline', 'is-error');
-    if (state === 'ready') {
+    sttBridgeStatusPill.classList.remove('is-unknown', 'is-detecting', 'is-ready', 'is-starting', 'is-offline', 'is-error');
+    if (state === 'detecting') {
+      sttBridgeStatusPill.classList.add('is-detecting');
+      sttBridgeStatusPill.textContent = '検出中…';
+    } else if (state === 'ready') {
       sttBridgeStatusPill.classList.add('is-ready');
       sttBridgeStatusPill.textContent = '稼働中';
     } else if (state === 'starting') {
       sttBridgeStatusPill.classList.add('is-starting');
-      sttBridgeStatusPill.textContent = '準備中';
+      sttBridgeStatusPill.textContent = '起動中';
     } else if (state === 'offline') {
       sttBridgeStatusPill.classList.add('is-offline');
-      sttBridgeStatusPill.textContent = '未接続';
+      sttBridgeStatusPill.textContent = '未検出';
     } else {
       sttBridgeStatusPill.classList.add('is-error');
       sttBridgeStatusPill.textContent = 'エラー';
@@ -868,12 +881,25 @@ function renderSttHealthResult(res, silent = false) {
     sttTestResultEl.textContent = message;
   }
 
+  if (sttInstallGuide) {
+    sttInstallGuide.style.display = state === 'offline' ? 'block' : 'none';
+  }
+
   if (sttBridgeGuideBox && sttBridgeGuideText) {
-    if (state === 'offline') {
-      sttBridgeGuideText.textContent = 'LocalSTTBridge が見つかりません。導入済みの場合は LocalSTTBridge を起動（初回はモデル読み込み・ウォームアップに約1分かかります）してから再度「接続テスト」を押してください。';
+    sttBridgeGuideBox.classList.remove('is-ready', 'is-error');
+    if (state === 'detecting') {
+      sttBridgeGuideText.textContent = message;
       sttBridgeGuideBox.style.display = 'block';
     } else if (state === 'starting') {
-      sttBridgeGuideText.textContent = 'LocalSTTBridge が起動準備中（ウォームアップ中）です。完了まで約1分ほどお待ちのうえ、再度「接続テスト」を押してください。';
+      sttBridgeGuideText.textContent = message || 'LocalSTTBridge が起動準備中（モデル読み込みまたはウォームアップ中）です。初回は約60秒以上かかります。完了までしばらくお待ちのうえ「🔄 再検出」を押してください。';
+      sttBridgeGuideBox.style.display = 'block';
+    } else if (state === 'error') {
+      sttBridgeGuideBox.classList.add('is-error');
+      sttBridgeGuideText.textContent = message || '指定された URL（ポート）に別のサービスが応答しています。詳細設定から接続先 URL を確認してください。';
+      sttBridgeGuideBox.style.display = 'block';
+    } else if (state === 'ready' && toggleSttEnabled && !toggleSttEnabled.checked) {
+      sttBridgeGuideBox.classList.add('is-ready');
+      sttBridgeGuideText.textContent = '✅ LocalSTTBridge が稼働中です。下の「マイクによる音声入力を有効にする」を ON にして使えます。';
       sttBridgeGuideBox.style.display = 'block';
     } else {
       sttBridgeGuideText.textContent = '';
@@ -881,7 +907,7 @@ function renderSttHealthResult(res, silent = false) {
     }
   }
 
-  if (!silent) {
+  if (!silent && state !== 'detecting') {
     if (state === 'ready') {
       showStatus(`STT ブリッジに接続できました: ${message}`, 'success');
     } else {
@@ -890,40 +916,129 @@ function renderSttHealthResult(res, silent = false) {
   }
 }
 
-async function runSttHealthCheck({ silent = false } = {}) {
+async function runSttHealthCheck({
+  silent = false,
+  maxOfflineRetries = 3,
+  maxStartingRetries = 8,
+  retryIntervalMs = 2500,
+} = {}) {
+  const myToken = ++sttHealthCheckToken;
   const endpointUrl = (inputSttEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8081';
   const timeoutSec = Math.max(5, Math.min(120, parseInt(inputSttTimeout?.value, 10) || 30));
+
   if (btnTestSttHealth) {
     btnTestSttHealth.disabled = true;
     btnTestSttHealth.textContent = '🔍 確認中...';
   }
+  if (btnRedetectSttBridge) {
+    btnRedetectSttBridge.disabled = true;
+    btnRedetectSttBridge.textContent = '🔄 検出中…';
+  }
+
+  renderSttHealthResult({
+    state: 'detecting',
+    message: 'LocalSTTBridge の稼働状態を確認しています…',
+  }, true);
+
+  let offlineAttempts = 0;
+  let startingAttempts = 0;
+
   try {
-    const res = await invoke('check_stt_bridge_health', { endpointUrl, timeoutSec });
-    renderSttHealthResult(res, silent);
-  } catch (err) {
-    const msg = (err && err.message) ? err.message : String(err);
-    renderSttHealthResult({ state: 'error', message: `接続テスト失敗: ${msg}` }, silent);
+    while (myToken === sttHealthCheckToken) {
+      let res;
+      try {
+        res = await invoke('check_stt_bridge_health', { endpointUrl, timeoutSec });
+      } catch (err) {
+        const msg = (err && err.message) ? err.message : String(err);
+        if (myToken !== sttHealthCheckToken) return;
+        renderSttHealthResult({ state: 'error', message: `接続テスト失敗: ${msg}` }, silent);
+        return;
+      }
+
+      if (myToken !== sttHealthCheckToken) return;
+      const state = res?.state || 'offline';
+
+      if (state === 'ready' || state === 'error') {
+        renderSttHealthResult(res, silent);
+        return;
+      }
+
+      if (state === 'starting') {
+        startingAttempts += 1;
+        if (startingAttempts >= maxStartingRetries) {
+          renderSttHealthResult(res, silent);
+          return;
+        }
+        renderSttHealthResult({
+          state: 'starting',
+          message: `${res.message || '起動準備中です…'}（自動再確認 ${startingAttempts}/${maxStartingRetries}）`,
+        }, true);
+        await sleepMs(retryIntervalMs);
+        continue;
+      }
+
+      // offline
+      offlineAttempts += 1;
+      if (offlineAttempts >= maxOfflineRetries) {
+        renderSttHealthResult(res, silent);
+        return;
+      }
+      renderSttHealthResult({
+        state: 'detecting',
+        message: `LocalSTTBridge を検出中…（起動直後のウォームアップを考慮して再確認しています ${offlineAttempts}/${maxOfflineRetries}）`,
+      }, true);
+      await sleepMs(retryIntervalMs);
+    }
   } finally {
-    if (btnTestSttHealth) {
-      btnTestSttHealth.disabled = false;
-      btnTestSttHealth.textContent = '🔍 接続テスト';
+    if (myToken === sttHealthCheckToken) {
+      if (btnTestSttHealth) {
+        btnTestSttHealth.disabled = false;
+        btnTestSttHealth.textContent = '🔍 接続テスト';
+      }
+      if (btnRedetectSttBridge) {
+        btnRedetectSttBridge.disabled = false;
+        btnRedetectSttBridge.textContent = '🔄 再検出';
+      }
     }
   }
 }
 
+if (btnRedetectSttBridge) {
+  btnRedetectSttBridge.addEventListener('click', () => {
+    runSttHealthCheck({ silent: false, maxOfflineRetries: 3, maxStartingRetries: 8 });
+  });
+}
+
 if (btnTestSttHealth) {
   btnTestSttHealth.addEventListener('click', () => {
-    runSttHealthCheck({ silent: false });
+    runSttHealthCheck({ silent: false, maxOfflineRetries: 1, maxStartingRetries: 1 });
+  });
+}
+
+if (btnOpenSttDownload) {
+  btnOpenSttDownload.addEventListener('click', async () => {
+    try {
+      await invoke('open_stt_bridge_download_page');
+    } catch (err) {
+      console.error('Failed to open STT bridge download page:', err);
+      showStatus('ダウンロードページを開けませんでした', 'error');
+    }
   });
 }
 
 if (toggleSttEnabled) {
   toggleSttEnabled.addEventListener('change', () => {
     if (toggleSttEnabled.checked) {
-      runSttHealthCheck({ silent: true });
+      runSttHealthCheck({ silent: true, maxOfflineRetries: 1, maxStartingRetries: 6 });
+    } else if (lastSttHealthResult && lastSttHealthResult.state === 'ready') {
+      renderSttHealthResult(lastSttHealthResult, true);
     }
   });
 }
+
+window.addEventListener('beforeunload', () => {
+  sttHealthCheckToken += 1;
+});
 
 if (btnTestSttRecognize) {
   btnTestSttRecognize.addEventListener('click', async () => {

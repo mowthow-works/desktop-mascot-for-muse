@@ -1157,6 +1157,12 @@ input[type="range"]::-webkit-slider-thumb:hover {
   gap: 10px;
 }
 
+.stt-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .stt-bridge-pill {
   font-size: 11px;
   font-weight: 600;
@@ -1166,6 +1172,12 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: rgba(148, 163, 184, 0.14);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+.stt-bridge-pill.is-detecting {
+  border-color: rgba(96, 165, 250, 0.5);
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
 }
 
 .stt-bridge-pill.is-ready {
@@ -1192,7 +1204,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
 .stt-test-result {
@@ -1211,7 +1223,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .stt-guide-box {
-  margin-top: 6px;
+  margin-bottom: 12px;
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid rgba(245, 158, 11, 0.35);
@@ -1219,4 +1231,107 @@ input[type="range"]::-webkit-slider-thumb:hover {
   color: #fde68a;
   font-size: 11.5px;
   line-height: 1.45;
+}
+
+.stt-guide-box.is-ready {
+  border-color: rgba(74, 222, 128, 0.4);
+  background: rgba(34, 197, 94, 0.12);
+  color: #86efac;
+}
+
+.stt-guide-box.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+
+.stt-install-guide {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(96, 165, 250, 0.3);
+  background: rgba(30, 41, 59, 0.55);
+}
+
+.stt-install-lead {
+  font-size: 12px;
+  color: var(--text-primary);
+  margin: 0 0 8px 0;
+  line-height: 1.5;
+}
+
+.stt-install-details {
+  border-top: 1px solid rgba(96, 165, 250, 0.25);
+  padding-top: 8px;
+}
+
+.stt-install-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: #93c5fd;
+  user-select: none;
+  margin-bottom: 6px;
+}
+
+.stt-install-summary:hover {
+  color: #bfdbfe;
+}
+
+.stt-install-steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stt-install-steps li {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-color);
+}
+
+.stt-step-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #93c5fd;
+  margin-bottom: 4px;
+}
+
+.stt-step-body {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.stt-step-actions {
+  margin-top: 6px;
+}
+
+.stt-advanced-details {
+  margin-top: 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.28);
+}
+
+.stt-advanced-summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.stt-advanced-summary:hover {
+  color: var(--text-primary);
+}
+
+.stt-advanced-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-color);
 }
