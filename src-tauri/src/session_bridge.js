@@ -1033,6 +1033,16 @@ window.__MUSE_BRIDGE__ = {
 
     const beforeCount = queryAllFirst(SELECTORS.messageItems).list.length;
 
+    // 補助的ウェイクアップ（OS ウィンドウフォーカスは奪わない範囲の DOM 操作）(Issue #92)
+    try {
+      window.dispatchEvent(new Event('online'));
+    } catch (_) {}
+    try {
+      if (typeof ta.focus === 'function') {
+        ta.focus({ preventScroll: true });
+      }
+    } catch (_) {}
+
     const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
     if (valueSetter) {
       valueSetter.call(ta, text);
@@ -1327,11 +1337,15 @@ window.__MUSE_BRIDGE__ = {
     }
     const trimmedDraft = draftText.trim();
     const isDialogOpen = hasOpenDialog();
+    const visibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
+    const hasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
     return {
       isGenerating,
       hasDraft: trimmedDraft.length > 0,
       draftLength: trimmedDraft.length,
       isDialogOpen,
+      visibilityState,
+      hasFocus,
       currentUrl: window.location.href
     };
   },

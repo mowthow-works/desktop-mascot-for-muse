@@ -46,6 +46,52 @@ static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CURRENT_DOC_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
 static BRIDGE_BUSY: AtomicBool = AtomicBool::new(false);
 static SESSION_RELOADING: AtomicBool = AtomicBool::new(false);
+static PENDING_POST_RESUME_RECOVERY: AtomicBool = AtomicBool::new(false);
+static LAST_OS_POWER_RESUME_MS: AtomicU64 = AtomicU64::new(0);
+static POWER_RESUME_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+const OS_POWER_RESUME_DEBOUNCE_MS: u64 = 10_000;
+const OS_POWER_RESUME_RETRY_DELAYS_MS: &[u64] = &[3_000, 4_000, 8_000];
+const OS_POWER_RESUME_STALE_GEN_WAIT_MS: u64 = 15_000;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn should_accept_power_resume_event(last_resume_ms: u64, now_ms: u64, debounce_ms: u64) -> bool {
+    last_resume_ms == 0 || now_ms.saturating_sub(last_resume_ms) >= debounce_ms
+}
+
+fn plan_power_resume_retry_delay_ms(attempt_index: usize) -> Option<u64> {
+    OS_POWER_RESUME_RETRY_DELAYS_MS.get(attempt_index).copied()
+}
+
+fn is_session_foreground_active(
+    is_visible: bool,
+    is_minimized: bool,
+    is_focused: bool,
+    doc_has_focus: bool,
+) -> bool {
+    is_visible && !is_minimized && (is_focused || doc_has_focus)
+}
+
+fn is_stale_generating_after_resume(
+    before_text: Option<&str>,
+    after_text: Option<&str>,
+    is_generating_after: bool,
+    has_draft: bool,
+    is_foreground_active: bool,
+    mcp_pending: bool,
+) -> bool {
+    !is_foreground_active
+        && !has_draft
+        && !mcp_pending
+        && is_generating_after
+        && before_text == after_text
+}
 
 struct SessionReloadGuard;
 impl Drop for SessionReloadGuard {
@@ -789,6 +835,21 @@ fn apply_session_window_bounds(session: &WebviewWindow, config: &GadgetConfig) {
     let _ = session.set_size(target_phys_size);
 }
 
+/// セッション画面（WebView2）へ渡す Chromium 起動引数（常時適用・Issue #92）。
+///
+/// `additional_browser_args` を指定すると wry 既定の `--disable-features=...` が
+/// 置き換わるため、ミニメニュー・SmartScreen 抑止の既定フラグも明示的に併記する。
+const SESSION_WEBVIEW_BROWSER_ARGS: &[&str] = &[
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+];
+
+fn session_webview_browser_args() -> String {
+    SESSION_WEBVIEW_BROWSER_ARGS.join(" ")
+}
+
 pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("session") {
         return Ok(win);
@@ -859,6 +920,11 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
         let session_data_dir = data_dir.join("webview2_session");
         builder = builder.data_directory(session_data_dir);
     }
+
+    // 非表示／背面時でも送信処理やタイマーが滞留しないよう
+    // WebView2（Chromium）のバックグラウンドスロットリングを常時無効化 (Issue #92)
+    let browser_args = session_webview_browser_args();
+    builder = builder.additional_browser_args(&browser_args);
 
     // Google OAuth 対策の最新 Chrome / Edge User-Agent
     builder = builder.user_agent(USER_AGENT);
@@ -1984,12 +2050,53 @@ async fn inspect_latest_message(app: AppHandle) -> Result<serde_json::Value, Str
     }
 }
 
+async fn prepare_session_before_bridge_send(app: &AppHandle, session: &WebviewWindow) {
+    // 1. OS 復帰リロードが進行中であれば完了を最大 10 秒待機して衝突を防ぐ (Issue #92)
+    if SESSION_RELOADING.load(Ordering::Acquire) {
+        let start = Instant::now();
+        while SESSION_RELOADING.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    // 2. スリープ復帰後の保留リカバリが残っており、セッションがフォアグラウンドでフォーカスを持っていない
+    //    （非表示・最小化・他ウィンドウの裏側）なら送信直前に安全リロードを回収
+    if PENDING_POST_RESUME_RECOVERY.load(Ordering::Acquire) {
+        let is_visible = session.is_visible().unwrap_or(false);
+        let is_minimized = session.is_minimized().unwrap_or(false);
+        let is_focused = session.is_focused().unwrap_or(false);
+        if !is_session_foreground_active(is_visible, is_minimized, is_focused, false) {
+            append_recovery_log(
+                app,
+                "pre_send_resume_recovery",
+                &format!(
+                    "trigger=send_chat_message, visible={}, minimized={}, focused={}",
+                    is_visible, is_minimized, is_focused
+                ),
+            );
+            if let Ok(res) = reload_session_internal(
+                app.clone(),
+                "pre_send_resume_recovery".to_string(),
+                false,
+                false,
+            )
+            .await
+            {
+                if res.success {
+                    PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn send_chat_message(
     app: AppHandle,
     text: String,
 ) -> Result<serde_json::Value, String> {
     let session = ensure_session_window(&app)?;
+    prepare_session_before_bridge_send(&app, &session).await;
     run_bridge_action(
         &session,
         "send_message",
@@ -2842,6 +2949,15 @@ async fn reload_session(
 ) -> Result<SessionReloadResult, String> {
     let reason_str = reason.unwrap_or_else(|| "manual".to_string());
     let is_force = force.unwrap_or(false);
+    reload_session_internal(app, reason_str, is_force, false).await
+}
+
+async fn reload_session_internal(
+    app: AppHandle,
+    reason_str: String,
+    is_force: bool,
+    allow_stale_generating_override: bool,
+) -> Result<SessionReloadResult, String> {
 
     if SESSION_RELOADING
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -2887,12 +3003,17 @@ async fn reload_session(
     }
 
     if !is_force {
-        let is_visible = session.is_visible().unwrap_or(false) && !session.is_minimized().unwrap_or(false);
-        if is_visible {
+        let is_visible = session.is_visible().unwrap_or(false);
+        let is_minimized = session.is_minimized().unwrap_or(false);
+        let is_focused = session.is_focused().unwrap_or(false);
+        if is_session_foreground_active(is_visible, is_minimized, is_focused, false) {
             append_recovery_log(
                 &app,
                 "reload_skipped",
-                &format!("reason={}, guard=session_visible, url={}", reason_str, before_url),
+                &format!(
+                    "reason={}, guard=session_visible, focused=true, url={}",
+                    reason_str, before_url
+                ),
             );
             return Ok(SessionReloadResult {
                 executed: false,
@@ -2908,7 +3029,34 @@ async fn reload_session(
 
         match run_bridge_action(&session, "inspect_reload_safety", &serde_json::json!({}), 3000).await {
             Ok(val) => {
-                if val.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let doc_has_focus = val
+                    .get("hasFocus")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_session_foreground_active(is_visible, is_minimized, is_focused, doc_has_focus)
+                {
+                    append_recovery_log(
+                        &app,
+                        "reload_skipped",
+                        &format!(
+                            "reason={}, guard=session_visible, doc_has_focus=true, url={}",
+                            reason_str, before_url
+                        ),
+                    );
+                    return Ok(SessionReloadResult {
+                        executed: false,
+                        success: false,
+                        reason: reason_str,
+                        skipped_reason: Some("session_visible".to_string()),
+                        before_url: before_url.clone(),
+                        after_url: before_url,
+                        url_matched: true,
+                        ready: false,
+                    });
+                }
+                if !allow_stale_generating_override
+                    && val.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false)
+                {
                     append_recovery_log(
                         &app,
                         "reload_skipped",
@@ -3030,8 +3178,253 @@ async fn reload_session(
         let _ = main_win.emit("session-reloaded", &res);
     }
 
+    if res.success {
+        PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+    }
+
     Ok(res)
 }
+
+async fn handle_os_power_resume(app: AppHandle, source: String) {
+    let mut attempt = 0usize;
+    while let Some(delay_ms) = plan_power_resume_retry_delay_ms(attempt) {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if !PENDING_POST_RESUME_RECOVERY.load(Ordering::Acquire) {
+            return;
+        }
+
+        let res = match reload_session_internal(
+            app.clone(),
+            format!("os_power_resume({})", source),
+            false,
+            false,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                append_recovery_log(
+                    &app,
+                    "os_power_resume_retry",
+                    &format!("attempt={}, error={}", attempt + 1, e),
+                );
+                attempt += 1;
+                continue;
+            }
+        };
+
+        if res.success {
+            PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+            return;
+        }
+
+        match res.skipped_reason.as_deref() {
+            // 表示中・下書きあり時は非破壊保護のためリロードせず終了（フラグは保持）
+            Some("session_visible") | Some("session_draft_present") => {
+                return;
+            }
+            // 生成中固着（スリープ中のソケット断）チェック：15秒後にテキスト不変なら固着解除リロード
+            Some("session_generating") => {
+                let Some(session) = app.get_webview_window("session") else {
+                    return;
+                };
+                let before_text = run_bridge_action(
+                    &session,
+                    "get_messages",
+                    &serde_json::json!({ "limit": 5 }),
+                    3000,
+                )
+                .await
+                .ok()
+                .and_then(|v| extract_latest_assistant_text(&v));
+
+                tokio::time::sleep(Duration::from_millis(OS_POWER_RESUME_STALE_GEN_WAIT_MS)).await;
+
+                let is_visible = session.is_visible().unwrap_or(false);
+                let is_minimized = session.is_minimized().unwrap_or(false);
+                let is_focused = session.is_focused().unwrap_or(false);
+                let mcp_pending = mcp_server::has_pending_job();
+                let safety = run_bridge_action(
+                    &session,
+                    "inspect_reload_safety",
+                    &serde_json::json!({}),
+                    3000,
+                )
+                .await
+                .ok();
+                let doc_has_focus = safety
+                    .as_ref()
+                    .and_then(|v| v.get("hasFocus"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_foreground_active = is_session_foreground_active(
+                    is_visible,
+                    is_minimized,
+                    is_focused,
+                    doc_has_focus,
+                );
+                let is_generating_after = safety
+                    .as_ref()
+                    .and_then(|v| v.get("isGenerating"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let has_draft = safety
+                    .as_ref()
+                    .and_then(|v| v.get("hasDraft"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let after_text = run_bridge_action(
+                    &session,
+                    "get_messages",
+                    &serde_json::json!({ "limit": 5 }),
+                    3000,
+                )
+                .await
+                .ok()
+                .and_then(|v| extract_latest_assistant_text(&v));
+
+                if is_stale_generating_after_resume(
+                    before_text.as_deref(),
+                    after_text.as_deref(),
+                    is_generating_after,
+                    has_draft,
+                    is_foreground_active,
+                    mcp_pending,
+                ) {
+                    append_recovery_log(
+                        &app,
+                        "os_power_resume_stale_gen_override",
+                        &format!("source={}, retrying reload", source),
+                    );
+                    if let Ok(r2) = reload_session_internal(
+                        app.clone(),
+                        format!("os_power_resume_stale_gen({})", source),
+                        false,
+                        true,
+                    )
+                    .await
+                    {
+                        if r2.success {
+                            PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {
+                // Wi-Fi 未復帰・一時ビジー等は次のバックオフで再試行
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn on_os_power_resume_signal(source: &'static str) {
+    let now_ms = now_epoch_ms();
+    let prev_ms = LAST_OS_POWER_RESUME_MS.load(Ordering::Acquire);
+    if !should_accept_power_resume_event(prev_ms, now_ms, OS_POWER_RESUME_DEBOUNCE_MS) {
+        return;
+    }
+    LAST_OS_POWER_RESUME_MS.store(now_ms, Ordering::Release);
+    PENDING_POST_RESUME_RECOVERY.store(true, Ordering::Release);
+
+    if let Some(app) = POWER_RESUME_APP_HANDLE.get().cloned() {
+        append_recovery_log(
+            &app,
+            "os_power_resume",
+            &format!("source={}, debounce_ms={}", source, OS_POWER_RESUME_DEBOUNCE_MS),
+        );
+        tauri::async_runtime::spawn(handle_os_power_resume(app, source.to_string()));
+    }
+}
+
+#[cfg(windows)]
+fn register_os_power_resume_listeners(app: &AppHandle) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Power::{
+        PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+    };
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        WM_POWERBROADCAST,
+    };
+
+    const POWER_SUBCLASS_ID: usize = 0x4D55_5345; // "MUSE"
+
+    unsafe extern "system" fn power_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_POWERBROADCAST {
+            let event = wparam as u32;
+            if event == PBT_APMRESUMEAUTOMATIC {
+                on_os_power_resume_signal("wm_resume_automatic");
+            } else if event == PBT_APMRESUMESUSPEND {
+                on_os_power_resume_signal("wm_resume_suspend");
+            } else if event == PBT_APMSUSPEND {
+                if let Some(app) = POWER_RESUME_APP_HANDLE.get() {
+                    append_recovery_log(app, "os_power_suspend", "source=wm_suspend");
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn power_notify_callback(
+        _context: *const c_void,
+        event_type: u32,
+        _setting: *const c_void,
+    ) -> u32 {
+        if event_type == PBT_APMRESUMEAUTOMATIC {
+            on_os_power_resume_signal("modern_resume_automatic");
+        } else if event_type == PBT_APMRESUMESUSPEND {
+            on_os_power_resume_signal("modern_resume_suspend");
+        }
+        0
+    }
+
+    let _ = POWER_RESUME_APP_HANDLE.set(app.clone());
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(hwnd) = main_win.hwnd() {
+            unsafe {
+                let _ = SetWindowSubclass(
+                    hwnd.0 as HWND,
+                    Some(power_subclass_proc),
+                    POWER_SUBCLASS_ID,
+                    0,
+                );
+            }
+        }
+    }
+
+    // Modern Standby (S0ix) 向けの電源通知登録（アプリ終了まで常駐）
+    let params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(power_notify_callback),
+        Context: std::ptr::null_mut(),
+    });
+    let params_ptr = Box::into_raw(params);
+    let mut reg_handle: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        let rc = PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            params_ptr as *mut c_void,
+            &mut reg_handle,
+        );
+        if rc != 0 {
+            let _ = Box::from_raw(params_ptr);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn register_os_power_resume_listeners(_app: &AppHandle) {}
 
 #[tauri::command]
 fn drag_window(window: tauri::Window) {
@@ -4044,6 +4437,9 @@ pub fn run() {
 
             // 初期設定ファイル（setting.json / quotes.json）の自動シード配置
             ensure_avatar_seeds(handle);
+
+            // OS 電源イベント（スリープ復帰・Modern Standby）検知リスナーを登録 (Issue #92)
+            register_os_power_resume_listeners(handle);
 
             // システムトレイの初期化
             let toggle_app = MenuItem::with_id(handle, "toggle_app", "セッション画面 ⇄ マスコット (Ctrl+Shift+M)", true, None::<&str>)?;
@@ -5387,5 +5783,95 @@ mod tests {
         assert_eq!(reloaded_val["avatar_name"], "ラッキー");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_session_webview_browser_args() {
+        let args = session_webview_browser_args();
+        assert_eq!(
+            args,
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
+        );
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        assert_eq!(tokens.len(), 4);
+        let unique: std::collections::HashSet<&str> = tokens.iter().copied().collect();
+        assert_eq!(unique.len(), tokens.len());
+    }
+
+    #[test]
+    fn test_power_resume_debounce_logic() {
+        assert!(should_accept_power_resume_event(0, 1_000, 10_000));
+        assert!(!should_accept_power_resume_event(1_000, 5_000, 10_000));
+        assert!(!should_accept_power_resume_event(1_000, 10_999, 10_000));
+        assert!(should_accept_power_resume_event(1_000, 11_000, 10_000));
+    }
+
+    #[test]
+    fn test_power_resume_retry_schedule() {
+        assert_eq!(plan_power_resume_retry_delay_ms(0), Some(3_000));
+        assert_eq!(plan_power_resume_retry_delay_ms(1), Some(4_000));
+        assert_eq!(plan_power_resume_retry_delay_ms(2), Some(8_000));
+        assert_eq!(plan_power_resume_retry_delay_ms(3), None);
+    }
+
+    #[test]
+    fn test_is_session_foreground_active() {
+        // 非表示・最小化は常に false（リカバリ許可）
+        assert!(!is_session_foreground_active(false, false, false, false));
+        assert!(!is_session_foreground_active(false, false, true, true));
+        assert!(!is_session_foreground_active(true, true, true, true));
+        // 表示されているが他ウィンドウの裏側（非フォーカス）は false（非表示と同格としてリカバリ許可）
+        assert!(!is_session_foreground_active(true, false, false, false));
+        // 表示中かつフォーカスあり（OS または DOM）のみ true（リロード抑止）
+        assert!(is_session_foreground_active(true, false, true, false));
+        assert!(is_session_foreground_active(true, false, false, true));
+        assert!(is_session_foreground_active(true, false, true, true));
+    }
+
+    #[test]
+    fn test_stale_generating_after_resume_detection() {
+        // 非表示・下書きなし・MCP待機なし・生成中継続・テキスト不変 => 固着と判定
+        assert!(is_stale_generating_after_resume(
+            Some("前回の返答"),
+            Some("前回の返答"),
+            true,
+            false,
+            false,
+            false
+        ));
+        // テキストが進捗している場合は固着ではない
+        assert!(!is_stale_generating_after_resume(
+            Some("生成中..."),
+            Some("生成中...さらに追記"),
+            true,
+            false,
+            false,
+            false
+        ));
+        // 表示中・下書きあり・MCP待機中は常に保護（false）
+        assert!(!is_stale_generating_after_resume(
+            Some("a"),
+            Some("a"),
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_stale_generating_after_resume(
+            Some("a"),
+            Some("a"),
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!is_stale_generating_after_resume(
+            Some("a"),
+            Some("a"),
+            true,
+            false,
+            false,
+            true
+        ));
     }
 }
