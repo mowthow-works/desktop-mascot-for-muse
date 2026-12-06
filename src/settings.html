@@ -163,12 +163,60 @@
           </div>
         </div>
 
-        <!-- 外部 TTS ブリッジ読み上げ設定 (Issue #72) -->
-        <div class="card">
-          <div class="card-header">
+        <!-- 外部 TTS ブリッジ読み上げ設定 (Issue #72, #88) -->
+        <div class="card" id="tts-bridge-card">
+          <div class="card-header stt-card-header">
             <h3>🗣️ 音声読み上げ（外部 TTS ブリッジ）設定</h3>
+            <div class="stt-header-actions">
+              <span class="stt-bridge-pill is-unknown" id="tts-bridge-status-pill">未確認</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-redetect-tts-bridge">🔄 再検出</button>
+            </div>
           </div>
-          <p class="card-desc">外部のローカル TTS ブリッジサーバー（<code>POST /tts</code> → MP3/WAV）へ吹き出しの一言を送信して音声再生します。接続できない環境では自動的に無音で動作します。</p>
+          <p class="card-desc">外部のローカル TTS ブリッジサーバー（LocalTTSBridge：`POST /tts` → MP3/WAV）へ吹き出しの一言を送信して音声再生します。接続できない環境では自動的に無音で動作します。</p>
+
+          <!-- 状態に応じた 1 行案内バナー -->
+          <div class="stt-guide-box" id="tts-bridge-guide-box" style="display: none;">
+            <span id="tts-bridge-guide-text"></span>
+          </div>
+
+          <!-- 未検出時の案内＆STEP 1〜4 導入導線 (Issue #88) -->
+          <div class="stt-install-guide" id="tts-install-guide" style="display: none;">
+            <p class="stt-install-lead">
+              LocalTTSBridge が応答していません。インストール済みの場合は、スタートメニューから起動してください。タスクトレイに緑色のスピーカーアイコンが現れたら、右上の「🔄 再検出」を押してください（声のエンジンが未準備の場合は STEP 3 を参照）。
+            </p>
+            <details class="stt-install-details" id="tts-install-details">
+              <summary class="stt-install-summary">📦 まだインストールしていない方はこちら（導入手順 STEP 1〜4）</summary>
+              <ol class="stt-install-steps">
+                <li>
+                  <div class="stt-step-title">STEP 1：ダウンロード ＆ インストール</div>
+                  <div class="stt-step-body">
+                    公式ページからインストーラ（<code>LocalTTSBridge-Setup.exe</code>）を入手してインストールします。Windows SmartScreen（「Windows によって PC が保護されました」）が表示された場合は、<b>「詳細情報」→「実行」</b>をクリックしてください。
+                    <div class="stt-step-actions">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-open-tts-download">🌐 ダウンロードページを開く</button>
+                    </div>
+                  </div>
+                </li>
+                <li>
+                  <div class="stt-step-title">STEP 2：LocalTTSBridge を起動</div>
+                  <div class="stt-step-body">
+                    LocalTTSBridge を起動します。タスクトレイに<b>緑色のスピーカーアイコン</b>が現れれば、ブリッジの起動は完了です（アイコンは起動した時点で緑色です）。この時点ではまだ声は出ません。次の STEP 3 で声のエンジンを用意します。
+                  </div>
+                </li>
+                <li>
+                  <div class="stt-step-title">STEP 3：声のエンジンを用意（導入ウィザード）</div>
+                  <div class="stt-step-body">
+                    トレイの簡易設定／導入ウィザードから、<b>VOICEVOX</b>（本体またはエンジン自動取得・自動起動対応のためエディタ起動不要）または <b>Irodori-TTS</b>（GPU 自動判定付き導入ウィザード）を選んでセットアップします。
+                  </div>
+                </li>
+                <li>
+                  <div class="stt-step-title">STEP 4：接続確認</div>
+                  <div class="stt-step-body">
+                    声のエンジンの用意ができたらこの設定画面に戻って右上の<b>「🔄 再検出」</b>を押してください。ピルが「稼働中」になったら、下の「吹き出しの音声読み上げを有効にする」を ON にして使えます。
+                  </div>
+                </li>
+              </ol>
+            </details>
+          </div>
 
           <div class="sound-setting-group">
             <div class="sound-toggle-row">
@@ -180,26 +228,6 @@
                 <input type="checkbox" id="toggle-tts-enabled">
                 <span class="slider"></span>
               </label>
-            </div>
-
-            <div class="form-grid" style="margin-top: 8px;">
-              <div class="form-group full-width">
-                <label for="input-tts-endpoint-url">
-                  TTS エンドポイント URL
-                  <span class="unit">http://...</span>
-                </label>
-                <input type="text" id="input-tts-endpoint-url" value="http://127.0.0.1:8080/tts" placeholder="http://127.0.0.1:8080/tts">
-                <p class="form-hint">ローカル TTS ブリッジの URL を指定します。話者や声質はサーバー側の設定に従います。</p>
-              </div>
-
-              <div class="form-group">
-                <label for="input-tts-timeout">
-                  生成タイムアウト
-                  <span class="unit">秒</span>
-                </label>
-                <input type="number" id="input-tts-timeout" min="2" max="60" step="1" value="30">
-                <p class="form-hint">応答が遅い場合はこの秒数で打ち切り無音で流します。（デフォルト: 30秒）</p>
-              </div>
             </div>
 
             <div class="sound-volume-row">
@@ -215,6 +243,37 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-test-tts">🗣️ テスト再生</button>
               </div>
             </div>
+
+            <!-- 詳細設定（折りたたみ） (Issue #88) -->
+            <details class="stt-advanced-details" id="tts-advanced-details">
+              <summary class="stt-advanced-summary">⚙️ 詳細設定（接続先 URL・タイムアウト・接続テスト）</summary>
+              <div class="stt-advanced-body">
+                <div class="form-grid">
+                  <div class="form-group full-width">
+                    <label for="input-tts-endpoint-url">
+                      TTS エンドポイント URL
+                      <span class="unit">http://...</span>
+                    </label>
+                    <input type="text" id="input-tts-endpoint-url" value="http://127.0.0.1:8080/tts" placeholder="http://127.0.0.1:8080/tts">
+                    <p class="form-hint">ローカル TTS ブリッジの URL を指定します。話者や声質はサーバー側の設定に従います。</p>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="input-tts-timeout">
+                      生成タイムアウト
+                      <span class="unit">秒</span>
+                    </label>
+                    <input type="number" id="input-tts-timeout" min="2" max="60" step="1" value="30">
+                    <p class="form-hint">応答が遅い場合はこの秒数で打ち切り無音で流します。（デフォルト: 30秒）</p>
+                  </div>
+                </div>
+
+                <div class="stt-test-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-test-tts-health">🔍 接続テスト</button>
+                  <span class="stt-test-result" id="tts-test-result">接続未確認</span>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
 

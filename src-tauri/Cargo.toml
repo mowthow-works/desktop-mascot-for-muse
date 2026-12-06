@@ -1,6 +1,6 @@
 [package]
 name = "desktop-mascot-for-muse"
-version = "1.4.1"
+version = "1.5.0"
 description = "Desktop mascot for Windows to interact with Muse AI"
 license = "MIT"
 authors = ["kusak"]
@@ -26,6 +26,14 @@ tokio = { version = "1", features = ["time", "net", "io-util", "sync"] }
 base64 = "0.22"
 getrandom = "0.3"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Power",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 codegen-units = 1

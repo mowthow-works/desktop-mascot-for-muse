@@ -455,6 +455,7 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく Muse 本人が
 | v1.3.0 | Desktop Mascot 内蔵 Streamable HTTP MCP サーバー（Phase 1: `muse_send_message` / `muse_get_reply`、Bearer 認証、ステートレス再起動耐性、仮想スクロール対応完了判定、設定画面 UI・`mcp_config.json` スニペットコピー）を追加 (Issue #86) |
 | v1.4.0 | 外部 STT ブリッジ連携によるクイック入力バー音声入力（トグル／PTT モード、PTT キーボードショートカット・割り当て変更、発話後無音検知自動停止、マイクボタン長押し／右クリック方式切替と設定同期、吹き出し表示中のキー入力クイック起動、MCP 設定保存時再バインド競合の修正）を追加 (Issue #84) |
 | v1.4.1 | 設定画面に外部 STT ブリッジ（LocalSTTBridge）の導入導線（設定画面オープン時自動検出・ウォームアップ考慮リトライ・再検出ボタン・未検出時の案内＆折りたたみ式 STEP 1〜4 導入ガイド・公式ダウンロードページ起動・詳細設定折りたたみ）を追加 (Issue #88 Phase 1) |
+| v1.5.0 | セッション画面 WebView2 バックグラウンドスロットリング＆`CalculateNativeWinOcclusion`無効化および Windows 電源イベント検知による背面・非表示セッション自動安全リロード・送信前リカバリ回収 (Issue #92)、設定画面への外部 TTS ブリッジ（LocalTTSBridge v0.2.0）導入導線・`/health` 状態検出追加 (Issue #88)、GitHub Actions による Release ビルド・NSIS インストーラ・ZIP 作成および Draft Release 自動化 (Issue #90) |
 
 ---
 

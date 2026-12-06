@@ -41,8 +41,12 @@
 
 - **開発・各 Issue の動作確認時（`dev/*` ブランチ等）**:
   - ビルド時間の短縮のため、**Debug ビルド（`cargo build`）** で実施し、生成された `src-tauri/target/debug/desktop-mascot-for-muse.exe` を `dist/desktop-mascot-for-muse.exe` へ配置して動作確認を行うこと（配布用 ZIP やインストーラの作成はスキップ）。
-- **Release 時（`main` ブランチへマージする直前）**:
-  - バージョンの全機能が揃い、ユーザーから「Releaseします！」と指示された `main` マージ直前のタイミングでのみ、**Release ビルドおよびインストーラ作成（`npm run build:installer` / `npx tauri build`）** を行い、最適化された `.exe` を `dist/` へ上書き配置し、配布用 ZIP アーカイブおよび NSIS セットアップインストーラを作成・Release へ添付すること。通常開発時はインストーラ作成を行わないこと。
+- **Release 時（`main` ブランチへマージ・タグ Push 時）**:
+  - **GitHub Actions 自動ビルド（`.github/workflows/release.yml`）**:
+    - GitHub 配布用（NSIS インストーラ + ポータブル ZIP）のテスト・Release ビルド・スモークテスト・Draft Release 作成は GitHub Actions（`windows-latest`）で自動化する。
+    - 手順：`dev/vX.Y.Z` で実装＆ローカル `npm test` 通過 → `main` へマージ → `vX.Y.Z` タグを Push → 生成された Draft Release の固定名アセット 2 種を確認してから公開する（CI に問題がある場合は従来のローカル手動ビルド `npm run build:installer` へフォールバック）。
+  - **ローカル Release ビルド時（フォールバック時）**:
+    - バージョンの全機能が揃い、ユーザーから「Releaseします！」と指示されたタイミングでのみ **Release ビルドおよびインストーラ作成（`npm run build:installer` / `npx tauri build`）** を行い、最適化された `.exe` を `dist/` へ上書き配置し、配布用 ZIP アーカイブおよび NSIS セットアップインストーラを作成・Release へ添付すること。通常開発時はインストーラ作成を行わないこと。
   - **Release 添付アセットの固定名統一ルール（v1.1.9 以降）**:
     - 紹介ページの固定リンク（`releases/latest/download/...`）運用のため、GitHub Release へ添付するアセットは**バージョン番号を含まない固定名（無印）のみ**とし、版付きアセットは添付しないこと。
       - インストーラ：`Desktop-Mascot-for-Muse_x64-setup.exe`（ビルド生成物 `Desktop Mascot for Muse_<version>_x64-setup.exe` を当該固定名でアップロード）
