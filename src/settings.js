@@ -144,6 +144,14 @@ const inputTtsTimeout = document.getElementById('input-tts-timeout');
 const inputTtsVolume = document.getElementById('input-tts-volume');
 const ttsVolumeDisplay = document.getElementById('tts-volume-display');
 const btnTestTts = document.getElementById('btn-test-tts');
+const btnRedetectTtsBridge = document.getElementById('btn-redetect-tts-bridge');
+const btnTestTtsHealth = document.getElementById('btn-test-tts-health');
+const btnOpenTtsDownload = document.getElementById('btn-open-tts-download');
+const ttsBridgeStatusPill = document.getElementById('tts-bridge-status-pill');
+const ttsTestResultEl = document.getElementById('tts-test-result');
+const ttsBridgeGuideBox = document.getElementById('tts-bridge-guide-box');
+const ttsBridgeGuideText = document.getElementById('tts-bridge-guide-text');
+const ttsInstallGuide = document.getElementById('tts-install-guide');
 const toggleSttEnabled = document.getElementById('toggle-stt-enabled');
 const toggleSttAutoSend = document.getElementById('toggle-stt-auto-send');
 const toggleSttSilenceAutoStop = document.getElementById('toggle-stt-silence-auto-stop');
@@ -467,7 +475,7 @@ async function loadConfigs() {
     if (inputSoundVolume) inputSoundVolume.value = vol;
     if (soundVolumeDisplay) soundVolumeDisplay.textContent = `${vol}%`;
 
-    // 外部 TTS ブリッジ設定のバインド (Issue #72)
+    // 外部 TTS ブリッジ設定のバインド (Issue #72, #88)
     const ttsCfg = currentSetting.tts || {};
     if (toggleTtsEnabled) toggleTtsEnabled.checked = ttsCfg.enabled === true;
     if (inputTtsEndpointUrl) inputTtsEndpointUrl.value = ttsCfg.endpoint_url || 'http://127.0.0.1:8080/tts';
@@ -475,6 +483,8 @@ async function loadConfigs() {
     const ttsVol = ttsCfg.volume ?? 80;
     if (inputTtsVolume) inputTtsVolume.value = ttsVol;
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
+    // 設定画面を開いたときに自動検出を実行（常時ポーリングはしない）
+    runTtsHealthCheck({ silent: true });
 
     // 外部 STT ブリッジ音声入力設定のバインド (Issue #84, #88)
     const sttCfg = currentSetting.stt || {};
@@ -746,6 +756,156 @@ if (btnTestTts) {
     } finally {
       btnTestTts.disabled = false;
       btnTestTts.textContent = origText;
+    }
+  });
+}
+
+// ==========================================
+// 外部 TTS ブリッジ 状態検出・導入導線 (Issue #88)
+// ==========================================
+let lastTtsHealthResult = null;
+let ttsHealthCheckToken = 0;
+
+function renderTtsHealthResult(res, silent = false) {
+  const state = res?.state || 'offline';
+  const message = res?.message || '接続未確認';
+  lastTtsHealthResult = { state, message };
+
+  if (ttsBridgeStatusPill) {
+    ttsBridgeStatusPill.classList.remove('is-unknown', 'is-detecting', 'is-ready', 'is-starting', 'is-offline', 'is-error');
+    if (state === 'detecting') {
+      ttsBridgeStatusPill.classList.add('is-detecting');
+      ttsBridgeStatusPill.textContent = '検出中…';
+    } else if (state === 'ready') {
+      ttsBridgeStatusPill.classList.add('is-ready');
+      ttsBridgeStatusPill.textContent = '稼働中';
+    } else if (state === 'starting') {
+      ttsBridgeStatusPill.classList.add('is-starting');
+      ttsBridgeStatusPill.textContent = '準備中';
+    } else if (state === 'engine_not_ready') {
+      ttsBridgeStatusPill.classList.add('is-starting');
+      ttsBridgeStatusPill.textContent = 'エンジン未準備';
+    } else if (state === 'offline') {
+      ttsBridgeStatusPill.classList.add('is-offline');
+      ttsBridgeStatusPill.textContent = '未検出';
+    } else {
+      ttsBridgeStatusPill.classList.add('is-error');
+      ttsBridgeStatusPill.textContent = 'エラー';
+    }
+  }
+
+  if (ttsTestResultEl) {
+    ttsTestResultEl.classList.remove('is-ok', 'is-error');
+    if (state === 'ready') {
+      ttsTestResultEl.classList.add('is-ok');
+    } else if (state === 'offline' || state === 'error' || state === 'engine_not_ready') {
+      ttsTestResultEl.classList.add('is-error');
+    }
+    ttsTestResultEl.textContent = message;
+  }
+
+  if (ttsInstallGuide) {
+    ttsInstallGuide.style.display = state === 'offline' ? 'block' : 'none';
+  }
+
+  if (ttsBridgeGuideBox && ttsBridgeGuideText) {
+    ttsBridgeGuideBox.classList.remove('is-ready', 'is-error');
+    if (state === 'detecting' || state === 'starting' || state === 'engine_not_ready') {
+      ttsBridgeGuideText.textContent = message;
+      ttsBridgeGuideBox.style.display = 'block';
+    } else if (state === 'error') {
+      ttsBridgeGuideBox.classList.add('is-error');
+      ttsBridgeGuideText.textContent = message || '指定された URL（ポート）に別のサービスが応答しています。詳細設定から接続先 URL を確認してください。';
+      ttsBridgeGuideBox.style.display = 'block';
+    } else if (state === 'ready' && toggleTtsEnabled && !toggleTtsEnabled.checked) {
+      ttsBridgeGuideBox.classList.add('is-ready');
+      ttsBridgeGuideText.textContent = '✅ LocalTTSBridge が稼働中です。下の「吹き出しの音声読み上げを有効にする」を ON にして使えます。';
+      ttsBridgeGuideBox.style.display = 'block';
+    } else {
+      ttsBridgeGuideText.textContent = '';
+      ttsBridgeGuideBox.style.display = 'none';
+    }
+  }
+
+  if (!silent && state !== 'detecting') {
+    if (state === 'ready') {
+      showStatus(`TTS ブリッジに接続できました: ${message}`, 'success');
+    } else {
+      showStatus(message, 'error', 5000);
+    }
+  }
+}
+
+async function runTtsHealthCheck({ silent = false } = {}) {
+  const myToken = ++ttsHealthCheckToken;
+  const endpointUrl = (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts';
+  const timeoutSec = Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30));
+
+  if (btnTestTtsHealth) {
+    btnTestTtsHealth.disabled = true;
+    btnTestTtsHealth.textContent = '🔍 確認中...';
+  }
+  if (btnRedetectTtsBridge) {
+    btnRedetectTtsBridge.disabled = true;
+    btnRedetectTtsBridge.textContent = '🔄 検出中…';
+  }
+
+  renderTtsHealthResult({
+    state: 'detecting',
+    message: 'LocalTTSBridge の稼働状態を確認しています…',
+  }, true);
+
+  try {
+    const res = await invoke('check_tts_bridge_health', { endpointUrl, timeoutSec });
+    if (myToken !== ttsHealthCheckToken) return;
+    renderTtsHealthResult(res, silent);
+  } catch (err) {
+    if (myToken !== ttsHealthCheckToken) return;
+    const msg = (err && err.message) ? err.message : String(err);
+    renderTtsHealthResult({ state: 'error', message: `接続テスト失敗: ${msg}` }, silent);
+  } finally {
+    if (myToken === ttsHealthCheckToken) {
+      if (btnTestTtsHealth) {
+        btnTestTtsHealth.disabled = false;
+        btnTestTtsHealth.textContent = '🔍 接続テスト';
+      }
+      if (btnRedetectTtsBridge) {
+        btnRedetectTtsBridge.disabled = false;
+        btnRedetectTtsBridge.textContent = '🔄 再検出';
+      }
+    }
+  }
+}
+
+if (btnRedetectTtsBridge) {
+  btnRedetectTtsBridge.addEventListener('click', () => {
+    runTtsHealthCheck({ silent: false });
+  });
+}
+
+if (btnTestTtsHealth) {
+  btnTestTtsHealth.addEventListener('click', () => {
+    runTtsHealthCheck({ silent: false });
+  });
+}
+
+if (btnOpenTtsDownload) {
+  btnOpenTtsDownload.addEventListener('click', async () => {
+    try {
+      await invoke('open_tts_bridge_download_page');
+    } catch (err) {
+      console.error('Failed to open TTS bridge download page:', err);
+      showStatus('ダウンロードページを開けませんでした', 'error');
+    }
+  });
+}
+
+if (toggleTtsEnabled) {
+  toggleTtsEnabled.addEventListener('change', () => {
+    if (toggleTtsEnabled.checked) {
+      runTtsHealthCheck({ silent: true });
+    } else if (lastTtsHealthResult && lastTtsHealthResult.state === 'ready') {
+      renderTtsHealthResult(lastTtsHealthResult, true);
     }
   });
 }

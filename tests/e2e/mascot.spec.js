@@ -98,6 +98,19 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               };
               return window.__MOCK_MCP_STATUS__;
             }
+            if (cmd === 'check_tts_bridge_health') {
+              if (window.__MOCK_TTS_HEALTH__) return window.__MOCK_TTS_HEALTH__;
+              return {
+                state: 'ready',
+                http_status: 200,
+                backend: 'voicevox',
+                backend_ready: true,
+                irodori_loaded: null,
+                backend_error: null,
+                version: '0.2.0',
+                message: '稼働中 (backend: voicevox)',
+              };
+            }
             if (cmd === 'check_stt_bridge_health') {
               if (window.__MOCK_STT_HEALTH__) return window.__MOCK_STT_HEALTH__;
               return {
@@ -510,7 +523,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(saveUpdateNotifyCall.args).toEqual({ enabled: false });
   });
 
-  test('Issue #72: 設定画面で外部 TTS ブリッジ設定を変更・保存およびテスト再生できること', async ({ page }) => {
+  test('Issue #72, #88: 設定画面で外部 TTS ブリッジ導入導線・状態検出・設定保存・テスト再生が機能すること', async ({ page }) => {
     await page.addInitScript(() => {
       window.__ORIG_TAURI_INVOKE_WRAP__ = true;
     });
@@ -518,16 +531,68 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.goto('/settings.html');
 
     await expect(page.locator('#tab-timers')).toBeVisible();
+    await expect(page.locator('#tts-bridge-card')).toBeVisible();
+    // Issue #88: 設定画面オープン時に自動検出が走り、稼働中でもトグルは自動で ON にしない
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('稼働中');
     const ttsToggle = page.locator('#toggle-tts-enabled');
     const ttsToggleSwitch = page.locator('label.toggle-switch:has(#toggle-tts-enabled)');
+    await expect(ttsToggle).not.toBeChecked();
+    await expect(page.locator('#tts-bridge-guide-box')).toBeVisible();
+    await expect(page.locator('#tts-bridge-guide-text')).toContainText('稼働中です');
+    await expect(page.locator('#tts-install-guide')).toBeHidden();
+
+    // 詳細設定を開いて URL・タイムアウト・接続テストを確認
+    await page.locator('#tts-advanced-details > summary').click();
     const ttsUrlInput = page.locator('#input-tts-endpoint-url');
     const ttsTimeoutInput = page.locator('#input-tts-timeout');
     const ttsVolumeInput = page.locator('#input-tts-volume');
 
-    await expect(ttsToggle).not.toBeChecked();
     await expect(ttsUrlInput).toHaveValue('http://127.0.0.1:8080/tts');
     await expect(ttsTimeoutInput).toHaveValue('30');
     await expect(ttsVolumeInput).toHaveValue('80');
+
+    // 未検出時の案内＋折りたたみ STEP 1〜4 ＆ ダウンロードページ起動
+    await page.evaluate(() => {
+      window.__MOCK_TTS_HEALTH__ = {
+        state: 'offline',
+        http_status: 0,
+        message: '未検出（LocalTTSBridge が応答していません）',
+      };
+    });
+    await page.locator('#btn-test-tts-health').click();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('未検出');
+    await expect(page.locator('#tts-install-guide')).toBeVisible();
+    await page.locator('#tts-install-details > summary').click();
+    await expect(page.locator('#tts-install-guide')).toContainText('LocalTTSBridge-Setup.exe');
+    await expect(page.locator('#tts-install-guide')).toContainText('VOICEVOX');
+    await page.locator('#btn-open-tts-download').click();
+    const openTtsDownloadCall = await page.evaluate(() => {
+      return window.__TAURI_INVOKED__.find((c) => c.cmd === 'open_tts_bridge_download_page');
+    });
+    expect(openTtsDownloadCall).toBeTruthy();
+
+    // エンジン未準備（backend_ready: false）表示
+    await page.evaluate(() => {
+      window.__MOCK_TTS_HEALTH__ = {
+        state: 'engine_not_ready',
+        http_status: 200,
+        backend: 'voicevox',
+        backend_ready: false,
+        backend_error: 'VOICEVOX not running',
+        message: 'エンジン未準備（VOICEVOX not running）。LocalTTSBridge のトレイメニューから導入ウィザード／エンジン設定を確認してください',
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('エンジン未準備');
+    await expect(page.locator('#tts-bridge-guide-box')).toBeVisible();
+    await expect(page.locator('#tts-install-guide')).toBeHidden();
+
+    // 稼働中へ復帰
+    await page.evaluate(() => {
+      window.__MOCK_TTS_HEALTH__ = null;
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('稼働中');
 
     await ttsToggleSwitch.click();
     await expect(ttsToggle).toBeChecked();

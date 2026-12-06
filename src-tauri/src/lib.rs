@@ -3764,10 +3764,17 @@ async fn open_release_page(app: AppHandle) -> Result<(), String> {
 }
 
 const STT_BRIDGE_DOWNLOAD_URL: &str = "https://mowthow-works.com/local-stt-bridge/";
+const TTS_BRIDGE_DOWNLOAD_URL: &str = "https://mowthow-works.com/local-tts-bridge/";
 
 #[tauri::command]
 async fn open_stt_bridge_download_page(app: AppHandle) -> Result<(), String> {
     spawn_open_external_url(&app, "open_stt_bridge_download_page", STT_BRIDGE_DOWNLOAD_URL);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_tts_bridge_download_page(app: AppHandle) -> Result<(), String> {
+    spawn_open_external_url(&app, "open_tts_bridge_download_page", TTS_BRIDGE_DOWNLOAD_URL);
     Ok(())
 }
 
@@ -3891,6 +3898,233 @@ fn fetch_tts_audio_bytes(endpoint_url: &str, text: &str, timeout_sec: u64) -> Re
     }
 
     Ok(output.stdout)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TtsHealthResponse {
+    pub state: String, // "ready" | "starting" | "engine_not_ready" | "offline" | "error"
+    pub http_status: u16,
+    pub backend: Option<String>,
+    pub backend_ready: Option<bool>,
+    pub irodori_loaded: Option<bool>,
+    pub backend_error: Option<String>,
+    pub version: Option<String>,
+    pub message: String,
+}
+
+fn normalize_tts_base_url(raw: &str) -> Result<String, String> {
+    let valid = validate_tts_endpoint_url(raw)?;
+    let mut base = valid.trim_end_matches('/').to_string();
+    for suffix in ["/tts", "/health"] {
+        if base.ends_with(suffix) {
+            base = base[..base.len() - suffix.len()]
+                .trim_end_matches('/')
+                .to_string();
+        }
+    }
+    Ok(base)
+}
+
+fn parse_tts_health_response(http_code: u16, body: &str) -> TtsHealthResponse {
+    let parsed_json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let backend = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("backend"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let backend_ready = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("backend_ready"))
+        .and_then(|v| v.as_bool());
+    let irodori_loaded = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("irodori_loaded"))
+        .and_then(|v| v.as_bool());
+    let backend_error = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("backend_error"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let version = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if http_code == 200 {
+        let status_ok = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("ready"))
+            .unwrap_or(false);
+        if !status_ok {
+            return TtsHealthResponse {
+                state: "error".to_string(),
+                http_status: 200,
+                backend,
+                backend_ready,
+                irodori_loaded,
+                backend_error,
+                version,
+                message: "別サービスが応答しています（LocalTTSBridge の応答形式ではありません）"
+                    .to_string(),
+            };
+        }
+
+        if backend_ready == Some(false) {
+            let reason = backend_error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("音声エンジンが未起動または未導入です");
+            let message = format!(
+                "エンジン未準備（{}）。LocalTTSBridge のトレイメニューから導入ウィザード／エンジン設定を確認してください",
+                reason
+            );
+            return TtsHealthResponse {
+                state: "engine_not_ready".to_string(),
+                http_status: 200,
+                backend,
+                backend_ready,
+                irodori_loaded,
+                backend_error,
+                version,
+                message,
+            };
+        }
+
+        if backend.as_deref() == Some("irodori") && irodori_loaded == Some(false) {
+            return TtsHealthResponse {
+                state: "starting".to_string(),
+                http_status: 200,
+                backend,
+                backend_ready,
+                irodori_loaded,
+                backend_error,
+                version,
+                message: "準備中（Irodori-TTS モデルを読み込み中です。しばらくしてから再検出してください）"
+                    .to_string(),
+            };
+        }
+
+        let detail = match (&backend, backend_ready) {
+            (Some(b), Some(true)) => format!("稼働中 (backend: {})", b),
+            (Some(b), None) => format!(
+                "ブリッジ検出 (backend: {} / 外部接続状態はテスト再生で確認してください)",
+                b
+            ),
+            (None, Some(true)) => "稼働中".to_string(),
+            (None, None) => "ブリッジ検出（テスト再生で音声を確認してください）".to_string(),
+            _ => "稼働中".to_string(),
+        };
+        return TtsHealthResponse {
+            state: "ready".to_string(),
+            http_status: 200,
+            backend,
+            backend_ready,
+            irodori_loaded,
+            backend_error,
+            version,
+            message: detail,
+        };
+    }
+
+    if http_code == 0 {
+        return TtsHealthResponse {
+            state: "offline".to_string(),
+            http_status: 0,
+            backend: None,
+            backend_ready: None,
+            irodori_loaded: None,
+            backend_error: None,
+            version: None,
+            message: "未検出（LocalTTSBridge が応答していません）".to_string(),
+        };
+    }
+
+    TtsHealthResponse {
+        state: "error".to_string(),
+        http_status: http_code,
+        backend,
+        backend_ready,
+        irodori_loaded,
+        backend_error,
+        version,
+        message: format!(
+            "TTS ブリッジから異常な応答が返りました（HTTP {}）",
+            http_code
+        ),
+    }
+}
+
+fn fetch_tts_health(base_url: &str, timeout_sec: u64) -> TtsHealthResponse {
+    let health_url = format!("{}/health", base_url);
+    let max_t = timeout_sec.min(10).max(3).to_string();
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        max_t,
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        health_url,
+    ];
+    let child = match spawn_curl_with_no_window(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            return TtsHealthResponse {
+                state: "error".to_string(),
+                http_status: 0,
+                backend: None,
+                backend_ready: None,
+                irodori_loaded: None,
+                backend_error: None,
+                version: None,
+                message: e,
+            };
+        }
+    };
+    match child.wait_with_output() {
+        Ok(output) => {
+            let (body, code) = split_curl_body_and_code(&output.stdout);
+            if code == 0 {
+                return TtsHealthResponse {
+                    state: "offline".to_string(),
+                    http_status: 0,
+                    backend: None,
+                    backend_ready: None,
+                    irodori_loaded: None,
+                    backend_error: None,
+                    version: None,
+                    message: "未検出（LocalTTSBridge が応答していません）".to_string(),
+                };
+            }
+            parse_tts_health_response(code, &body)
+        }
+        Err(e) => TtsHealthResponse {
+            state: "error".to_string(),
+            http_status: 0,
+            backend: None,
+            backend_ready: None,
+            irodori_loaded: None,
+            backend_error: None,
+            version: None,
+            message: format!("接続確認に失敗しました: {}", e),
+        },
+    }
+}
+
+#[tauri::command]
+async fn check_tts_bridge_health(
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<TtsHealthResponse, String> {
+    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    let timeout = clamp_tts_timeout_sec(timeout_sec);
+    tokio::task::spawn_blocking(move || fetch_tts_health(&base_url, timeout))
+        .await
+        .map_err(|e| format!("TTS health task failed: {}", e))
 }
 
 #[tauri::command]
@@ -4844,7 +5078,9 @@ pub fn run() {
             regenerate_mcp_token,
             check_stt_bridge_health,
             transcribe_stt_audio,
-            open_stt_bridge_download_page
+            open_stt_bridge_download_page,
+            check_tts_bridge_health,
+            open_tts_bridge_download_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -5533,6 +5769,62 @@ mod tests {
         assert!(validate_tts_endpoint_url("file:///C:/test.mp3").is_err());
         assert!(validate_tts_endpoint_url("ftp://127.0.0.1/tts").is_err());
         assert!(validate_tts_endpoint_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn test_tts_base_url_and_health_response_parsers() {
+        assert_eq!(
+            normalize_tts_base_url("http://127.0.0.1:8080/tts").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_tts_base_url("http://127.0.0.1:8080/health/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_tts_base_url("https://tts.local:9000/").unwrap(),
+            "https://tts.local:9000"
+        );
+
+        // VOICEVOX 稼働中
+        let h_ok = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"voicevox","backend_ready":true}"#,
+        );
+        assert_eq!(h_ok.state, "ready");
+        assert_eq!(h_ok.backend.as_deref(), Some("voicevox"));
+        assert!(h_ok.message.contains("稼働中"));
+
+        // エンジン未準備
+        let h_not_ready = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"voicevox","backend_ready":false,"backend_error":"VOICEVOX not running"}"#,
+        );
+        assert_eq!(h_not_ready.state, "engine_not_ready");
+        assert!(h_not_ready.message.contains("VOICEVOX not running"));
+
+        // Irodori モデルロード中
+        let h_irodori_loading = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"irodori","backend_ready":true,"irodori_loaded":false}"#,
+        );
+        assert_eq!(h_irodori_loading.state, "starting");
+        assert!(h_irodori_loading.message.contains("Irodori-TTS"));
+
+        // openai_compat（backend_ready 省略）
+        let h_openai = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"openai_compat"}"#,
+        );
+        assert_eq!(h_openai.state, "ready");
+        assert!(h_openai.message.contains("ブリッジ検出"));
+
+        // 未検出 & 別サービス
+        assert_eq!(parse_tts_health_response(0, "").state, "offline");
+        assert_eq!(
+            parse_tts_health_response(200, r#"{"hello":"world"}"#).state,
+            "error"
+        );
     }
 
     #[test]
