@@ -140,8 +140,13 @@ const soundVolumeDisplay = document.getElementById('sound-volume-display');
 const btnTestSound = document.getElementById('btn-test-sound');
 const toggleTtsEnabled = document.getElementById('toggle-tts-enabled');
 const inputTtsEndpointUrl = document.getElementById('input-tts-endpoint-url');
+const inputTtsVoice = document.getElementById('input-tts-voice');
+const inputTtsCaption = document.getElementById('input-tts-caption');
+const inputTtsSpeaker = document.getElementById('input-tts-speaker');
 const inputTtsTimeout = document.getElementById('input-tts-timeout');
 const inputTtsVolume = document.getElementById('input-tts-volume');
+const toggleTtsCoordination = document.getElementById('toggle-tts-coordination');
+const toggleMonologueCooldown = document.getElementById('toggle-monologue-cooldown');
 const ttsVolumeDisplay = document.getElementById('tts-volume-display');
 const btnTestTts = document.getElementById('btn-test-tts');
 const btnRedetectTtsBridge = document.getElementById('btn-redetect-tts-bridge');
@@ -180,6 +185,8 @@ const mcpConfigSnippetEl = document.getElementById('mcp-config-snippet');
 const mcpStatusBadgeEl = document.getElementById('mcp-status-badge');
 const mcpEndpointDisplayEl = document.getElementById('mcp-endpoint-display');
 const mcpErrorDisplayEl = document.getElementById('mcp-error-display');
+const btnForceResumeChallenge = document.getElementById('btn-force-resume-challenge');
+const challengeGateStatusText = document.getElementById('challenge-gate-status-text');
 
 const scaleRadios = document.querySelectorAll('input[name="mascot-scale"]');
 
@@ -479,10 +486,33 @@ async function loadConfigs() {
     const ttsCfg = currentSetting.tts || {};
     if (toggleTtsEnabled) toggleTtsEnabled.checked = ttsCfg.enabled === true;
     if (inputTtsEndpointUrl) inputTtsEndpointUrl.value = ttsCfg.endpoint_url || 'http://127.0.0.1:8080/tts';
+    if (inputTtsVoice) inputTtsVoice.value = typeof ttsCfg.voice === 'string' ? ttsCfg.voice : '';
+    if (inputTtsCaption) inputTtsCaption.value = typeof ttsCfg.caption === 'string' ? ttsCfg.caption : '';
+    if (inputTtsSpeaker) {
+      inputTtsSpeaker.value =
+        ttsCfg.speaker !== null && ttsCfg.speaker !== undefined && ttsCfg.speaker !== ''
+          ? String(ttsCfg.speaker)
+          : '';
+    }
     if (inputTtsTimeout) inputTtsTimeout.value = ttsCfg.timeout_sec ?? 30;
     const ttsVol = ttsCfg.volume ?? 80;
     if (inputTtsVolume) inputTtsVolume.value = ttsVol;
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
+    if (toggleTtsCoordination) toggleTtsCoordination.checked = ttsCfg.coordination_enabled !== false;
+    if (toggleMonologueCooldown) toggleMonologueCooldown.checked = currentSetting.monologue_cooldown_enabled !== false;
+
+    // プロバイダ capability に基づく設定カードの表示切替 (Stage 2)
+    try {
+      const pInfo = await invoke('get_provider_info');
+      if (pInfo && pInfo.capabilities) {
+        document.querySelectorAll('[data-capability]').forEach((el) => {
+          const capKey = el.getAttribute('data-capability');
+          if (capKey && Object.prototype.hasOwnProperty.call(pInfo.capabilities, capKey)) {
+            el.style.display = pInfo.capabilities[capKey] ? '' : 'none';
+          }
+        });
+      }
+    } catch (_) {}
     // 設定画面を開いたときに自動検出を実行（常時ポーリングはしない）
     runTtsHealthCheck({ silent: true });
 
@@ -733,10 +763,20 @@ if (btnTestTts) {
     const origText = btnTestTts.textContent;
     btnTestTts.textContent = '生成中...';
     try {
+      const rawVoice = inputTtsVoice ? inputTtsVoice.value.trim() : '';
+      const rawCaption = inputTtsCaption ? inputTtsCaption.value.trim() : '';
+      const rawSpeakerStr = inputTtsSpeaker ? inputTtsSpeaker.value.trim() : '';
+      const parsedSpeaker = rawSpeakerStr !== '' && Number.isInteger(Number(rawSpeakerStr))
+        ? Number(rawSpeakerStr)
+        : null;
       const dataUrl = await invoke('synthesize_tts_audio', {
         text: 'こんにちは！デスクトップマスコットからの音声テストです。',
         endpointUrl,
         timeoutSec,
+        voice: rawVoice || null,
+        caption: rawCaption || null,
+        speaker: parsedSpeaker,
+        priority: 'reply',
       });
       if (typeof dataUrl === 'string' && dataUrl.startsWith('data:audio/') && typeof Audio !== 'undefined') {
         const audio = new Audio(dataUrl);
@@ -2395,8 +2435,13 @@ btnResetDefaults.addEventListener('click', () => {
   if (soundVolumeDisplay) soundVolumeDisplay.textContent = '30%';
   if (toggleTtsEnabled) toggleTtsEnabled.checked = false;
   if (inputTtsEndpointUrl) inputTtsEndpointUrl.value = 'http://127.0.0.1:8080/tts';
+  if (inputTtsVoice) inputTtsVoice.value = '';
+  if (inputTtsCaption) inputTtsCaption.value = '';
+  if (inputTtsSpeaker) inputTtsSpeaker.value = '';
   if (inputTtsTimeout) inputTtsTimeout.value = 30;
   if (inputTtsVolume) inputTtsVolume.value = 80;
+  if (toggleTtsCoordination) toggleTtsCoordination.checked = true;
+  if (toggleMonologueCooldown) toggleMonologueCooldown.checked = true;
   if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = '80%';
   if (toggleSttEnabled) toggleSttEnabled.checked = false;
   if (toggleSttAutoSend) toggleSttAutoSend.checked = false;
@@ -2563,11 +2608,20 @@ btnSave.addEventListener('click', async () => {
     currentSetting.touch_reaction_duration_sec = parseInt(inputTouchDuration.value, 10) || 8;
     currentSetting.sound_enabled = toggleSoundEnabled ? toggleSoundEnabled.checked : true;
     currentSetting.sound_volume = inputSoundVolume ? parseInt(inputSoundVolume.value, 10) : 30;
+    const rawTtsSpeaker = inputTtsSpeaker ? inputTtsSpeaker.value.trim() : '';
+    const parsedTtsSpeaker = rawTtsSpeaker !== '' && Number.isInteger(Number(rawTtsSpeaker))
+      ? Number(rawTtsSpeaker)
+      : null;
+    currentSetting.monologue_cooldown_enabled = toggleMonologueCooldown ? toggleMonologueCooldown.checked : true;
     currentSetting.tts = {
       enabled: toggleTtsEnabled ? toggleTtsEnabled.checked : false,
       endpoint_url: (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts',
       volume: Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))),
-      timeout_sec: Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30))
+      timeout_sec: Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30)),
+      voice: inputTtsVoice ? inputTtsVoice.value.trim() : '',
+      caption: inputTtsCaption ? inputTtsCaption.value.trim() : '',
+      speaker: parsedTtsSpeaker,
+      coordination_enabled: toggleTtsCoordination ? toggleTtsCoordination.checked : true
     };
     currentSetting.stt = {
       enabled: toggleSttEnabled ? toggleSttEnabled.checked : false,
@@ -2756,12 +2810,43 @@ if (btnCopyMcpSnippet) {
   });
 }
 
+async function refreshChallengeGateStatus() {
+  if (!challengeGateStatusText) return;
+  try {
+    const st = await invoke('get_challenge_status');
+    if (st && st.blocked) {
+      challengeGateStatusText.textContent = `⚠️ 現在停止中（種別: ${st.kind || 'unknown'} / 理由: ${st.reason || '確認画面検知'}）。セッション画面で確認完了後、トレイの「確認完了・連携を再開」を優先してください。誤検知で復帰できない場合のみ右のボタンで強制解除できます。`;
+    } else {
+      challengeGateStatusText.textContent = '通常状態（停止中ではありません）。通常はトレイの「確認完了・連携を再開」をご利用ください。UI変更等による誤検知で解除できない場合のみ緊急復帰を使用してください。';
+    }
+  } catch (_) {}
+}
+
+if (btnForceResumeChallenge) {
+  btnForceResumeChallenge.addEventListener('click', async () => {
+    const confirmed = window.confirm(
+      '⚠️ 確認画面検知（ChallengeGate）の停止状態を強制解除しますか？\n\n' +
+      'CAPTCHA や本人確認画面が表示されたまま強制解除すると、アカウント保護上のリスクがあります。\n' +
+      'セッション画面が正常に使えること（または誤検知であること）を確認したうえでのみ実行してください。'
+    );
+    if (!confirmed) return;
+    try {
+      const res = await invoke('force_resume_after_challenge');
+      showStatus(res?.message || '確認画面停止を強制解除しました', 'success');
+      await refreshChallengeGateStatus();
+    } catch (err) {
+      showStatus(`強制解除エラー: ${err}`, 'error');
+    }
+  });
+}
+
 // 初期ロード
 document.addEventListener('DOMContentLoaded', () => {
   loadConfigs();
   loadLipsyncSourceVideos();
   refreshLipsyncStatus();
   loadPartCutoutBaseImage();
+  refreshChallengeGateStatus();
 
   // クイック入力バーなど外部からの録音方式変更を即座に同期 (Issue #84)
   if (window.__TAURI__?.event?.listen) {

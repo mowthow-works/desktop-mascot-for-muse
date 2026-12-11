@@ -13,7 +13,10 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_autostart::ManagerExt;
 use base64::prelude::*;
 
+mod ipc_sync;
 mod mcp_server;
+mod provider;
+mod safety;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
 const EMBEDDED_QUOTES_JSON: &str = include_str!("../assets/avatars/plugin/quotes.json");
@@ -135,11 +138,57 @@ pub fn append_recovery_log_to_path(log_path: &std::path::Path, event: &str, deta
     }
 }
 
-fn append_recovery_log(app: &AppHandle, event: &str, detail: &str) {
-    if let Ok(data_dir) = app.path().app_local_data_dir() {
-        let log_path = data_dir.join("session_recovery.log");
+pub(crate) fn append_recovery_log(app: &AppHandle, event: &str, detail: &str) {
+    if let Some(log_path) = provider::resolve_provider_log_path(app) {
         append_recovery_log_to_path(&log_path, event, detail);
     }
+}
+
+/// ブリッジの detect_challenge / check_health.challenge 応答を評価し、
+/// 検知時は ChallengeGate を停止状態へ遷移させて全進行中 MCP ジョブを終了・ログ記録・UI 通知する。
+pub(crate) fn evaluate_challenge_from_bridge_value(
+    app: &AppHandle,
+    val: &serde_json::Value,
+) -> bool {
+    let detected = val
+        .get("detected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !detected {
+        return false;
+    }
+    let kind = val
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bot_check");
+    let reason = val
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("確認画面（CAPTCHA / 本人確認等）を検知しました");
+    let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let matched_selector = val
+        .get("matched_selector")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let (changed, state) = safety::trip_challenge_gate(kind, reason, url, matched_selector);
+    let mcp_err = state.format_mcp_error();
+    mcp_server::fail_all_pending_jobs_for_challenge(&mcp_err);
+
+    if changed {
+        append_recovery_log(
+            app,
+            "challenge_detected",
+            &format!(
+                "kind={}, selector={}, url={}, reason={}",
+                state.kind, state.matched_selector, state.url, state.reason
+            ),
+        );
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.emit("challenge-state-changed", &state);
+        }
+    }
+    true
 }
 
 fn doc_title_store() -> &'static Mutex<String> {
@@ -168,8 +217,6 @@ async fn acquire_bridge_lock() -> BridgeLockGuard {
 }
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
-const SESSION_URL: &str = "https://muse.ai/?__pwa=1";
-const BROWSER_URL: &str = "https://muse.ai";
 const RELEASES_ATOM_URL: &str = "https://github.com/mowthow-works/desktop-mascot-for-muse/releases.atom";
 const RELEASE_DISTRIBUTION_URL: &str = "https://mowthow-works.com/desktop-mascot-for-muse/";
 const UPDATE_CHECK_INTERVAL_SEC: i64 = 6 * 3600;
@@ -182,7 +229,7 @@ const SMALL_HEIGHT: f64 = 580.0;
 const LARGE_WIDTH: f64 = 1024.0;
 const LARGE_HEIGHT: f64 = 768.0;
 
-static SESSION_BRIDGE_JS: &str = include_str!("session_bridge.js");
+// ブリッジスクリプトは provider::combined_bridge_script() (bridge_core.js + adapters/<provider>_adapter.js) を使用する
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ChatMessage {
@@ -478,19 +525,13 @@ pub struct SessionStatus {
 }
 
 fn get_config_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("Path error: {}", e))?;
+    let dir = provider::resolve_provider_data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("Create dir error: {}", e))?;
     Ok(dir.join("gadget_config.json"))
 }
 
 fn get_avatar_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("Path error: {}", e))?;
+    let dir = provider::resolve_provider_data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("Create dir error: {}", e))?;
     Ok(dir.join("avatar_cache.txt"))
 }
@@ -644,22 +685,8 @@ fn has_usage_limit_changed(prev: Option<&UsageLimitInfo>, next: &UsageLimitInfo)
     }
 }
 
-fn is_domain_or_sub(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{}", domain))
-}
-
 fn is_session_allowed_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    is_domain_or_sub(&h, "muse.ai")
-        || is_domain_or_sub(&h, "meta.com")
-        || is_domain_or_sub(&h, "facebook.com")
-        || is_domain_or_sub(&h, "instagram.com")
-        || is_domain_or_sub(&h, "messenger.com")
-        || is_domain_or_sub(&h, "fbcdn.net")
-        || h == "accounts.google.com"
-        || h == "appleid.apple.com"
-        || h == "login.microsoftonline.com"
-        || h == "login.live.com"
+    provider::is_allowed_host_for_spec(provider::current_provider(), host)
 }
 
 fn should_open_session_url_externally(url: &tauri::Url) -> bool {
@@ -855,7 +882,8 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
         return Ok(win);
     }
 
-    let url = SESSION_URL
+    let url = provider::current_provider()
+        .default_session_url
         .parse::<tauri::Url>()
         .map_err(|e| format!("URL parse error: {}", e))?;
 
@@ -866,8 +894,9 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
     let app_for_new_window = app.clone();
     let app_for_title = app.clone();
 
+    let spec = provider::current_provider();
     let mut builder = WebviewWindowBuilder::new(app, "session", WebviewUrl::External(url))
-        .title("Muse AI - Session")
+        .title(spec.session_window_title)
         .inner_size(init_w, init_h)
         .visible(false)
         // WebView2 標準の HTML5 ドラッグ＆ドロップ（チャット入力欄への画像ドロップ等）を有効化するため
@@ -898,7 +927,10 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
             tauri::webview::NewWindowResponse::Allow
         })
         .on_document_title_changed(move |_win, title| {
-            if let Some(raw_url) = title.strip_prefix("__MUSE_OPEN_URL__:") {
+            if let Some(raw_url) = title
+                .strip_prefix("__MASCOT_OPEN_URL__:")
+                .or_else(|| title.strip_prefix("__MUSE_OPEN_URL__:"))
+            {
                 if let Ok(parsed) = tauri::Url::parse(raw_url) {
                     if should_open_session_url_externally(&parsed) {
                         spawn_open_external_url(
@@ -915,8 +947,8 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
             }
         });
 
-    // アプリ専用データディレクトリで Cookie / ログインセッションを永続化
-    if let Ok(data_dir) = app.path().app_local_data_dir() {
+    // プロバイダ専用データディレクトリ配下の webview2_session で Cookie / ログインセッションを永続化（v1.5.0 完全互換）
+    if let Ok(data_dir) = provider::resolve_provider_data_dir(app) {
         let session_data_dir = data_dir.join("webview2_session");
         builder = builder.data_directory(session_data_dir);
     }
@@ -929,8 +961,8 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
     // Google OAuth 対策の最新 Chrome / Edge User-Agent
     builder = builder.user_agent(USER_AGENT);
 
-    // ページロード毎に session_bridge.js を初期化スクリプトとして注入
-    builder = builder.initialization_script(SESSION_BRIDGE_JS);
+    // ページロード毎に bridge_core.js + プロバイダ固有アダプタを初期化スクリプトとして注入
+    builder = builder.initialization_script(provider::combined_bridge_script());
 
     let window = builder
         .build()
@@ -1011,7 +1043,7 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                         if !s.is_visible().unwrap_or(false) || s.is_minimized().unwrap_or(false) {
                             return;
                         }
-                        let _ = s.eval("window.__MUSE_SESSION_VISIBLE__ = true;");
+                        let _ = s.eval("window.__MASCOT_SESSION_VISIBLE__ = true; window.__MUSE_SESSION_VISIBLE__ = true;");
                     }
                     if let Some(main_win) = h.get_webview_window("main") {
                         let _ = main_win.emit("clear-unread", ());
@@ -1079,10 +1111,10 @@ pub(crate) async fn run_bridge_action(
 ) -> Result<serde_json::Value, String> {
     let _lock = acquire_bridge_lock().await;
 
-    // ブリッジスクリプトが未ロードなら念のため注入
+    // ブリッジスクリプト（コア＋アダプタ）が未ロードなら念のため注入
     let ensure_js = format!(
-        "if (!window.__MUSE_BRIDGE__) {{ {} }}",
-        SESSION_BRIDGE_JS
+        "if (!window.__MASCOT_BRIDGE__ || !window.__MASCOT_ADAPTER__) {{ {} }}",
+        provider::combined_bridge_script()
     );
     let _ = session.eval(&ensure_js);
 
@@ -1096,7 +1128,7 @@ pub(crate) async fn run_bridge_action(
     );
 
     let exec_js = format!(
-        "window.__MUSE_BRIDGE__.executeAction('{}', {}, '{}');",
+        "window.__MASCOT_BRIDGE__.executeAction('{}', {}, '{}');",
         action,
         args.to_string(),
         nonce
@@ -1110,8 +1142,8 @@ pub(crate) async fn run_bridge_action(
     let interval = Duration::from_millis(25);
     let start = Instant::now();
 
-    let res_prefix = format!("__MUSE_RES__:{}:", nonce);
-    let ready_prefix = format!("__MUSE_CHUNK_READY__:{}:", nonce);
+    let res_prefix = format!("__MASCOT_RES__:{}:", nonce);
+    let ready_prefix = format!("__MASCOT_CHUNK_READY__:{}:", nonce);
 
     while start.elapsed() < timeout {
         tokio::time::sleep(interval).await;
@@ -1122,7 +1154,7 @@ pub(crate) async fn run_bridge_action(
                     .map_err(|e| format!("Decode error: {}", e))?;
                 let val: serde_json::Value = serde_json::from_str(&decoded)
                     .map_err(|e| format!("JSON parse error: {}", e))?;
-                let _ = session.eval(&format!("window.__MUSE_BRIDGE__.cleanup('{}');", nonce));
+                let _ = session.eval(&format!("window.__MASCOT_BRIDGE__.cleanup('{}');", nonce));
                 return parse_bridge_payload(val);
             }
 
@@ -1135,12 +1167,12 @@ pub(crate) async fn run_bridge_action(
                 let mut full_encoded = String::new();
 
                 for idx in 0..total_chunks {
-                    let req_js = format!("window.__MUSE_BRIDGE__.serveChunk('{}', {});", nonce, idx);
+                    let req_js = format!("window.__MASCOT_BRIDGE__.serveChunk('{}', {});", nonce, idx);
                     session
                         .eval(&req_js)
                         .map_err(|e| format!("Eval chunk request failed: {}", e))?;
 
-                    let chunk_prefix = format!("__MUSE_CHUNK__:{}:{}:", nonce, idx);
+                    let chunk_prefix = format!("__MASCOT_CHUNK__:{}:{}:", nonce, idx);
                     let chunk_start = Instant::now();
                     let mut got_chunk = false;
 
@@ -1171,7 +1203,7 @@ pub(crate) async fn run_bridge_action(
                     .map_err(|e| format!("Full decode error: {}", e))?;
                 let val: serde_json::Value = serde_json::from_str(&decoded)
                     .map_err(|e| format!("Full JSON parse error: {}", e))?;
-                let _ = session.eval(&format!("window.__MUSE_BRIDGE__.cleanup('{}');", nonce));
+                let _ = session.eval(&format!("window.__MASCOT_BRIDGE__.cleanup('{}');", nonce));
                 return parse_bridge_payload(val);
             }
         }
@@ -1187,37 +1219,16 @@ pub(crate) async fn run_bridge_action(
 // Tauri コマンド群
 // ==========================================
 
-fn is_portable_mode() -> bool {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            if exe_dir.join("portable").exists()
-                || exe_dir.join("portable.txt").exists()
-                || exe_dir.join(".portable").exists()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
+// ポータブル判定は provider::resolve_portable_data_dir へ統合済み
 
 fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
-    // 1. ポータブルモード指定時 (exeと同階層に portable マーカーが存在する場合)
-    if is_portable_mode() {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                return exe_dir.join("avatars");
-            }
-        }
+    // プロバイダ統一データディレクトリ配下の avatars（通常モードは既存 %LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars、
+    // ポータブルモードは provider::resolve_provider_data_dir の優先ルールに従う）
+    if let Ok(data_dir) = provider::resolve_provider_data_dir(app) {
+        return data_dir.join("avatars");
     }
 
-    // 2. 通常動作: OS ユーザー永続データ領域 (%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars)
-    //    インストーラによるアンインストール・アップデートでも永続保持される
-    if let Ok(local_dir) = app.path().app_local_data_dir() {
-        return local_dir.join("avatars");
-    }
-
-    // 3. 開発環境フォールバック: src-tauri/assets/avatars
+    // 開発環境フォールバック: src-tauri/assets/avatars
     let manifest_avatars = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("assets")
         .join("avatars");
@@ -1514,8 +1525,19 @@ async fn send_live_quotes_wake(
     text: String,
     chat_url: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    if safety::is_challenge_blocked() {
+        return Err(safety::challenge_gate_status().format_mcp_error());
+    }
     if mcp_server::has_pending_job() {
         return Err("MCP job is pending; live quotes wake skipped".to_string());
+    }
+    if let Err(rej) = safety::check_and_record_send(safety::SendChannel::AutoWake) {
+        append_recovery_log(
+            &app,
+            "autowake_rate_limit_rejected",
+            &format!("retry_after_secs={}, reason={}", rej.retry_after_secs, rej.reason),
+        );
+        return Err(rej.reason);
     }
     let session = ensure_session_window(&app)?;
     if let Some(ref url_str) = chat_url {
@@ -1866,19 +1888,27 @@ async fn open_settings_window(app: AppHandle) -> Result<bool, String> {
         return Ok(true);
     }
 
-    let win = WebviewWindowBuilder::new(
+    let spec = provider::current_provider();
+    let mut builder = WebviewWindowBuilder::new(
         &app,
         "settings",
         WebviewUrl::App("settings.html".into()),
     )
-    .title("Desktop Mascot for Muse - 設定")
+    .title(spec.settings_window_title)
     .inner_size(640.0, 720.0)
     .min_inner_size(480.0, 540.0)
     .resizable(true)
     .visible(true)
-    .center()
-    .build()
-    .map_err(|e| format!("Failed to create settings window: {}", e))?;
+    .center();
+
+    // main ウィンドウと同一のプロバイダ専用 data_directory を明示指定（EBWebView 競合防止・環境オプション一致）
+    if let Ok(data_dir) = provider::resolve_provider_data_dir(&app) {
+        builder = builder.data_directory(data_dir);
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("Failed to create settings window: {}", e))?;
 
     let _ = win.set_icon(tauri::include_image!("icons/128x128.png"));
     let _ = win.set_focus();
@@ -2034,14 +2064,14 @@ async fn inspect_latest_message(app: AppHandle) -> Result<serde_json::Value, Str
     let res = run_bridge_action(&session, "inspect_latest", &serde_json::json!({}), 20000).await;
     match res {
         Ok(val) => {
-            if let Ok(dir) = app.path().app_local_data_dir() {
+            if let Ok(dir) = provider::resolve_provider_data_dir(&app) {
                 let dump_path = dir.join("latest_inspect.json");
                 let _ = fs::write(&dump_path, serde_json::to_string_pretty(&val).unwrap_or_default());
             }
             Ok(val)
         }
         Err(e) => {
-            if let Ok(dir) = app.path().app_local_data_dir() {
+            if let Ok(dir) = provider::resolve_provider_data_dir(&app) {
                 let dump_path = dir.join("latest_inspect_error.txt");
                 let _ = fs::write(&dump_path, format!("inspect_latest error: {}", e));
             }
@@ -2095,6 +2125,11 @@ async fn send_chat_message(
     app: AppHandle,
     text: String,
 ) -> Result<serde_json::Value, String> {
+    // チャレンジ停止中は送信を抑止し、セッション画面での本人対応を案内する（手動送信自体はレート制限対象外）
+    if safety::is_challenge_blocked() {
+        return Err("確認画面（CAPTCHA / 本人確認等）を検知しているため送信を停止しています。セッション画面で手動対応後、「確認完了・連携を再開」を実行してください。".to_string());
+    }
+    let _ = safety::check_and_record_send(safety::SendChannel::Manual);
     let session = ensure_session_window(&app)?;
     prepare_session_before_bridge_send(&app, &session).await;
     run_bridge_action(
@@ -2279,6 +2314,9 @@ async fn get_avatar_state(app: AppHandle) -> Result<serde_json::Value, String> {
 async fn check_bridge_health(app: AppHandle) -> Result<serde_json::Value, String> {
     let session = ensure_session_window(&app)?;
     let res = run_bridge_action(&session, "check_health", &serde_json::json!({}), 6000).await?;
+    if let Some(ch) = res.get("challenge") {
+        let _ = evaluate_challenge_from_bridge_value(&app, ch);
+    }
     if let Some(name) = res.get("avatar_name").and_then(|v| v.as_str()) {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
@@ -2291,6 +2329,140 @@ async fn check_bridge_health(app: AppHandle) -> Result<serde_json::Value, String
         }
     }
     Ok(res)
+}
+
+#[tauri::command]
+fn get_provider_info() -> provider::ProviderInfoPayload {
+    provider::current_provider_info()
+}
+
+#[tauri::command]
+fn get_challenge_status() -> safety::ChallengeState {
+    safety::challenge_gate_status()
+}
+
+/// セッション画面のチャレンジ検知のみを実行する（ChallengeGate 停止中でも停止対象外）。
+#[tauri::command]
+async fn detect_session_challenge(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    let res = run_bridge_action(&session, "detect_challenge", &serde_json::json!({}), 4000).await?;
+    let _ = evaluate_challenge_from_bridge_value(&app, &res);
+    Ok(res)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ChallengeResumeResult {
+    pub resumed: bool,
+    pub message: String,
+    pub state: safety::ChallengeState,
+}
+
+/// 利用者の明示的操作によるチャレンジ解除・連携再開。
+/// 1) detect_challenge がクリアされていること
+/// 2) セッションがログアウト状態になっていないこと（ログイン維持）
+/// の両方を確認できた場合のみ ChallengeGate を解除する。
+#[tauri::command]
+async fn resume_after_challenge(app: AppHandle) -> Result<ChallengeResumeResult, String> {
+    let session = ensure_session_window(&app)?;
+    let ch_val = run_bridge_action(&session, "detect_challenge", &serde_json::json!({}), 5000).await?;
+    if evaluate_challenge_from_bridge_value(&app, &ch_val) {
+        let st = safety::challenge_gate_status();
+        return Ok(ChallengeResumeResult {
+            resumed: false,
+            message: format!(
+                "まだ確認画面が解消されていません（{}）。セッション画面で対応完了後に再度お試しください。",
+                st.reason
+            ),
+            state: st,
+        });
+    }
+
+    // チャレンジ解消に加えて、セッションがログアウト状態になっていないかも確認する
+    if let Ok(health) = run_bridge_action(&session, "check_health", &serde_json::json!({}), 5000).await {
+        let session_state = health
+            .get("session_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ready");
+        let input_ok = health
+            .get("r3_input")
+            .and_then(|v| v.get("ok"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if session_state == "logged_out" || !input_ok {
+            let st = safety::challenge_gate_status();
+            append_recovery_log(
+                &app,
+                "challenge_resume_blocked_unauth",
+                &format!("session_state={}, input_ok={}", session_state, input_ok),
+            );
+            return Ok(ChallengeResumeResult {
+                resumed: false,
+                message: "確認画面は解消しましたが、ログイン状態（チャット入力欄）を確認できませんでした。セッション画面でログインを完了してから再度「確認完了・連携を再開」を押してください。".to_string(),
+                state: st,
+            });
+        }
+    }
+
+    let (_changed, cleared) = safety::clear_challenge_gate();
+    append_recovery_log(&app, "challenge_resumed", "user_confirmed_and_verified");
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("challenge-state-changed", &cleared);
+    }
+    Ok(ChallengeResumeResult {
+        resumed: true,
+        message: "確認完了を確認したため、自動連携を再開しました。".to_string(),
+        state: cleared,
+    })
+}
+
+/// 誤検知が恒常化した場合の緊急逃げ道：設定画面から利用者が警告確認のうえ手動で強制再開する。
+/// 自動リトライや MCP からは絶対に呼ばれない。
+#[tauri::command]
+async fn force_resume_after_challenge(app: AppHandle) -> Result<ChallengeResumeResult, String> {
+    let (_changed, cleared) = safety::clear_challenge_gate();
+    append_recovery_log(&app, "challenge_force_resumed", "user_manual_force_override");
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("challenge-state-changed", &cleared);
+    }
+    Ok(ChallengeResumeResult {
+        resumed: true,
+        message: "確認画面停止を強制解除しました。セッション画面が正常な状態かご確認ください。".to_string(),
+        state: cleared,
+    })
+}
+
+async fn verify_and_report_bridge_contract(app: &AppHandle, session: &WebviewWindow, context: &str) {
+    match run_bridge_action(session, "verify_contract", &serde_json::json!({}), 4000).await {
+        Ok(val) => {
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !ok {
+                let missing: Vec<String> = val
+                    .get("missing")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let detail = format!("context={}, missing={:?}", context, missing);
+                append_recovery_log(app, "bridge_contract_missing", &detail);
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.emit(
+                        "bridge-contract-warning",
+                        serde_json::json!({ "missing": missing, "context": context }),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            append_recovery_log(
+                app,
+                "bridge_contract_check_failed",
+                &format!("context={}, err={}", context, e),
+            );
+        }
+    }
 }
 
 #[tauri::command]
@@ -2693,7 +2865,9 @@ async fn restore_from_mascot(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 async fn open_in_browser(app: AppHandle) -> Result<(), String> {
-    let _ = app.opener().open_url(BROWSER_URL, None::<&str>);
+    let _ = app
+        .opener()
+        .open_url(provider::current_provider().browser_url, None::<&str>);
     Ok(())
 }
 
@@ -2787,7 +2961,7 @@ async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
         let _ = main_win.hide();
     }
 
-    let _ = session.eval("window.__MUSE_SESSION_VISIBLE__ = true;");
+    let _ = session.eval("window.__MASCOT_SESSION_VISIBLE__ = true; window.__MUSE_SESSION_VISIBLE__ = true;");
     // 表示直前に配置先モニタ基準でサイズ・位置を再適用（非表示中の異種DPI膨張対策）(Issue #78)
     if !session.is_maximized().unwrap_or(false) {
         let cfg = load_config_internal(&app);
@@ -2839,7 +3013,7 @@ async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
             });
         }
 
-        let _ = session.eval("window.__MUSE_SESSION_VISIBLE__ = false;");
+        let _ = session.eval("window.__MASCOT_SESSION_VISIBLE__ = false; window.__MUSE_SESSION_VISIBLE__ = false;");
         let _ = session.hide();
 
         // セッション非表示時はマスコットモードを表示（位置をリセットせず既存位置で復元）
@@ -2983,6 +3157,24 @@ async fn reload_session_internal(
 
     let session = ensure_session_window(&app)?;
     let before_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+
+    if !is_force && safety::is_challenge_blocked() {
+        append_recovery_log(
+            &app,
+            "reload_skipped",
+            &format!("reason={}, guard=challenge_blocked, url={}", reason_str, before_url),
+        );
+        return Ok(SessionReloadResult {
+            executed: false,
+            success: false,
+            reason: reason_str,
+            skipped_reason: Some("challenge_blocked".to_string()),
+            before_url: before_url.clone(),
+            after_url: before_url,
+            url_matched: true,
+            ready: false,
+        });
+    }
 
     if !is_force && mcp_server::has_pending_job() {
         append_recovery_log(
@@ -3180,6 +3372,7 @@ async fn reload_session_internal(
 
     if res.success {
         PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+        verify_and_report_bridge_contract(&app, &session, &format!("reload:{}", res.reason)).await;
     }
 
     Ok(res)
@@ -3839,14 +4032,75 @@ fn detect_audio_mime_type(bytes: &[u8]) -> &'static str {
     "audio/mpeg"
 }
 
-fn fetch_tts_audio_bytes(endpoint_url: &str, text: &str, timeout_sec: u64) -> Result<Vec<u8>, String> {
+#[derive(Debug, Clone, Default)]
+struct TtsRequestOptions {
+    voice: Option<String>,
+    caption: Option<String>,
+    speaker: Option<i64>,
+    priority: Option<String>,
+    max_wait_sec: Option<f64>,
+    client_id: Option<String>,
+}
+
+/// TTS リクエスト JSON ペイロードを構築する（未設定・空文字は省略してブリッジ既定使用、"none" はそのまま送信）。
+pub fn build_tts_request_json(
+    text: &str,
+    voice: Option<&str>,
+    caption: Option<&str>,
+    speaker: Option<i64>,
+    priority: Option<&str>,
+    max_wait_sec: Option<f64>,
+    client_id: Option<&str>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("text".to_string(), serde_json::Value::String(text.to_string()));
+    if let Some(v) = voice.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        map.insert("voice".to_string(), serde_json::Value::String(v.to_string()));
+    }
+    if let Some(c) = caption.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        map.insert("caption".to_string(), serde_json::Value::String(c.to_string()));
+    }
+    if let Some(sp) = speaker {
+        map.insert("speaker".to_string(), serde_json::Value::Number(sp.into()));
+    }
+    if let Some(p) = priority.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        map.insert("priority".to_string(), serde_json::Value::String(p.to_string()));
+    }
+    if let Some(mw) = max_wait_sec.filter(|v| v.is_finite() && *v > 0.0) {
+        if let Some(num) = serde_json::Number::from_f64(mw) {
+            map.insert("max_wait_sec".to_string(), serde_json::Value::Number(num));
+        }
+    }
+    if let Some(cid) = client_id.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        map.insert("client_id".to_string(), serde_json::Value::String(cid.to_string()));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn fetch_tts_audio_bytes_with_options(
+    endpoint_url: &str,
+    text: &str,
+    timeout_sec: u64,
+    opts: &TtsRequestOptions,
+) -> Result<Option<Vec<u8>>, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
+
+    let payload_val = build_tts_request_json(
+        text,
+        opts.voice.as_deref(),
+        opts.caption.as_deref(),
+        opts.speaker,
+        opts.priority.as_deref(),
+        opts.max_wait_sec,
+        opts.client_id.as_deref(),
+    );
+    let payload_bytes = serde_json::to_vec(&payload_val)
+        .map_err(|e| format!("Failed to serialize TTS payload: {}", e))?;
 
     let mut cmd = Command::new("curl.exe");
     cmd.args([
         "-sS",
-        "-f",
         "--connect-timeout",
         "3",
         "--max-time",
@@ -3854,9 +4108,11 @@ fn fetch_tts_audio_bytes(endpoint_url: &str, text: &str, timeout_sec: u64) -> Re
         "-X",
         "POST",
         "-H",
-        "Content-Type: text/plain; charset=utf-8",
+        "Content-Type: application/json; charset=utf-8",
         "--data-binary",
         "@-",
+        "-w",
+        &format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
         endpoint_url,
     ])
     .stdin(Stdio::piped())
@@ -3876,28 +4132,110 @@ fn fetch_tts_audio_bytes(endpoint_url: &str, text: &str, timeout_sec: u64) -> Re
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("Failed to write TTS text to stdin: {}", e))?;
+            .write_all(&payload_bytes)
+            .map_err(|e| format!("Failed to write TTS payload to stdin: {}", e))?;
     }
 
     let output = child
         .wait_with_output()
         .map_err(|e| format!("Failed to wait for curl.exe TTS response: {}", e))?;
 
-    if !output.status.success() {
+    // バイナリ末尾の "\n__STT_HTTP_CODE__:<status>" をバイト境界で安全に分離
+    let marker = STT_HTTP_MARKER.as_bytes();
+    let (body_bytes, http_code) = if let Some(pos) = output
+        .stdout
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+    {
+        let code_str = String::from_utf8_lossy(&output.stdout[pos + marker.len()..]);
+        let code = code_str.trim().parse::<u16>().unwrap_or(0);
+        (&output.stdout[..pos], code)
+    } else {
+        (output.stdout.as_slice(), 0)
+    };
+
+    if http_code == 204 {
+        // 鮮度切れ破棄（monologue 待機超過）または感情タグ単体スキップ → 無音継続
+        return Ok(None);
+    }
+
+    if http_code == 0 {
         let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr_msg.is_empty() {
-            format!("TTS request failed with status {}", output.status)
+            "TTS request failed: connection error".to_string()
         } else {
             format!("TTS request failed: {}", stderr_msg)
         });
     }
 
-    if output.stdout.is_empty() {
+    if http_code < 200 || http_code >= 300 {
+        let err_body = String::from_utf8_lossy(body_bytes).trim().to_string();
+        return Err(if err_body.is_empty() {
+            format!("TTS request failed with HTTP {}", http_code)
+        } else {
+            format!("TTS request failed (HTTP {}): {}", http_code, err_body)
+        });
+    }
+
+    if body_bytes.is_empty() {
         return Err("TTS server returned empty audio body".to_string());
     }
 
-    Ok(output.stdout)
+    Ok(Some(body_bytes.to_vec()))
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TtsPlaybackTurnResult {
+    /// "acquired" | "skipped" | "fallback_play" | "fallback_mutex" | "bypassed"
+    pub status: String,
+    pub lease_id: Option<String>,
+    pub expires_in_sec: Option<f64>,
+    pub preempted: bool,
+    pub fallback_play: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TtsPlaybackRenewResult {
+    pub ok: bool,
+    pub preempted: bool,
+    pub expires_in_sec: Option<f64>,
+}
+
+fn post_tts_control_json(
+    url: &str,
+    payload: &serde_json::Value,
+    timeout_sec: u64,
+) -> Result<(u16, String), String> {
+    use std::io::Write;
+    let payload_bytes =
+        serde_json::to_vec(payload).map_err(|e| format!("JSON serialize error: {}", e))?;
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        timeout_sec.clamp(2, 130).to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Content-Type: application/json; charset=utf-8".to_string(),
+        "--data-binary".to_string(),
+        "@-".to_string(),
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        url.to_string(),
+    ];
+    let mut child = spawn_curl_with_no_window(&args)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload_bytes)
+            .map_err(|e| format!("TTS control write failed: {}", e))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("TTS control wait failed: {}", e))?;
+    let (body, code) = split_curl_body_and_code(&output.stdout);
+    Ok((code, body))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -4132,6 +4470,13 @@ async fn synthesize_tts_audio(
     text: String,
     endpoint_url: String,
     timeout_sec: Option<u64>,
+    voice: Option<String>,
+    caption: Option<String>,
+    speaker: Option<i64>,
+    priority: Option<String>,
+    max_wait_sec: Option<f64>,
+    client_id: Option<String>,
+    coordination_enabled: Option<bool>,
 ) -> Result<String, String> {
     let clean_text = text.trim().to_string();
     if clean_text.is_empty() {
@@ -4139,18 +4484,251 @@ async fn synthesize_tts_audio(
     }
     let valid_url = validate_tts_endpoint_url(&endpoint_url)?;
     let timeout = clamp_tts_timeout_sec(timeout_sec);
+    let coord_on = coordination_enabled.unwrap_or(true);
+    let effective_client = client_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| provider::current_provider().key.to_string());
 
-    let audio_bytes = tokio::task::spawn_blocking(move || {
-        fetch_tts_audio_bytes(&valid_url, &clean_text, timeout)
+    let opts = TtsRequestOptions {
+        voice,
+        caption,
+        speaker,
+        priority: if coord_on { priority } else { None },
+        max_wait_sec: if coord_on { max_wait_sec } else { None },
+        client_id: Some(effective_client),
+    };
+
+    let audio_opt = tokio::task::spawn_blocking(move || {
+        fetch_tts_audio_bytes_with_options(&valid_url, &clean_text, timeout, &opts)
     })
     .await
     .map_err(|e| format!("TTS worker task failed: {}", e))??;
+
+    // HTTP 204（monologue 鮮度切れ破棄 / 感情タグ単体スキップ）は空文字返却で無音スキップ
+    let Some(audio_bytes) = audio_opt else {
+        return Ok(String::new());
+    };
 
     let mime = detect_audio_mime_type(&audio_bytes);
     Ok(format!(
         "data:{};base64,{}",
         mime,
         BASE64_STANDARD.encode(&audio_bytes)
+    ))
+}
+
+#[tauri::command]
+async fn acquire_tts_playback_turn(
+    endpoint_url: String,
+    priority: Option<String>,
+    lease_sec: Option<f64>,
+    max_wait_sec: Option<f64>,
+    coordination_enabled: Option<bool>,
+) -> Result<TtsPlaybackTurnResult, String> {
+    if coordination_enabled == Some(false) {
+        return Ok(TtsPlaybackTurnResult {
+            status: "bypassed".to_string(),
+            lease_id: None,
+            expires_in_sec: None,
+            preempted: false,
+            fallback_play: true,
+        });
+    }
+
+    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    let acquire_url = format!("{}/tts/playback/acquire", base_url);
+    let prio = priority
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "reply".to_string());
+    let lease = lease_sec.unwrap_or(15.0).clamp(1.0, 30.0);
+    let max_wait = max_wait_sec.unwrap_or(if prio == "monologue" { 30.0 } else { 15.0 });
+    let client_id = provider::current_provider().key.to_string();
+
+    let payload = serde_json::json!({
+        "client_id": client_id,
+        "priority": prio,
+        "lease_sec": lease,
+        "max_wait_sec": max_wait,
+    });
+    let curl_timeout = (max_wait.ceil() as u64).saturating_add(5).clamp(5, 65);
+    let prio_clone = prio.clone();
+
+    tokio::task::spawn_blocking(move || {
+        match post_tts_control_json(&acquire_url, &payload, curl_timeout) {
+            Ok((200, body)) => {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+                let lease_id = parsed
+                    .get("lease_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let expires_in_sec = parsed.get("expires_in_sec").and_then(|v| v.as_f64());
+                Ok(TtsPlaybackTurnResult {
+                    status: "acquired".to_string(),
+                    lease_id,
+                    expires_in_sec,
+                    preempted: false,
+                    fallback_play: false,
+                })
+            }
+            Ok((204, _)) => Ok(TtsPlaybackTurnResult {
+                status: "skipped".to_string(),
+                lease_id: None,
+                expires_in_sec: None,
+                preempted: false,
+                fallback_play: false,
+            }),
+            Ok((503, body)) => {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+                let fb = parsed
+                    .get("fallback_play")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(prio_clone == "reply");
+                Ok(TtsPlaybackTurnResult {
+                    status: if fb { "fallback_play" } else { "skipped" }.to_string(),
+                    lease_id: None,
+                    expires_in_sec: None,
+                    preempted: false,
+                    fallback_play: fb,
+                })
+            }
+            Ok((404, _)) | Ok((405, _)) => {
+                // 旧 LocalTTSBridge (v0.3.1 以前) フォールバック: Windows Named Mutex で直列再生を担保
+                let wait_ms = if prio_clone == "monologue" { 3000 } else { 8000 };
+                if ipc_sync::acquire_tts_fallback_lock(wait_ms) {
+                    Ok(TtsPlaybackTurnResult {
+                        status: "fallback_mutex".to_string(),
+                        lease_id: Some("__FALLBACK_MUTEX__".to_string()),
+                        expires_in_sec: None,
+                        preempted: false,
+                        fallback_play: false,
+                    })
+                } else if prio_clone == "monologue" {
+                    Ok(TtsPlaybackTurnResult {
+                        status: "skipped".to_string(),
+                        lease_id: None,
+                        expires_in_sec: None,
+                        preempted: false,
+                        fallback_play: false,
+                    })
+                } else {
+                    Ok(TtsPlaybackTurnResult {
+                        status: "fallback_play".to_string(),
+                        lease_id: None,
+                        expires_in_sec: None,
+                        preempted: false,
+                        fallback_play: true,
+                    })
+                }
+            }
+            _ => {
+                // ブリッジ一時応答不可時は reply なら無ロック再生へフォールバック、monologue はスキップ
+                let allow_fb = prio_clone != "monologue";
+                Ok(TtsPlaybackTurnResult {
+                    status: if allow_fb { "fallback_play" } else { "skipped" }.to_string(),
+                    lease_id: None,
+                    expires_in_sec: None,
+                    preempted: false,
+                    fallback_play: allow_fb,
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("TTS acquire task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn renew_tts_playback_turn(
+    endpoint_url: String,
+    lease_id: String,
+    extend_sec: Option<f64>,
+) -> Result<TtsPlaybackRenewResult, String> {
+    if lease_id == "__FALLBACK_MUTEX__" || lease_id.trim().is_empty() {
+        return Ok(TtsPlaybackRenewResult {
+            ok: true,
+            preempted: false,
+            expires_in_sec: None,
+        });
+    }
+    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    let renew_url = format!("{}/tts/playback/renew", base_url);
+    let payload = serde_json::json!({
+        "lease_id": lease_id,
+        "extend_sec": extend_sec.unwrap_or(12.0).clamp(1.0, 30.0),
+    });
+
+    tokio::task::spawn_blocking(move || match post_tts_control_json(&renew_url, &payload, 4) {
+        Ok((200, body)) => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+            Ok(TtsPlaybackRenewResult {
+                ok: parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+                preempted: parsed
+                    .get("preempted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                expires_in_sec: parsed.get("expires_in_sec").and_then(|v| v.as_f64()),
+            })
+        }
+        Ok((410, _)) => Ok(TtsPlaybackRenewResult {
+            ok: false,
+            preempted: true,
+            expires_in_sec: Some(0.0),
+        }),
+        _ => Ok(TtsPlaybackRenewResult {
+            ok: true,
+            preempted: false,
+            expires_in_sec: None,
+        }),
+    })
+    .await
+    .map_err(|e| format!("TTS renew task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn release_tts_playback_turn(endpoint_url: String, lease_id: String) -> Result<bool, String> {
+    if lease_id == "__FALLBACK_MUTEX__" {
+        ipc_sync::release_tts_fallback_lock();
+        return Ok(true);
+    }
+    if lease_id.trim().is_empty() {
+        return Ok(true);
+    }
+    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    let release_url = format!("{}/tts/playback/release", base_url);
+    let payload = serde_json::json!({ "lease_id": lease_id });
+    let _ = tokio::task::spawn_blocking(move || post_tts_control_json(&release_url, &payload, 3)).await;
+    Ok(true)
+}
+
+#[tauri::command]
+fn acquire_stt_recording_lock() -> Result<bool, String> {
+    ipc_sync::try_acquire_stt_recording_lock().map(|_| true)
+}
+
+#[tauri::command]
+fn release_stt_recording_lock() -> Result<bool, String> {
+    ipc_sync::release_stt_recording_lock();
+    Ok(true)
+}
+
+#[tauri::command]
+fn try_claim_monologue_bubble_turn(
+    display_ms: Option<i64>,
+    cooldown_ms: Option<i64>,
+    enabled: Option<bool>,
+) -> Result<bool, String> {
+    if enabled == Some(false) {
+        return Ok(true);
+    }
+    let key = provider::current_provider().key;
+    Ok(ipc_sync::try_claim_monologue_bubble_turn(
+        key,
+        display_ms.unwrap_or(6000),
+        cooldown_ms,
     ))
 }
 
@@ -4662,23 +5240,59 @@ fn sync_autostart_on_startup(app: &AppHandle) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 1. CLI 引数から起動プロバイダを確定（引数省略時は既定 muse で完全後方互換、未知値は明示エラー終了）
+    let spec = match provider::init_provider_from_cli() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[DesktopMascot] {}", err);
+            std::process::exit(2);
+        }
+    };
+
+    // 2. 同一プロバイダの多重起動防止（起動済みなら既存ウィンドウを前面化して終了）
+    if !ipc_sync::ensure_single_instance_for_provider(spec.key, spec.window_title) {
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .setup(|app| {
             let handle = app.handle();
+            let spec = provider::current_provider();
+
+            // 3. バックエンド状態・データディレクトリ・安全ゲートを main ウィンドウ生成より先に完全初期化
+            //    （動的 main 生成直後のフロント IPC 競合を防止）
+            let provider_data_dir = provider::resolve_provider_data_dir(handle).ok();
+            let mut rate_limiter_corrupted = false;
+            if let Some(ref data_dir) = provider_data_dir {
+                rate_limiter_corrupted = safety::init_rate_limiter_path(data_dir);
+                if rate_limiter_corrupted {
+                    append_recovery_log(
+                        handle,
+                        "rate_limiter_state_corrupted",
+                        "reinitialized_failsafe_cooldown",
+                    );
+                }
+            }
 
             // 初期設定ファイル（setting.json / quotes.json）の自動シード配置
             ensure_avatar_seeds(handle);
+
+            // 設定を先行ロードしてキャッシュを確定
+            let config = load_config_internal(handle);
+            set_mascot_mode_hit_state(handle, config.size_mode == "mascot");
 
             // OS 電源イベント（スリープ復帰・Modern Standby）検知リスナーを登録 (Issue #92)
             register_os_power_resume_listeners(handle);
 
             // システムトレイの初期化
-            let toggle_app = MenuItem::with_id(handle, "toggle_app", "セッション画面 ⇄ マスコット (Ctrl+Shift+M)", true, None::<&str>)?;
+            let toggle_label = format!("セッション画面 ⇄ マスコット ({})", spec.default_hotkey);
+            let toggle_app = MenuItem::with_id(handle, "toggle_app", &toggle_label, true, None::<&str>)?;
             let open_session = MenuItem::with_id(handle, "open_session", "セッション画面を開く (公式UI)", true, None::<&str>)?;
             let reload_session_item = MenuItem::with_id(handle, "reload_session", "セッションを再読み込み", true, None::<&str>)?;
+            let item_resume_challenge = MenuItem::with_id(handle, "resume_challenge", "確認完了・連携を再開", true, None::<&str>)?;
             let item_settings = MenuItem::with_id(handle, "open_settings", "設定...", true, None::<&str>)?;
             let item_open_mascot_devtools = MenuItem::with_id(handle, "open_mascot_devtools", "マスコットの開発者ツールを開く", true, None::<&str>)?;
             let item_open_session_devtools = MenuItem::with_id(handle, "open_devtools", "セッションの開発者ツールを開く", true, None::<&str>)?;
@@ -4760,6 +5374,7 @@ pub fn run() {
                     &toggle_app,
                     &open_session,
                     &reload_session_item,
+                    &item_resume_challenge,
                     &item_settings,
                     &item_open_mascot_devtools,
                     &item_open_session_devtools,
@@ -4776,7 +5391,7 @@ pub fn run() {
             let _tray = TrayIconBuilder::new()
                 .icon(tauri::include_image!("icons/128x128.png"))
                 .menu(&menu)
-                .tooltip("Desktop Mascot for Muse")
+                .tooltip(spec.tray_tooltip)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "toggle_app" => {
@@ -4795,6 +5410,12 @@ pub fn run() {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = reload_session(app_clone, Some("manual_tray".to_string()), Some(true)).await;
+                        });
+                    }
+                    "resume_challenge" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = resume_after_challenge(app_clone).await;
                         });
                     }
                     "open_settings" => {
@@ -4917,8 +5538,8 @@ pub fn run() {
                 })
                 .build(handle)?;
 
-            // グローバルホットキーの登録 (Ctrl+Shift+M): 最小化 / 元に戻す
-            if let Ok(shortcut) = "Ctrl+Shift+M".parse::<Shortcut>() {
+            // グローバルホットキーの登録: 最小化 / 元に戻す
+            if let Ok(shortcut) = spec.default_hotkey.parse::<Shortcut>() {
                 let _ = app.global_shortcut().on_shortcut(shortcut, |app, _sc, event| {
                     if event.state() == ShortcutState::Pressed {
                         let app_clone = app.clone();
@@ -4929,19 +5550,56 @@ pub fn run() {
                 });
             }
 
-            // 設定の初期サイズ・位置・アイコンをメインウィンドウに反映
-            let config = load_config_internal(handle);
-            set_mascot_mode_hit_state(handle, config.size_mode == "mascot");
-            if let Some(main_win) = app.get_webview_window("main") {
+            // MCP サーバーを main ウィンドウ生成より先に初期化 (Issue #86, Stage 2 競合防止)
+            mcp_server::init_from_config(handle.clone());
+
+            // 動的 main ウィンドウ生成（プロバイダ専用 data_directory を明示指定し既存 EBWebView と 100% 互換）
+            let (init_w, init_h) = if config.size_mode == "large" {
+                (LARGE_WIDTH, LARGE_HEIGHT)
+            } else if config.size_mode == "mascot" {
+                let (mw, mh, _) = get_mascot_dimensions(&config.mascot_scale);
+                (mw, mh)
+            } else {
+                (SMALL_WIDTH, SMALL_HEIGHT)
+            };
+
+            let mut main_builder = WebviewWindowBuilder::new(
+                handle,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title(spec.window_title)
+            .inner_size(init_w, init_h)
+            .resizable(true)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .shadow(false);
+
+            if let Some(ref data_dir) = provider_data_dir {
+                main_builder = main_builder.data_directory(data_dir.clone());
+            }
+
+            let main_win = main_builder
+                .build()
+                .map_err(|e| format!("Failed to build dynamic main window: {}", e))?;
+
+            if rate_limiter_corrupted {
+                let mw_clone = main_win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = mw_clone.emit(
+                        "rate-limiter-corrupted",
+                        serde_json::json!({
+                            "message": "送信レート履歴ファイルが破損していたため安全側（クールダウン付与）で再初期化しました。"
+                        }),
+                    );
+                });
+            }
+
+            {
                 let _ = main_win.set_icon(tauri::include_image!("icons/128x128.png"));
-                let (w, h) = if config.size_mode == "large" {
-                    (LARGE_WIDTH, LARGE_HEIGHT)
-                } else if config.size_mode == "mascot" {
-                    let (mw, mh, _) = get_mascot_dimensions(&config.mascot_scale);
-                    (mw, mh)
-                } else {
-                    (SMALL_WIDTH, SMALL_HEIGHT)
-                };
+                let (w, h) = (init_w, init_h);
                 let scale_factor = main_win.scale_factor().unwrap_or(1.0);
                 let target_size = tauri::PhysicalSize::new((w * scale_factor).round() as u32, (h * scale_factor).round() as u32);
                 let _ = main_win.set_size(LogicalSize::new(w, h));
@@ -5006,8 +5664,14 @@ pub fn run() {
                 });
             }
 
-            // セッションウィンドウをバックグラウンドで先行初期化
-            let _ = ensure_session_window(handle);
+            // セッションウィンドウをバックグラウンドで先行初期化＋12メソッド契約検証
+            if let Ok(session_win) = ensure_session_window(handle) {
+                let app_for_contract = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    verify_and_report_bridge_contract(&app_for_contract, &session_win, "startup").await;
+                });
+            }
 
             // マスコットモード時の透明領域クリック透過ポーリング (Issue #60)
             let app_handle_for_hit = handle.clone();
@@ -5019,12 +5683,14 @@ pub fn run() {
                 }
             });
 
-            // MCP サーバー初期化 (Issue #86)
-            mcp_server::init_from_config(handle.clone());
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_provider_info,
+            get_challenge_status,
+            detect_session_challenge,
+            resume_after_challenge,
+            force_resume_after_challenge,
             check_bridge_health,
             get_avatar_data_url,
             get_avatar_video_pack,
@@ -5070,6 +5736,12 @@ pub fn run() {
             open_release_page,
             set_update_notify_enabled,
             synthesize_tts_audio,
+            acquire_tts_playback_turn,
+            renew_tts_playback_turn,
+            release_tts_playback_turn,
+            acquire_stt_recording_lock,
+            release_stt_recording_lock,
+            try_claim_monologue_bubble_turn,
             get_lipsync_status,
             get_lipsync_pack,
             save_lipsync_image,
@@ -6028,6 +6700,31 @@ mod tests {
 
         assert!(parse_stt_transcribe_response(400, r#"{"error":"invalid_wav"}"#).is_err());
         assert!(parse_stt_transcribe_response(503, "").is_err());
+    }
+
+    #[test]
+    fn test_build_tts_request_json_three_states() {
+        // 1. 未設定・空文字 → 省略されてブリッジ既定を使用
+        let v1 = build_tts_request_json("こんにちは", None, Some("  "), None, Some("reply"), None, Some("muse"));
+        assert_eq!(v1["text"], "こんにちは");
+        assert!(v1.get("voice").is_none());
+        assert!(v1.get("caption").is_none());
+        assert!(v1.get("speaker").is_none());
+        assert_eq!(v1["priority"], "reply");
+        assert_eq!(v1["client_id"], "muse");
+
+        // 2. "none" 明示無効化 → そのまま送信（空文字と区別される）
+        let v2 = build_tts_request_json("テスト", Some("none"), Some("none"), Some(3), Some("monologue"), Some(30.0), Some("muse"));
+        assert_eq!(v2["voice"], "none");
+        assert_eq!(v2["caption"], "none");
+        assert_eq!(v2["speaker"], 3);
+        assert_eq!(v2["priority"], "monologue");
+        assert_eq!(v2["max_wait_sec"], 30.0);
+
+        // 3. 具体値指定 → トリムして送信
+        let v3 = build_tts_request_json("おはよう", Some(" secretary "), Some(" 明るい声 "), None, None, None, None);
+        assert_eq!(v3["voice"], "secretary");
+        assert_eq!(v3["caption"], "明るい声");
     }
 
     #[test]

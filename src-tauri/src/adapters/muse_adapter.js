@@ -1,13 +1,11 @@
 /**
- * session_bridge.js
+ * adapters/muse_adapter.js
  *
- * Muse (https://muse.ai/?__pwa=1) のセッション WebView 内で実行される DOM 調査・操作スクリプト。
- * 設計書 §4・§16・§17 に従い、DOM セレクタとリモート処理はすべて本ファイルに集約されます。
- *
- * 通信方式: Document Title Bridge (即時通信 + チャンク分割ハンドシェイク Pull)
+ * Muse (https://muse.ai/?__pwa=1) 専用の薄い DOM アダプタ実装。
+ * 共通通信プロトコル・外部リンク遮断・ディスパッチャは bridge_core.js 側へ委譲し、
+ * 本ファイルには Muse 固有のセレクタ・抽出・送信・状態判定・利用枠・チャレンジ検知のみを閉じ込める。
  */
 
-window.__MUSE_STORE__ = window.__MUSE_STORE__ || {};
 window.__MUSE_CACHED_LIMIT__ = window.__MUSE_CACHED_LIMIT__ || null;
 window.__MUSE_SESSION_VISIBLE__ = window.__MUSE_SESSION_VISIBLE__ || false;
 window.__MUSE_FETCHING_LIMIT__ = window.__MUSE_FETCHING_LIMIT__ || false;
@@ -413,7 +411,152 @@ if (!window.__MUSE_PASSIVE_WATCHER__) {
   }, 1000);
 }
 
-window.__MUSE_BRIDGE__ = {
+function isDomainOrSub(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function isInsideMuseChatContent(el) {
+  return !!el && !!el.closest('[class*="group/msg"], .prose, [class*="hatch-chat-groupable-bubble"], textarea');
+}
+
+function isElementVisibleForChallenge(el) {
+  if (!el) return false;
+  let curr = el;
+  while (curr && curr.nodeType === 1) {
+    if (curr.hidden) return false;
+    if (curr.getAttribute && curr.getAttribute('aria-hidden') === 'true') return false;
+    if (curr.style && (curr.style.display === 'none' || curr.style.visibility === 'hidden')) return false;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(curr) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+    if (curr === document.body) break;
+    curr = curr.parentElement;
+  }
+  return true;
+}
+
+const museAdapter = {
+  providerKey: 'muse',
+  sessionTitle: 'Muse AI - Session',
+  defaultOrigin: 'https://muse.ai/',
+
+  isAllowedHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    return (
+      isDomainOrSub(h, 'muse.ai') ||
+      isDomainOrSub(h, 'meta.com') ||
+      isDomainOrSub(h, 'facebook.com') ||
+      isDomainOrSub(h, 'instagram.com') ||
+      isDomainOrSub(h, 'messenger.com') ||
+      isDomainOrSub(h, 'fbcdn.net') ||
+      h === 'accounts.google.com' ||
+      h === 'appleid.apple.com' ||
+      h === 'login.microsoftonline.com' ||
+      h === 'login.live.com'
+    );
+  },
+
+  /**
+   * チャレンジ検知（Fail-Safe 原則: URL パターン＋構造的 DOM 特徴のみで判定。チャット本文の単語一致は一切使わない）
+   */
+  detectChallenge() {
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
+    const hostname = ((typeof window !== 'undefined' && window.location && window.location.hostname) || '').toLowerCase();
+    const lowerUrl = href.toLowerCase();
+    const lowerPath = pathname.toLowerCase();
+
+    // 1. URL パターンによる確実なチャレンジ画面判定
+    if (hostname === 'challenges.cloudflare.com' || lowerPath.includes('/cdn-cgi/challenge-platform')) {
+      return {
+        detected: true,
+        kind: 'bot_check',
+        reason: 'Cloudflare チャレンジ画面の URL を検知しました',
+        url: href,
+        matched_selector: 'url:cloudflare-challenge',
+      };
+    }
+    if (lowerUrl.includes('google.com/sorry')) {
+      return {
+        detected: true,
+        kind: 'bot_check',
+        reason: 'Google 異常トラフィック確認画面の URL を検知しました',
+        url: href,
+        matched_selector: 'url:google-sorry',
+      };
+    }
+    if (
+      lowerPath.includes('/checkpoint') ||
+      lowerPath.includes('/two_step_verification') ||
+      lowerPath.includes('/signin/challenge') ||
+      lowerPath.includes('/security_check')
+    ) {
+      return {
+        detected: true,
+        kind: 'mfa',
+        reason: '認証チェックポイント／2FA 画面の URL を検知しました',
+        url: href,
+        matched_selector: `url:${lowerPath}`,
+      };
+    }
+    if (/\/captcha(?:\/|$|\?)/.test(lowerPath)) {
+      return {
+        detected: true,
+        kind: 'captcha',
+        reason: 'CAPTCHA 画面の URL を検知しました',
+        url: href,
+        matched_selector: 'url:captcha',
+      };
+    }
+
+    // 2. 構造的 DOM 特徴による判定（チャット本文内要素は完全除外）
+    const structuralRules = [
+      {
+        kind: 'captcha',
+        selector: 'iframe[src*="recaptcha"], .g-recaptcha[data-sitekey], #recaptcha',
+        reason: 'reCAPTCHA ウィジェットを検知しました',
+      },
+      {
+        kind: 'captcha',
+        selector: 'iframe[src*="hcaptcha.com"], .h-captcha[data-sitekey]',
+        reason: 'hCaptcha ウィジェットを検知しました',
+      },
+      {
+        kind: 'bot_check',
+        selector: 'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], #cf-challenge-running, form#challenge-form',
+        reason: 'Cloudflare Turnstile / チャレンジ要素を検知しました',
+      },
+      {
+        kind: 'mfa',
+        selector: 'form[action*="checkpoint"], form[action*="two_step_verification"], form[action*="/signin/challenge"], input[name="approvals_code"]',
+        reason: '2FA／本人確認フォームを検知しました',
+      },
+    ];
+
+    for (const rule of structuralRules) {
+      try {
+        const nodes = document.querySelectorAll(rule.selector);
+        for (const node of nodes) {
+          if (isInsideMuseChatContent(node)) continue;
+          if (!isElementVisibleForChallenge(node)) continue;
+          return {
+            detected: true,
+            kind: rule.kind,
+            reason: rule.reason,
+            url: href,
+            matched_selector: rule.selector,
+          };
+        }
+      } catch (_) {}
+    }
+
+    return {
+      detected: false,
+      kind: 'none',
+      reason: '',
+      url: href,
+      matched_selector: '',
+    };
+  },
   /**
    * アバター名称の抽出 (例: "ラッキー")
    */
@@ -718,10 +861,24 @@ window.__MUSE_BRIDGE__ = {
     const sFound = queryFirst(SELECTORS.settingsButton);
     const avatarName = this.extractAvatarName();
     const avatarStateInfo = await this.getAvatarState();
+    const challenge = this.detectChallenge();
+    const hostname = ((typeof window !== 'undefined' && window.location && window.location.hostname) || '').toLowerCase();
+    const isAuthHost =
+      hostname === 'accounts.google.com' ||
+      hostname === 'appleid.apple.com' ||
+      hostname === 'login.microsoftonline.com' ||
+      hostname === 'login.live.com' ||
+      hostname.endsWith('.facebook.com') ||
+      hostname === 'facebook.com';
+    const sessionState = isAuthHost
+      ? 'logged_out'
+      : (iFound.el ? 'ready' : (document.readyState === 'complete' ? 'logged_out' : 'ready'));
 
     return {
       avatar_name: avatarName,
       avatar_state: avatarStateInfo.state,
+      session_state: sessionState,
+      challenge,
       avatar_src: vFound.el ? (vFound.el.currentSrc || vFound.el.src || '') : '',
       r1_avatar: {
         ok: !!(vFound.el && (vFound.el.currentSrc || vFound.el.src)),
@@ -1091,7 +1248,7 @@ window.__MUSE_BRIDGE__ = {
 
   async fetchUsageLimit(passiveOnly = false, options = {}) {
     const isSessionVisible = () => {
-      if (window.__MUSE_SESSION_VISIBLE__ === true) return true;
+      if (window.__MASCOT_SESSION_VISIBLE__ === true || window.__MUSE_SESSION_VISIBLE__ === true) return true;
       if (options?.respectDocumentFocus && typeof document.hasFocus === 'function' && document.hasFocus()) {
         return true;
       }
@@ -1111,7 +1268,7 @@ window.__MUSE_BRIDGE__ = {
     if (immediate && (immediate.remaining_percent !== null || immediate.used_percent !== null)) {
       window.__MUSE_CACHED_LIMIT__ = immediate;
       setTrace(`immediate_hit(used=${immediate.used_percent},rem=${immediate.remaining_percent})`);
-      return immediate;
+      return { ...immediate, debug_trace: window.__MUSE_LAST_LIMIT_TRACE__ || 'none' };
     }
 
     const fallbackResult = (reason = 'unknown') => {
@@ -1123,7 +1280,7 @@ window.__MUSE_BRIDGE__ = {
       };
       const cacheTag = window.__MUSE_CACHED_LIMIT__ ? 'cached' : (immediate ? 'immediate_partial' : 'empty');
       setTrace(`${reason}:${cacheTag}`);
-      return base;
+      return { ...base, debug_trace: window.__MUSE_LAST_LIMIT_TRACE__ || 'none' };
     };
 
     const pollIntervalMs = Math.max(10, Number(options?.pollIntervalMs) || 100);
@@ -1348,184 +1505,11 @@ window.__MUSE_BRIDGE__ = {
       hasFocus,
       currentUrl: window.location.href
     };
-  },
-
-  /**
-   * Title Bridge アクション実行ディスパッチャー
-   */
-  async executeAction(action, args, nonce) {
-    let payload;
-    try {
-      let result;
-      switch (action) {
-        case 'check_health':
-          result = await this.checkHealth();
-          break;
-        case 'get_avatar':
-          result = await this.getAvatarVideoBase64();
-          break;
-        case 'get_avatar_state':
-          result = await this.getAvatarState();
-          break;
-        case 'get_messages':
-          result = await this.getMessages(args?.limit);
-          break;
-        case 'get_messages_meta':
-          result = await this.getMessagesMeta(args?.limit, !!args?.includeMessages);
-          break;
-        case 'inspect_latest':
-          result = await this.inspectLatestMessage();
-          break;
-        case 'check_chat_ready':
-          result = await this.checkChatReady(args?.expectedUrl);
-          break;
-        case 'inspect_reload_safety':
-          result = this.inspectReloadSafety();
-          break;
-        case 'send_message':
-          result = await this.sendMessage(args?.text);
-          break;
-        case 'fetch_limit': {
-          const limitRes = await this.fetchUsageLimit(!!args?.passiveOnly, args?.options);
-          result = limitRes ? { ...limitRes, debug_trace: window.__MUSE_LAST_LIMIT_TRACE__ || 'none' } : limitRes;
-          break;
-        }
-        default:
-          throw new Error(`Unknown action: ${action}`);
-      }
-      payload = { ok: true, data: result };
-    } catch (err) {
-      payload = {
-        ok: false,
-        error: (err && err.message) ? err.message : String(err),
-        stack: (err && err.stack) ? err.stack : null
-      };
-    }
-
-    const encoded = encodeURIComponent(JSON.stringify(payload));
-    const CHUNK_SIZE = 2800;
-
-    if (encoded.length <= CHUNK_SIZE) {
-      document.title = `__MUSE_RES__:${nonce}:${encoded}`;
-    } else {
-      window.__MUSE_STORE__[nonce] = encoded;
-      const total = Math.ceil(encoded.length / CHUNK_SIZE);
-      document.title = `__MUSE_CHUNK_READY__:${nonce}:${total}`;
-    }
-  },
-
-  serveChunk(nonce, idx) {
-    const data = window.__MUSE_STORE__[nonce];
-    if (!data) {
-      document.title = `__MUSE_CHUNK__:${nonce}:${idx}:ERROR_NO_DATA`;
-      return;
-    }
-    const CHUNK_SIZE = 2800;
-    const start = idx * CHUNK_SIZE;
-    const chunk = data.slice(start, start + CHUNK_SIZE);
-    document.title = `__MUSE_CHUNK__:${nonce}:${idx}:${chunk}`;
-  },
-
-  cleanup(nonce) {
-    delete window.__MUSE_STORE__[nonce];
-    if (document.title.startsWith('__MUSE_')) {
-      document.title = 'Muse AI - Session';
-    }
   }
 };
 
-function isDomainOrSub(host, domain) {
-  return host === domain || host.endsWith(`.${domain}`);
+if (typeof window !== 'undefined' && typeof window.__MASCOT_REGISTER_ADAPTER__ === 'function') {
+  window.__MASCOT_REGISTER_ADAPTER__(museAdapter);
 }
-
-function isSessionAllowedHost(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    isDomainOrSub(h, 'muse.ai') ||
-    isDomainOrSub(h, 'meta.com') ||
-    isDomainOrSub(h, 'facebook.com') ||
-    isDomainOrSub(h, 'instagram.com') ||
-    isDomainOrSub(h, 'messenger.com') ||
-    isDomainOrSub(h, 'fbcdn.net') ||
-    h === 'accounts.google.com' ||
-    h === 'appleid.apple.com' ||
-    h === 'login.microsoftonline.com' ||
-    h === 'login.live.com'
-  );
-}
-
-function shouldOpenExternally(rawHref, baseHref) {
-  if (!rawHref || typeof rawHref !== 'string') return null;
-  const trimmed = rawHref.trim();
-  if (!trimmed || trimmed.startsWith('#')) return null;
-  let parsed;
-  try {
-    parsed = new URL(trimmed, baseHref || (typeof window !== 'undefined' && window.location ? window.location.href : 'https://muse.ai/'));
-  } catch (_) {
-    return null;
-  }
-  const protocol = (parsed.protocol || '').toLowerCase();
-  if (protocol === 'mailto:' || protocol === 'tel:') {
-    return parsed.href;
-  }
-  if (protocol === 'http:' || protocol === 'https:') {
-    if (!isSessionAllowedHost(parsed.hostname)) {
-      return parsed.href;
-    }
-  }
-  return null;
-}
-
-function notifyOpenExternalUrl(url) {
-  if (!url || typeof document === 'undefined') return;
-  const prevTitle = document.title && !document.title.startsWith('__MUSE_')
-    ? document.title
-    : 'Muse AI - Session';
-  document.title = `__MUSE_OPEN_URL__:${url}`;
-  setTimeout(() => {
-    if (document.title.startsWith('__MUSE_OPEN_URL__:')) {
-      document.title = prevTitle;
-    }
-  }, 100);
-}
-
-function installExternalLinkInterceptor() {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  if (window.__MUSE_EXTERNAL_LINK_HOOKED__) return;
-  window.__MUSE_EXTERNAL_LINK_HOOKED__ = true;
-
-  document.addEventListener(
-    'click',
-    (e) => {
-      if (!e || e.defaultPrevented) return;
-      if (typeof e.button === 'number' && e.button !== 0 && e.button !== 1) return;
-      const target = e.target;
-      const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
-      if (!anchor) return;
-      const rawHref = anchor.getAttribute('href');
-      const extUrl = shouldOpenExternally(rawHref);
-      if (!extUrl) return;
-      e.preventDefault();
-      e.stopPropagation();
-      notifyOpenExternalUrl(extUrl);
-    },
-    true
-  );
-
-  if (typeof window.open === 'function') {
-    const origOpen = window.open.bind(window);
-    window.open = function (url, target, features) {
-      if (typeof url === 'string' && url.length > 0) {
-        const extUrl = shouldOpenExternally(url);
-        if (extUrl) {
-          notifyOpenExternalUrl(extUrl);
-          return null;
-        }
-      }
-      return origOpen(url, target, features);
-    };
-  }
-}
-
-installExternalLinkInterceptor();
+window.__MUSE_BRIDGE__ = window.__MASCOT_BRIDGE__ || museAdapter;
 

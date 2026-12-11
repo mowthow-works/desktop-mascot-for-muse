@@ -30,7 +30,7 @@
     <main class="settings-content">
       <!-- タブ1: タイマー・基本設定 -->
       <section class="tab-pane active" id="tab-timers">
-        <div class="card">
+        <div class="card" data-capability="syncs_avatar_name_from_session">
           <div class="card-header">
             <h3>アバター情報</h3>
           </div>
@@ -255,7 +255,34 @@
                       <span class="unit">http://...</span>
                     </label>
                     <input type="text" id="input-tts-endpoint-url" value="http://127.0.0.1:8080/tts" placeholder="http://127.0.0.1:8080/tts">
-                    <p class="form-hint">ローカル TTS ブリッジの URL を指定します。話者や声質はサーバー側の設定に従います。</p>
+                    <p class="form-hint">ローカル TTS ブリッジの URL を指定します。</p>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="input-tts-voice">
+                      参照音声名（Irodori-TTS）
+                      <span class="unit">任意 / none で無効化</span>
+                    </label>
+                    <input type="text" id="input-tts-voice" value="" placeholder="空欄=ブリッジ既定 / none=参照音声なし">
+                    <p class="form-hint">空欄でブリッジ既定値を使用。<code>none</code> で参照音声を明示的に無効化します。</p>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="input-tts-speaker">
+                      VOICEVOX 話者 ID
+                      <span class="unit">任意（整数）</span>
+                    </label>
+                    <input type="number" id="input-tts-speaker" min="0" step="1" value="" placeholder="空欄=ブリッジ既定">
+                    <p class="form-hint">VOICEVOX 利用時にマスコット別の話者 ID を上書きできます（空欄でブリッジ既定）。</p>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-tts-caption">
+                      声質説明文 caption（Irodori-TTS）
+                      <span class="unit">任意 / none で無効化</span>
+                    </label>
+                    <input type="text" id="input-tts-caption" value="" placeholder="空欄=ブリッジ既定 / none=caption なし">
+                    <p class="form-hint">空欄でブリッジ既定値を使用。<code>none</code> で caption を明示的にクリアします。</p>
                   </div>
 
                   <div class="form-group">
@@ -266,6 +293,28 @@
                     <input type="number" id="input-tts-timeout" min="2" max="60" step="1" value="30">
                     <p class="form-hint">応答が遅い場合はこの秒数で打ち切り無音で流します。（デフォルト: 30秒）</p>
                   </div>
+                </div>
+
+                <div class="sound-toggle-row" style="margin-top: 10px;">
+                  <div class="sound-label-area">
+                    <span class="sound-title">マルチマスコット TTS 優先度・再生ターン調停を有効にする</span>
+                    <span class="form-hint">複数マスコット同時起動時に声が重ならないよう直列調停します（OFF で v1.5.0 相当の単純送信へ戻せます）</span>
+                  </div>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="toggle-tts-coordination" checked>
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="sound-toggle-row" style="margin-top: 8px;">
+                  <div class="sound-label-area">
+                    <span class="sound-title">独り言吹き出しの同時発火を間引く（45秒共有クールダウン）</span>
+                    <span class="form-hint">2体のマスコットが同時に独り言を出さないよう間引きます（返信・クリック反応は対象外）</span>
+                  </div>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="toggle-monologue-cooldown" checked>
+                    <span class="slider"></span>
+                  </label>
                 </div>
 
                 <div class="stt-test-actions">
@@ -453,7 +502,7 @@
           <div class="card-header">
             <h3>🔌 MCP サーバー連携</h3>
           </div>
-          <p class="card-desc">Antigravity などの外部 MCP クライアントから、ログイン済み Muse チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。</p>
+          <p class="card-desc">Antigravity などの外部 MCP クライアントから、ログイン済み Muse チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。アカウント安全のため、MCP 送信には共通レート上限（最小 10 秒間隔 / 最大 3 件/分 / 最大 30 件/時）が自動適用されます。</p>
 
           <div class="sound-setting-group">
             <div class="sound-toggle-row">
@@ -502,6 +551,14 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mcp-snippet">📋 スニペットをコピー</button>
               </div>
               <textarea id="mcp-config-snippet" class="mcp-snippet-box" rows="9" readonly spellcheck="false"></textarea>
+            </div>
+
+            <div class="form-group full-width" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.12);">
+              <div class="mcp-snippet-header">
+                <label>🛡️ 確認画面検知（ChallengeGate）緊急復帰</label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-force-resume-challenge">⚠️ 停止状態を強制解除</button>
+              </div>
+              <p class="form-hint" id="challenge-gate-status-text">通常状態（停止中ではありません）。通常はトレイの「確認完了・連携を再開」をご利用ください。UI変更等による誤検知で解除できない場合のみ緊急復帰を使用してください。</p>
             </div>
           </div>
         </div>
