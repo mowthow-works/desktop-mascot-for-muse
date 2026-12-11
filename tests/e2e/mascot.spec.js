@@ -612,7 +612,12 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       endpoint_url: 'http://127.0.0.1:18080/tts',
       volume: 65,
       timeout_sec: 20,
+      voice: '',
+      caption: '',
+      speaker: null,
+      coordination_enabled: true,
     });
+    expect(savePluginCall.args.setting.monologue_cooldown_enabled).toBe(true);
 
     // テスト再生ボタン押下で synthesize_tts_audio が呼ばれること
     await page.locator('#btn-test-tts').click();

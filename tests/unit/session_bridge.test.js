@@ -4,13 +4,21 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const bridgeScriptPath = path.resolve(__dirname, '../../src-tauri/src/session_bridge.js');
-const bridgeScriptContent = fs.readFileSync(bridgeScriptPath, 'utf-8');
+const bridgeCorePath = path.resolve(__dirname, '../../src-tauri/src/bridge_core.js');
+const museAdapterPath = path.resolve(__dirname, '../../src-tauri/src/adapters/muse_adapter.js');
+const bridgeScriptContent =
+  fs.readFileSync(bridgeCorePath, 'utf-8') + '\n' + fs.readFileSync(museAdapterPath, 'utf-8');
 
-describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
+describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
     document.title = 'Muse AI';
+    delete window.__MASCOT_BRIDGE__;
+    delete window.__MASCOT_ADAPTER__;
+    delete window.__MASCOT_STORE__;
+    delete window.__MASCOT_SESSION_VISIBLE__;
+    delete window.__MASCOT_EXTERNAL_LINK_HOOKED__;
+    delete window.__MASCOT_REGISTER_ADAPTER__;
     delete window.__MUSE_BRIDGE__;
     delete window.__MUSE_STORE__;
     delete window.__MUSE_CACHED_LIMIT__;
@@ -22,7 +30,7 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
       clearInterval(window.__MUSE_PASSIVE_WATCHER__);
       delete window.__MUSE_PASSIVE_WATCHER__;
     }
-    // Load session_bridge.js into window
+    // Load bridge_core.js + adapters/muse_adapter.js into window
     const fn = new Function(bridgeScriptContent);
     fn();
   });
@@ -427,13 +435,13 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     const extEvent = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
     extSpan.dispatchEvent(extEvent);
     expect(extEvent.defaultPrevented).toBe(true);
-    expect(document.title).toBe('__MUSE_OPEN_URL__:https://example.com/docs');
+    expect(document.title).toBe('__MASCOT_OPEN_URL__:https://example.com/docs');
 
     // window.open でも外部URLなら __MUSE_OPEN_URL__ を設定して null を返す
     document.title = 'Muse AI - Session';
     const opened = window.open('https://github.com/mowthow-works', '_blank');
     expect(opened).toBeNull();
-    expect(document.title).toBe('__MUSE_OPEN_URL__:https://github.com/mowthow-works');
+    expect(document.title).toBe('__MASCOT_OPEN_URL__:https://github.com/mowthow-works');
   });
 
   it('getAvatarState (Issue #57): アバター親要素フォールバックでアバター名（ラッキー等）を statusText に誤抽出しない', async () => {
@@ -815,7 +823,7 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     expect(document.title).toBe('Muse AI - Session');
 
     document.getElementById('ext-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-    expect(document.title).toBe('__MUSE_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-muse');
+    expect(document.title).toBe('__MASCOT_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-muse');
   });
 
   it('getMessagesMeta (Issue #86): limit を超える件数でも DOM 総件数と末尾 user/assistant インデックスを正確に返す', async () => {
@@ -856,5 +864,73 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     const metaWithList = await window.__MUSE_BRIDGE__.getMessagesMeta(3, true);
     expect(metaWithList.messages.length).toBe(3);
     expect(metaWithList.messages[2].text).toBe('同じ質問');
+  });
+
+  it('Stage 2 (Issue #95): __MASCOT_BRIDGE__ は12メソッド契約を満たし、未知アクションを fail-closed で処理する', async () => {
+    const contract = window.__MASCOT_BRIDGE__.verifyContract();
+    expect(contract.ok).toBe(true);
+    expect(contract.provider).toBe('muse');
+    expect(contract.missing).toEqual([]);
+
+    // 欠落メソッド検知の検証
+    const partial = window.__MASCOT_BRIDGE__.verifyContract({ isAllowedHost: () => true });
+    expect(partial.ok).toBe(false);
+    expect(partial.missing.length).toBe(11);
+
+    // 未知アクションはページへ例外を投げず __MASCOT_RES__ に ok: false を返す
+    await expect(
+      window.__MASCOT_BRIDGE__.executeAction('unknown_dangerous_action', {}, 'n-unknown')
+    ).resolves.toBeUndefined();
+    expect(document.title.startsWith('__MASCOT_RES__:n-unknown:')).toBe(true);
+    const decoded = JSON.parse(
+      decodeURIComponent(document.title.slice('__MASCOT_RES__:n-unknown:'.length))
+    );
+    expect(decoded.ok).toBe(false);
+    expect(decoded.error).toContain('UNKNOWN_ACTION');
+  });
+
+  it('Stage 2 (Issue #95): detectChallenge は構造的 DOM のみを検知し、チャット本文内の単語（verify/captcha）を誤検知しない', () => {
+    // 1. チャット本文に verify / captcha の文字や引用があっても誤検知しない
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg">
+          <div class="prose">Please verify your account or solve captcha if asked.</div>
+        </div>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+    const safeRes = window.__MASCOT_BRIDGE__.detectChallenge();
+    expect(safeRes.detected).toBe(false);
+
+    // 2. チャット外の reCAPTCHA iframe を確実に検知する
+    document.body.innerHTML = `
+      <div class="security-modal">
+        <iframe src="https://www.google.com/recaptcha/api2/anchor?k=test"></iframe>
+      </div>
+    `;
+    const capRes = window.__MASCOT_BRIDGE__.detectChallenge();
+    expect(capRes.detected).toBe(true);
+    expect(capRes.kind).toBe('captcha');
+    expect(capRes.matched_selector).toContain('recaptcha');
+
+    // 3. Cloudflare Turnstile を確実に検知する
+    document.body.innerHTML = `
+      <form id="challenge-form">
+        <input type="hidden" name="cf-turnstile-response" value="" />
+      </form>
+    `;
+    const cfRes = window.__MASCOT_BRIDGE__.detectChallenge();
+    expect(cfRes.detected).toBe(true);
+    expect(cfRes.kind).toBe('bot_check');
+
+    // 4. Meta 2FA / checkpoint フォームを確実に検知する
+    document.body.innerHTML = `
+      <form action="/checkpoint/block/">
+        <input name="approvals_code" />
+      </form>
+    `;
+    const mfaRes = window.__MASCOT_BRIDGE__.detectChallenge();
+    expect(mfaRes.detected).toBe(true);
+    expect(mfaRes.kind).toBe('mfa');
   });
 });

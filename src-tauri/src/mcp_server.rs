@@ -1,5 +1,6 @@
 use crate::{
-    ensure_session_window, load_config_internal, run_bridge_action, update_config_internal,
+    ensure_session_window, evaluate_challenge_from_bridge_value, load_config_internal, provider,
+    run_bridge_action, safety, update_config_internal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -217,6 +218,18 @@ pub fn has_pending_job() -> bool {
         store.active_pending_job_id().is_some()
     } else {
         false
+    }
+}
+
+/// チャレンジ検知時に進行中の全 MCP ジョブを即座に失敗終了する（再試行禁止エラー明示）。
+pub fn fail_all_pending_jobs_for_challenge(error_msg: &str) {
+    if let Ok(mut store) = job_store_mutex().lock() {
+        for job in store.jobs.values_mut() {
+            if job.status == JobStatus::Pending {
+                job.status = JobStatus::Failed;
+                job.error_message = Some(error_msg.to_string());
+            }
+        }
     }
 }
 
@@ -862,6 +875,7 @@ pub fn jsonrpc_tool_text(id: Value, text: String, is_error: bool) -> Value {
 }
 
 pub fn handle_initialize(id: Value) -> Value {
+    let spec = provider::current_provider();
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -873,7 +887,7 @@ pub fn handle_initialize(id: Value) -> Value {
                 }
             },
             "serverInfo": {
-                "name": "desktop-mascot-for-muse",
+                "name": spec.mcp_server_name,
                 "version": env!("CARGO_PKG_VERSION")
             }
         }
@@ -881,28 +895,31 @@ pub fn handle_initialize(id: Value) -> Value {
 }
 
 pub fn handle_tools_list(id: Value) -> Value {
+    let spec = provider::current_provider();
+    let send_tool = format!("{}_send_message", spec.mcp_tool_prefix);
+    let reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": {
             "tools": [
                 {
-                    "name": "muse_send_message",
-                    "description": "今開いている Muse チャットにメッセージを送信し、非同期返信待ちジョブを開始します。送信後は返却された job_id を使って muse_get_reply を呼び出してください。",
+                    "name": send_tool,
+                    "description": format!("今開いている {} チャットにメッセージを送信し、非同期返信待ちジョブを開始します。送信後は返却された job_id を使って {} を呼び出してください。", spec.display_name, reply_tool),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "text": {
                                 "type": "string",
-                                "description": "Muse に送信するメッセージ本文"
+                                "description": format!("{} に送信するメッセージ本文", spec.display_name)
                             }
                         },
                         "required": ["text"]
                     }
                 },
                 {
-                    "name": "muse_get_reply",
-                    "description": "muse_send_message で送信したメッセージに対する Muse からの返信を取得します。サーバー側で最大 wait_seconds 秒（既定30秒）待機します。取得した返信は要約・言い換えをせず、そのまま発言としてユーザーに中継してください。",
+                    "name": reply_tool,
+                    "description": format!("{} で送信したメッセージに対する {} からの返信を取得します。サーバー側で最大 wait_seconds 秒（既定30秒）待機します。取得した返信は要約・言い換えをせず、そのまま発言としてユーザーに中継してください。", send_tool, spec.display_name),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1017,14 +1034,25 @@ async fn handle_tools_call(app: &AppHandle, id: Value, params: &Value) -> Value 
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    match tool_name {
-        "muse_send_message" => handle_send_message_tool(app, id, &args).await,
-        "muse_get_reply" => handle_get_reply_tool(app, id, &args).await,
-        _ => jsonrpc_error(id, -32602, format!("Unknown tool: {}", tool_name)),
+    let spec = provider::current_provider();
+    let send_tool = format!("{}_send_message", spec.mcp_tool_prefix);
+    let reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
+
+    if tool_name == send_tool {
+        handle_send_message_tool(app, id, &args).await
+    } else if tool_name == reply_tool {
+        handle_get_reply_tool(app, id, &args).await
+    } else {
+        jsonrpc_error(id, -32602, format!("Unknown tool: {}", tool_name))
     }
 }
 
 async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> Value {
+    // 0. チャレンジ停止ゲート確認（最優先: 再試行禁止を明示して拒否）
+    if safety::is_challenge_blocked() {
+        return jsonrpc_tool_text(id, safety::challenge_gate_status().format_mcp_error(), true);
+    }
+
     let text = args
         .get("text")
         .and_then(|v| v.as_str())
@@ -1062,9 +1090,18 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     };
 
-    // 1. 入力欄・ログイン確認
+    // 1. 入力欄・ログイン・チャレンジ確認
     match run_bridge_action(&session, "check_health", &json!({}), 5000).await {
         Ok(health) => {
+            if let Some(ch) = health.get("challenge") {
+                if evaluate_challenge_from_bridge_value(app, ch) {
+                    return jsonrpc_tool_text(
+                        id,
+                        safety::challenge_gate_status().format_mcp_error(),
+                        true,
+                    );
+                }
+            }
             let input_ok = health
                 .get("r3_input")
                 .and_then(|v| v.get("ok"))
@@ -1089,6 +1126,16 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
                 true,
             );
         }
+    }
+
+    // 1.5. 共通送信レート上限チェック（暴走防止: 最小10秒・3件/分・30件/時）
+    if let Err(rej) = safety::check_and_record_send(safety::SendChannel::Mcp) {
+        crate::append_recovery_log(
+            app,
+            "mcp_rate_limit_rejected",
+            &format!("retry_after_secs={}, reason={}", rej.retry_after_secs, rej.reason),
+        );
+        return jsonrpc_tool_text(id, rej.reason, true);
     }
 
     // 2. Muse 応答生成中ビジーチェック
@@ -1303,6 +1350,12 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
     let mut last_state = "unknown".to_string();
 
     loop {
+        if safety::is_challenge_blocked() {
+            let err_msg = safety::challenge_gate_status().format_mcp_error();
+            fail_all_pending_jobs_for_challenge(&err_msg);
+            return jsonrpc_tool_text(id, err_msg, true);
+        }
+
         // 5分超過チェック
         if let Ok(mut store) = job_store_mutex().lock() {
             if let Some(job) = store.jobs.get_mut(&target_job_id) {
@@ -1313,6 +1366,13 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                     job.error_message = Some(msg.clone());
                     return jsonrpc_tool_text(id, msg, true);
                 }
+            }
+        }
+
+        if let Ok(ch_val) = run_bridge_action(&session, "detect_challenge", &json!({}), 3000).await {
+            if evaluate_challenge_from_bridge_value(app, &ch_val) {
+                let err_msg = safety::challenge_gate_status().format_mcp_error();
+                return jsonrpc_tool_text(id, err_msg, true);
             }
         }
 

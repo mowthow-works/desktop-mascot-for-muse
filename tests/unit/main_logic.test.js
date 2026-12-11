@@ -967,6 +967,9 @@ describe('main.js UI Logic & Regression Suite', () => {
         text: 'はーい！呼んだ？',
         endpointUrl: 'http://127.0.0.1:8080/tts',
         timeoutSec: 15,
+        priority: 'monologue',
+        clientId: 'muse',
+        coordinationEnabled: true,
       });
 
       // 4. 1回目の生成が完了する前に短文のチャット返信が確定して割り込み発生
@@ -2055,6 +2058,266 @@ describe('main.js UI Logic & Regression Suite', () => {
     } finally {
       delete window.__MOCK_STT_RECORDER__;
       delete window.__LAST_STT_RECORDER_HOOK__;
+    }
+  });
+
+  it('Stage 2 (Issue #95): TTS 204 スキップ時に発話中・リップシンクを出さず、voice="none" と 503 fallback_play / バージインが正しく動作すること', async () => {
+    const ttsStatusEl = document.getElementById('mascot-tts-status');
+    const avatarContainer = document.getElementById('avatar-container');
+    const triggerAvatarTouch = () => {
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    };
+    const ttsCalls = [];
+    const releasedLeases = [];
+    let synthResponse = ''; // まずは HTTP 204 スキップ
+    let turnResponse = { status: 'fallback_play', lease_id: null, preempted: false, fallback_play: true };
+    let renewResponse = { ok: true, preempted: false };
+    const playedAudios = [];
+
+    const origAudio = global.Audio;
+    global.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this._listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(ev, fn) {
+        this._listeners[ev] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+      triggerEnd() {
+        if (this._listeners.ended) this._listeners.ended();
+      }
+    };
+
+    try {
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              idle_threshold_sec: 180,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+                voice: 'none',
+                caption: 'none',
+                speaker: 3,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['テスト独り言です'] },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          ttsCalls.push(args);
+          return synthResponse;
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return turnResponse;
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          return renewResponse;
+        }
+        if (cmd === 'release_tts_playback_turn') {
+          releasedLeases.push(args.leaseId);
+          return true;
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1) HTTP 204 スキップ時: voice/caption="none" がそのまま渡り、再生・リップシンクは開始しない
+      document.body.classList.add('mode-mascot');
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+
+      expect(ttsCalls.length).toBe(1);
+      expect(ttsCalls[0].voice).toBe('none');
+      expect(ttsCalls[0].caption).toBe('none');
+      expect(ttsCalls[0].speaker).toBe(3);
+      expect(ttsCalls[0].priority).toBe('monologue');
+      expect(playedAudios.length).toBe(0);
+      expect(ttsStatusEl.dataset.ttsState).toBe('idle');
+
+      // 2) 503 + fallback_play: true 時はリースなしでもそのまま再生される
+      synthResponse = 'data:audio/mpeg;base64,SUQz';
+      turnResponse = { status: 'fallback_play', lease_id: null, preempted: false, fallback_play: true };
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(playedAudios.length).toBe(1);
+      expect(ttsStatusEl.dataset.ttsState).toBe('playing');
+      playedAudios[0].triggerEnd();
+      await vi.advanceTimersByTimeAsync(20);
+
+      // 3) リース取得後に 5 秒ハートビートで preempted: true を受けたら即座に停止＋リース解放される
+      turnResponse = { status: 'acquired', lease_id: 'lease-mono-1', preempted: false, fallback_play: false };
+      renewResponse = { ok: true, preempted: true };
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(playedAudios.length).toBe(2);
+      expect(playedAudios[1].paused).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(playedAudios[1].paused).toBe(true);
+      expect(releasedLeases).toContain('lease-mono-1');
+    } finally {
+      global.Audio = origAudio;
+    }
+  });
+
+  it('Stage 2 (Issue #95): 他マスコット録音中ロック時は固定通知文言を表示し、チャレンジ停止イベントで赤枠・停止状態になること', async () => {
+    const micBtn = document.getElementById('btn-mascot-input-mic');
+    const quickBtn = document.getElementById('btn-mascot-quick-input');
+    const sttStatus = document.getElementById('mascot-stt-status');
+    const avatarContainer = document.getElementById('avatar-container');
+    const limitBadge = document.getElementById('avatar-limit-badge');
+
+    let micStarted = false;
+    window.__MOCK_STT_RECORDER__ = {
+      start: async () => { micStarted = true; },
+      stop: async () => ({ wavBase64: '' }),
+      cancel: () => {},
+    };
+
+    try {
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              stt: { enabled: true, endpoint_url: 'http://127.0.0.1:8081', recording_mode: 'toggle' },
+            },
+            quotes: {},
+          };
+        }
+        if (cmd === 'acquire_stt_recording_lock') {
+          throw new Error('もう片方のマスコットが音声入力中です（終了後にもう一度お試しください）');
+        }
+        return {};
+      });
+
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(20);
+
+      quickBtn.click();
+      micBtn.click();
+      await vi.advanceTimersByTimeAsync(30);
+
+      expect(micStarted).toBe(false);
+      expect(sttStatus.classList.contains('is-error')).toBe(true);
+      expect(sttStatus.textContent).toContain('もう片方のマスコットが音声入力中です');
+
+      // チャレンジ停止イベント受信で赤枠＋「要確認」表示に切り替わること
+      document.body.classList.add('mode-mascot');
+      eventListeners['challenge-state-changed']({
+        payload: {
+          blocked: true,
+          kind: 'captcha',
+          reason: 'reCAPTCHA ウィジェットを検知しました',
+          url: 'https://muse.ai/challenge',
+          matched_selector: 'iframe[src*="recaptcha"]',
+        },
+      });
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      expect(limitBadge.textContent).toBe('要確認');
+      expect(limitBadge.classList.contains('limit-danger')).toBe(true);
+    } finally {
+      delete window.__MOCK_STT_RECORDER__;
+    }
+  });
+
+  it('Stage 2 (Issue #95): 脱出ハッチトグル OFF 時は TTS 再生ターン取得・独り言共有クールダウンを呼ばず単独動作すること', async () => {
+    const avatarContainer = document.getElementById('avatar-container');
+    const triggerAvatarTouch = () => {
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    };
+
+    const calledCmds = [];
+    const playedAudios = [];
+    const origAudio = global.Audio;
+    global.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this._listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(ev, fn) {
+        this._listeners[ev] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      invokeMock.mockImplementation(async (cmd, args) => {
+        calledCmds.push({ cmd, args });
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              idle_threshold_sec: 1,
+              action_interval_sec: 1,
+              monologue_cooldown_enabled: false,
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: false,
+              },
+            },
+            quotes: {
+              touch_reactions: ['単独モードで喋るよ'],
+              default_idle_quotes: ['単独独り言テスト'],
+            },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/mpeg;base64,SUQz';
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 25, remaining_percent: 75, reset_text: '' };
+        return {};
+      });
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      document.body.classList.add('mode-mascot');
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+
+      // TTS 協調 OFF → acquire_tts_playback_turn を呼ばずに即再生
+      expect(playedAudios.length).toBe(1);
+      expect(calledCmds.some((c) => c.cmd === 'acquire_tts_playback_turn')).toBe(false);
+      const synthCall = calledCmds.find((c) => c.cmd === 'synthesize_tts_audio');
+      expect(synthCall.args.coordinationEnabled).toBe(false);
+
+      // 独り言クールダウン OFF → try_claim_monologue_bubble_turn を呼ばない
+      expect(calledCmds.some((c) => c.cmd === 'try_claim_monologue_bubble_turn')).toBe(false);
+    } finally {
+      global.Audio = origAudio;
     }
   });
 });
