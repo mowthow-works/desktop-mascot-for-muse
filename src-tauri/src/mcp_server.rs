@@ -112,11 +112,12 @@ impl JobStore {
         }
         for id in expired {
             if let Some(job) = self.jobs.get_mut(&id) {
+                let provider_name = crate::provider::current_provider().display_name;
                 job.status = JobStatus::Failed;
-                job.error_message = Some(
-                    "Muse からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。"
-                        .to_string(),
-                );
+                job.error_message = Some(format!(
+                    "{} からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。",
+                    provider_name
+                ));
             }
         }
         self.order
@@ -1089,13 +1090,17 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         );
     }
 
+    let spec = crate::provider::current_provider();
+    let provider_name = spec.display_name;
+    let get_reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
+
     if let Ok(mut store) = job_store_mutex().lock() {
         if let Some(pending_id) = store.active_pending_job_id() {
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "現在別のメッセージに対する Muse の返信を待機中です（job_id: {}）。先に muse_get_reply で完了を確認してください。",
-                    pending_id
+                    "現在別のメッセージに対する {} の返信を待機中です（job_id: {}）。先に {} で完了を確認してください。",
+                    provider_name, pending_id, get_reply_tool
                 ),
                 true,
             );
@@ -1107,7 +1112,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         Err(e) => {
             return jsonrpc_tool_text(
                 id,
-                format!("Muse セッション画面を取得できませんでした: {}", e),
+                format!("{} セッション画面を取得できませんでした: {}", provider_name, e),
                 true,
             );
         }
@@ -1133,8 +1138,10 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             if !input_ok {
                 return jsonrpc_tool_text(
                     id,
-                    "Muse チャットの入力欄が見つかりません。セッション画面でログインおよびチャット画面が開かれているか確認してください。"
-                        .to_string(),
+                    format!(
+                        "{} チャットの入力欄が見つかりません。セッション画面でログインおよびチャット画面が開かれているか確認してください。",
+                        provider_name
+                    ),
                     true,
                 );
             }
@@ -1143,8 +1150,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "Muse セッション画面の状態確認に失敗しました（未ログインまたは読み込み中の可能性があります）: {}",
-                    e
+                    "{} セッション画面の状態確認に失敗しました（未ログインまたは読み込み中の可能性があります）: {}",
+                    provider_name, e
                 ),
                 true,
             );
@@ -1161,7 +1168,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         return jsonrpc_tool_text(id, rej.reason, true);
     }
 
-    // 2. Muse 応答生成中ビジーチェック
+    // 2. プロバイダ応答生成中ビジーチェック
     if let Ok(state_val) = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await {
         let state = state_val
             .get("state")
@@ -1171,8 +1178,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "Muse は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
-                    state
+                    "{} は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
+                    provider_name, state
                 ),
                 true,
             );
@@ -1188,7 +1195,10 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         {
             return jsonrpc_tool_text(
                 id,
-                "Muse は現在回答を生成中です。完了後に再度送信してください。".to_string(),
+                format!(
+                    "{} は現在回答を生成中です。完了後に再度送信してください。",
+                    provider_name
+                ),
                 true,
             );
         }
@@ -1225,7 +1235,11 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     if let Err(e) =
         run_bridge_action(&session, "send_message", &json!({ "text": text }), 8000).await
     {
-        return jsonrpc_tool_text(id, format!("Muse へのメッセージ送信に失敗しました: {}", e), true);
+        return jsonrpc_tool_text(
+            id,
+            format!("{} へのメッセージ送信に失敗しました: {}", provider_name, e),
+            true,
+        );
     }
 
     // 5. 送信反映を短時間待ち、末尾 user メッセージのインデックスと観測フラグを確定する
@@ -1282,35 +1296,49 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     jsonrpc_tool_text(
         id,
         format!(
-            "Muse にメッセージを送信しました（job_id: {}）。続けて muse_get_reply を呼び出して返信を取得してください。",
-            job_id
+            "{} にメッセージを送信しました（job_id: {}）。続けて {} を呼び出して返信を取得してください。",
+            provider_name, job_id, get_reply_tool
         ),
         false,
     )
+}
+
+fn resolve_job_id_in_store_for_spec(
+    store: &JobStore,
+    requested_job_id: Option<&str>,
+    spec: &crate::provider::ProviderSpec,
+) -> Result<String, String> {
+    let send_tool = format!("{}_send_message", spec.mcp_tool_prefix);
+    match requested_job_id {
+        Some(jid) => {
+            if !store.jobs.contains_key(jid) {
+                return Err(format!(
+                    "指定された job_id ({}) が見つかりません（マスコット再起動による消失、または無効な ID の可能性があります）。必要に応じて {} からやり直してください。",
+                    jid, send_tool
+                ));
+            }
+            Ok(jid.to_string())
+        }
+        None => store.latest_job_id().ok_or_else(|| {
+            format!(
+                "対象となるジョブが見つかりません。先に {} でメッセージを送信してください。",
+                send_tool
+            )
+        }),
+    }
 }
 
 fn resolve_job_id_in_store(
     store: &JobStore,
     requested_job_id: Option<&str>,
 ) -> Result<String, String> {
-    match requested_job_id {
-        Some(jid) => {
-            if !store.jobs.contains_key(jid) {
-                return Err(format!(
-                    "指定された job_id ({}) が見つかりません（マスコット再起動による消失、または無効な ID の可能性があります）。必要に応じて muse_send_message からやり直してください。",
-                    jid
-                ));
-            }
-            Ok(jid.to_string())
-        }
-        None => store.latest_job_id().ok_or_else(|| {
-            "対象となるジョブが見つかりません。先に muse_send_message でメッセージを送信してください。"
-                .to_string()
-        }),
-    }
+    resolve_job_id_in_store_for_spec(store, requested_job_id, crate::provider::current_provider())
 }
 
 async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Value {
+    let spec = crate::provider::current_provider();
+    let provider_name = spec.display_name;
+    let get_reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
     let requested_job_id = args
         .get("job_id")
         .and_then(|v| v.as_str())
@@ -1349,7 +1377,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                         id,
                         job.error_message
                             .clone()
-                            .unwrap_or_else(|| "Muse の返信取得に失敗しました。".to_string()),
+                            .unwrap_or_else(|| format!("{} の返信取得に失敗しました。", provider_name)),
                         true,
                     );
                 }
@@ -1363,7 +1391,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         Err(e) => {
             return jsonrpc_tool_text(
                 id,
-                format!("Muse セッション画面を取得できませんでした: {}", e),
+                format!("{} セッション画面を取得できませんでした: {}", provider_name, e),
                 true,
             );
         }
@@ -1383,8 +1411,10 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         if let Ok(mut store) = job_store_mutex().lock() {
             if let Some(job) = store.jobs.get_mut(&target_job_id) {
                 if job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS) {
-                    let msg = "Muse からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。"
-                        .to_string();
+                    let msg = format!(
+                        "{} からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。",
+                        provider_name
+                    );
                     job.status = JobStatus::Failed;
                     job.error_message = Some(msg.clone());
                     return jsonrpc_tool_text(id, msg, true);
@@ -1438,8 +1468,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
     jsonrpc_tool_text(
         id,
         format!(
-            "status: pending\nMuse はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 muse_get_reply を呼び出してください。",
-            target_job_id, last_state
+            "status: pending\n{} はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 {} を呼び出してください。",
+            provider_name, target_job_id, last_state, get_reply_tool
         ),
         false,
     )
@@ -1703,6 +1733,23 @@ mod tests {
             resolve_job_id_in_store(&store, Some("job-1")).unwrap(),
             "job-1"
         );
+
+        // Issue #102: Gemini プロバイダ指定時は gemini_send_message が案内され muse_send_message が出ないこと
+        let empty_store = JobStore::default();
+        let gem_empty =
+            resolve_job_id_in_store_for_spec(&empty_store, None, &crate::provider::GEMINI_PROVIDER)
+                .unwrap_err();
+        assert!(gem_empty.contains("gemini_send_message"));
+        assert!(!gem_empty.contains("muse_send_message"));
+
+        let gem_unknown = resolve_job_id_in_store_for_spec(
+            &empty_store,
+            Some("missing-gem-1"),
+            &crate::provider::GEMINI_PROVIDER,
+        )
+        .unwrap_err();
+        assert!(gem_unknown.contains("gemini_send_message"));
+        assert!(!gem_unknown.contains("muse_send_message"));
     }
 
     #[test]

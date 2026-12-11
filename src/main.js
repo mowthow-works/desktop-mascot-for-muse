@@ -414,7 +414,59 @@ let activeProviderInfo = {
 };
 let lastKnownModelName = null;
 let isChallengeBlocked = false;
+let isAutomationChallengeWarningActive = false;
 let activeChallengeState = null;
+
+function getProviderDisplayName() {
+  return (activeProviderInfo && activeProviderInfo.display_name) || 'Muse';
+}
+
+function isAutomationChallengeWarning(state) {
+  // fail-closed: manual_login 由来のみ警告抑止し、automation および未指定時は警告赤を最優先する
+  return Boolean(state && state.blocked && state.origin !== 'manual_login');
+}
+
+function applyProviderBrandingUI() {
+  const displayName = getProviderDisplayName();
+  const supportsUsageLimit = activeProviderInfo?.capabilities?.supports_usage_limit !== false;
+
+  const appTitleEl = document.querySelector('.app-title');
+  if (appTitleEl) appTitleEl.textContent = displayName;
+
+  const avatarPlaceholderEl = document.querySelector('.avatar-placeholder-text');
+  if (avatarPlaceholderEl) avatarPlaceholderEl.textContent = displayName;
+
+  if (btnOpenBrowser) {
+    btnOpenBrowser.title = `ブラウザで ${displayName} を開く (R6)`;
+  }
+  if (mascotInputField) {
+    mascotInputField.placeholder = `${displayName} に質問... (Enterで送信 / Escで閉じる)`;
+  }
+  if (chatInput && !chatInput.disabled) {
+    chatInput.placeholder = `${displayName} にメッセージを入力... (Enterで送信)`;
+  }
+  const hotkeyTipEl = document.querySelector('.hotkey-tip');
+  if (hotkeyTipEl && activeProviderInfo?.default_hotkey) {
+    hotkeyTipEl.innerHTML = `ホットキー: <kbd>${activeProviderInfo.default_hotkey}</kbd>`;
+  }
+  if (mascotBubbleTitle && currentBubbleKind === 'message') {
+    mascotBubbleTitle.textContent = displayName;
+  }
+
+  const limitTitleEl = document.querySelector('.limit-title');
+  const btnRefreshLimitEl = document.getElementById('btn-refresh-limit');
+  if (supportsUsageLimit) {
+    if (avatarNameEl) avatarNameEl.title = 'クリックで利用枠を最新化 / ドラッグで移動';
+    if (limitTitleEl) limitTitleEl.textContent = '利用枠 (Weekly)';
+    if (btnRefreshLimitEl) btnRefreshLimitEl.title = '利用枠を再取得';
+    if (healthR5) healthR5.title = 'R5: 利用枠セレクタ';
+  } else {
+    if (avatarNameEl) avatarNameEl.title = 'クリックでモデル・状態を最新化 / ドラッグで移動';
+    if (limitTitleEl) limitTitleEl.textContent = 'モデル / 状態';
+    if (btnRefreshLimitEl) btnRefreshLimitEl.title = 'モデル・状態を再取得';
+    if (healthR5) healthR5.title = 'R5: モデル表示セレクタ';
+  }
+}
 
 // ==========================================
 // TTS連動 PNGTuber 4段階リップシンク制御 (Issue #80)
@@ -1642,7 +1694,7 @@ function applyMascotBubbleAppearance(kind) {
     } else if (resolvedKind === 'quote') {
       mascotBubbleTitle.textContent = '💭 ひとりごと';
     } else {
-      mascotBubbleTitle.textContent = 'Muse';
+      mascotBubbleTitle.textContent = getProviderDisplayName();
     }
   }
 }
@@ -1776,7 +1828,7 @@ function hideMascotBubble() {
     mascotBubble.title = 'クリックで通常画面を開く';
   }
   if (mascotBubbleTitle) {
-    mascotBubbleTitle.textContent = 'Muse';
+    mascotBubbleTitle.textContent = getProviderDisplayName();
   }
   if (mascotBubbleOptions) {
     mascotBubbleOptions.classList.add('hidden');
@@ -1873,36 +1925,82 @@ async function checkForAppUpdate(forceCheck = false) {
 }
 
 // ==========================================
-// マスコット クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68)
+// マスコット クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68, #102)
 // ==========================================
-const MASCOT_QUICK_SHORTCUTS = [
-  {
-    id: 'organize-memory',
-    label: '物忘れが多いから改善して',
-    tooltip: 'Museの覚えたことが古くなったり、思い違いが増えてきたと感じたら',
-    prompt: '私のメモリ（MEMORY.md）を棚卸しして。重複や古くなった情報があれば整理して、圧縮できそうな項目があれば提案して。',
-  },
-  {
-    id: 'reset-chat',
-    label: '会話を仕切り直して',
-    tooltip: '会話が長くなって重く感じたら。要約して新しいチャットへ引き継ぎます',
-    prompt: 'この会話が長くなってきたので、ここまでの内容を要約して引き継ぎメモを作って。新しいチャットでも続けられる形にして。',
-  },
-  {
-    id: 'how-to-use',
-    label: '便利な使い方を教えて',
-    tooltip: 'まだ知らない便利な使い方を教えてほしいときに',
-    prompt: 'Muse の便利な使い方を、初心者向けに3つだけ教えて。私の使い方に合いそうなものから。',
-  },
-  {
-    id: 'daily-summary',
-    label: '今日のことをまとめて',
-    tooltip: '一日の終わりに、今日のやりとりを振り返りたいときに',
-    prompt: '今日、私がやったこと・話したことを振り返って、短くまとめて。',
-  },
-];
+const MASCOT_QUICK_SHORTCUTS_BY_PROVIDER = {
+  muse: [
+    {
+      id: 'organize-memory',
+      label: '物忘れが多いから改善して',
+      tooltip: 'Museの覚えたことが古くなったり、思い違いが増えてきたと感じたら',
+      prompt: '私のメモリ（MEMORY.md）を棚卸しして。重複や古くなった情報があれば整理して、圧縮できそうな項目があれば提案して。',
+    },
+    {
+      id: 'reset-chat',
+      label: '会話を仕切り直して',
+      tooltip: '会話が長くなって重く感じたら。要約して新しいチャットへ引き継ぎます',
+      prompt: 'この会話が長くなってきたので、ここまでの内容を要約して引き継ぎメモを作って。新しいチャットでも続けられる形にして。',
+    },
+    {
+      id: 'how-to-use',
+      label: '便利な使い方を教えて',
+      tooltip: 'まだ知らない便利な使い方を教えてほしいときに',
+      prompt: 'Muse の便利な使い方を、初心者向けに3つだけ教えて。私の使い方に合いそうなものから。',
+    },
+    {
+      id: 'daily-summary',
+      label: '今日のことをまとめて',
+      tooltip: '一日の終わりに、今日のやりとりを振り返りたいときに',
+      prompt: '今日、私がやったこと・話したことを振り返って、短くまとめて。',
+    },
+  ],
+  gemini: [
+    {
+      id: 'organize-context',
+      label: 'ここまでの前提を整理して',
+      tooltip: '会話の前提や条件が散らかってきたと感じたら',
+      prompt: 'ここまでの会話で決まった前提・ルール・決定事項を箇条書きで整理して、抜け漏れがあれば教えて。',
+    },
+    {
+      id: 'reset-chat',
+      label: '会話を仕切り直して',
+      tooltip: '会話が長くなって重く感じたら。要約して新しいチャットへ引き継ぎます',
+      prompt: 'この会話が長くなってきたので、ここまでの内容を要約して引き継ぎメモを作って。新しいチャットでも続けられる形にして。',
+    },
+    {
+      id: 'how-to-use',
+      label: '便利な使い方を教えて',
+      tooltip: 'まだ知らない便利な使い方を教えてほしいときに',
+      prompt: 'Gemini の便利な使い方を、初心者向けに3つだけ教えて。私の使い方に合いそうなものから。',
+    },
+    {
+      id: 'thread-summary',
+      label: 'この会話をまとめて',
+      tooltip: 'ここまでのやりとりの要点を短く振り返りたいときに',
+      prompt: 'この会話で話したこと・決まったことを、要点だけ短くまとめて。',
+    },
+  ],
+};
 
-const DEFAULT_SHORTCUT_NOTE = '押すと入力欄に入ります（送信で1ターン消費）';
+function getActiveQuickShortcuts() {
+  const key = (activeProviderInfo && activeProviderInfo.key) || 'muse';
+  return MASCOT_QUICK_SHORTCUTS_BY_PROVIDER[key] || MASCOT_QUICK_SHORTCUTS_BY_PROVIDER.muse;
+}
+
+function getDefaultShortcutNote() {
+  if (activeProviderInfo?.capabilities?.supports_usage_limit === false) {
+    return '押すと入力欄に入ります（手動送信・Enter で送信）';
+  }
+  return '押すと入力欄に入ります（送信で1ターン消費）';
+}
+
+function getSelectedShortcutNote() {
+  if (activeProviderInfo?.capabilities?.supports_usage_limit === false) {
+    return '確認して Enter で送信できます（手動送信）';
+  }
+  return '確認して Enter で送信できます（1ターン消費）';
+}
+
 let activeShortcutPrompt = '';
 
 function resetMascotShortcutSelection() {
@@ -1913,7 +2011,7 @@ function resetMascotShortcutSelection() {
     });
   }
   if (mascotShortcutNote) {
-    mascotShortcutNote.textContent = DEFAULT_SHORTCUT_NOTE;
+    mascotShortcutNote.textContent = getDefaultShortcutNote();
     mascotShortcutNote.classList.remove('is-selected');
   }
 }
@@ -1927,7 +2025,7 @@ function applyMascotShortcut(item, chipEl) {
   }
   mascotInputField.value = item.prompt;
   if (mascotShortcutNote) {
-    mascotShortcutNote.textContent = '確認して Enter で送信できます（1ターン消費）';
+    mascotShortcutNote.textContent = getSelectedShortcutNote();
     mascotShortcutNote.classList.add('is-selected');
   }
   playTouchReactionSound();
@@ -1942,7 +2040,7 @@ function applyMascotShortcut(item, chipEl) {
 function renderMascotShortcuts() {
   if (!mascotShortcutChips) return;
   mascotShortcutChips.innerHTML = '';
-  MASCOT_QUICK_SHORTCUTS.forEach((item) => {
+  getActiveQuickShortcuts().forEach((item) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'mascot-shortcut-chip';
@@ -1956,6 +2054,9 @@ function renderMascotShortcuts() {
     });
     mascotShortcutChips.appendChild(btn);
   });
+  if (mascotShortcutNote && !activeShortcutPrompt) {
+    mascotShortcutNote.textContent = getDefaultShortcutNote();
+  }
 }
 
 function openMascotInput(options = {}) {
@@ -2518,7 +2619,7 @@ async function runHealthCheck() {
     } else {
       chatInput.disabled = false;
       btnSendMessage.disabled = false;
-      chatInput.placeholder = 'Muse にメッセージを入力... (Enterで送信)';
+      chatInput.placeholder = `${getProviderDisplayName()} にメッセージを入力... (Enterで送信)`;
     }
   } catch (err) {
     console.warn('runHealthCheck error:', err);
@@ -3502,12 +3603,17 @@ function claimMonologueAndShow(quote, durationMs) {
 function applyChallengeState(state) {
   activeChallengeState = state && typeof state === 'object' ? state : null;
   const blocked = Boolean(activeChallengeState && activeChallengeState.blocked);
-  const wasBlocked = isChallengeBlocked;
+  const isAutomationWarn = isAutomationChallengeWarning(activeChallengeState);
+  const wasAutomationWarn = isAutomationChallengeWarningActive;
   isChallengeBlocked = blocked;
+  isAutomationChallengeWarningActive = isAutomationWarn;
 
-  if (blocked) {
+  // Stage 3 (#97) / #98 整合:
+  // automation 由来の停止時のみ赤枠・要確認バッジ・停止警告吹き出しを最優先表示する。
+  // manual_login 由来の一時 2FA 中はユーザーが手動ログイン中のため警告を重ねず、通常の未ログイン表示（要ログイン赤枠）へ委ねる。
+  if (isAutomationWarn) {
     if (avatarContainer) {
-      avatarContainer.classList.remove('limit-safe', 'limit-warn');
+      avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-neutral');
       avatarContainer.classList.add('limit-danger');
     }
     if (avatarLimitBadgeEl) {
@@ -3515,7 +3621,7 @@ function applyChallengeState(state) {
       avatarLimitBadgeEl.className = 'avatar-limit-badge limit-danger';
       avatarLimitBadgeEl.title = `確認画面検知のため自動連携停止中（${activeChallengeState.reason || ''}）`;
     }
-    if (!wasBlocked && document.body.classList.contains('mode-mascot')) {
+    if (!wasAutomationWarn && document.body.classList.contains('mode-mascot')) {
       const reason = activeChallengeState.reason || '確認画面（CAPTCHA / 本人確認等）を検知しました';
       playLupinTyping(
         `⚠️ ${reason}。アカウント保護のため自動連携を停止しました。セッション画面で手動対応後、トレイメニューの「確認完了・連携を再開」を押してください。`,
@@ -3523,7 +3629,7 @@ function applyChallengeState(state) {
         { kind: 'notice', skipTts: true }
       );
     }
-  } else if (wasBlocked) {
+  } else if (wasAutomationWarn) {
     loadUsageLimit(false);
     if (document.body.classList.contains('mode-mascot')) {
       playLupinTyping('確認完了を確認しました。自動連携を再開します。', [], { kind: 'notice', skipTts: true });
@@ -3543,9 +3649,11 @@ function applyProviderModelStatusDisplay({ modelName = null, sessionState = 'rea
     sessionState === 'logged_out' ? 'logged_out'
       : (sessionState === 'generating' ? 'generating' : 'ready');
 
+  // Issue #98: Gemini 平常時（待機・ログイン維持）は灰色（limit-neutral: 状態表示なしの明示）
+  // 生成中は黄（limit-warn）、未ログイン・automation 要確認は赤（limit-danger）
   const levelClass =
     normalizedState === 'logged_out' ? 'limit-danger'
-      : (normalizedState === 'generating' ? 'limit-warn' : 'limit-safe');
+      : (normalizedState === 'generating' ? 'limit-warn' : 'limit-neutral');
   const statusLabel =
     normalizedState === 'logged_out' ? 'セッション切れ'
       : (normalizedState === 'generating' ? '生成中...' : '待機中');
@@ -3554,7 +3662,7 @@ function applyProviderModelStatusDisplay({ modelName = null, sessionState = 'rea
       : (normalizedState === 'generating' ? '60%' : '100%');
   const statusColor =
     normalizedState === 'logged_out' ? 'var(--color-danger)'
-      : (normalizedState === 'generating' ? 'var(--color-warn)' : 'var(--color-safe)');
+      : (normalizedState === 'generating' ? 'var(--color-warn)' : 'var(--color-neutral)');
 
   if (planBadge) {
     planBadge.textContent = effectiveModel || activeProviderInfo.display_name || 'Gemini';
@@ -3570,6 +3678,8 @@ function applyProviderModelStatusDisplay({ modelName = null, sessionState = 'rea
       limitProgressBar.classList.add('warn');
     } else if (normalizedState === 'logged_out') {
       limitProgressBar.classList.add('danger');
+    } else {
+      limitProgressBar.classList.add('neutral');
     }
   }
   if (limitResetText) {
@@ -3579,10 +3689,10 @@ function applyProviderModelStatusDisplay({ modelName = null, sessionState = 'rea
         : (effectiveModel ? `モデル: ${effectiveModel}` : 'モデル情報を取得中...');
   }
 
-  // チャレンジ検知停止中は「要確認」の赤枠表示を上書きしない
-  if (!isChallengeBlocked) {
+  // automation 由来チャレンジ停止中は「要確認」の赤枠表示を上書きしない
+  if (!isAutomationChallengeWarningActive) {
     if (avatarContainer) {
-      avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+      avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger', 'limit-neutral');
       avatarContainer.classList.add(levelClass);
     }
     if (avatarLimitBadgeEl) {
@@ -3737,7 +3847,7 @@ async function loadChatMessages() {
     console.warn('loadChatMessages error:', err);
     // メッセージがまだないか未ログイン
     if (chatMessagesContainer.children.length === 0 || chatMessagesContainer.querySelector('.chat-placeholder')) {
-      showEmptyPlaceholder('Muse のメッセージが見つかりません。セッション画面でログインしてください。');
+      showEmptyPlaceholder(`${getProviderDisplayName()} のメッセージが見つかりません。セッション画面でログインしてください。`);
       statusDot.className = 'status-dot warning';
     }
   } finally {
@@ -4016,10 +4126,10 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
         }
 
         // マスコットのアバター外枠色とグロー効果を連動 (Issue #19)
-        // チャレンジ検知停止中は「要確認」の赤枠表示を上書きしない (Issue #95)
-        if (!isChallengeBlocked) {
+        // automation 由来チャレンジ停止中は「要確認」の赤枠表示を上書きしない (Issue #95, #98)
+        if (!isAutomationChallengeWarningActive) {
           if (avatarContainer) {
-            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger', 'limit-neutral');
             avatarContainer.classList.add(`limit-${limitLevel}`);
           }
 
@@ -4039,10 +4149,10 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
         if (!curBadge || curBadge === '--%') {
           limitPercentText.textContent = '--%';
           limitProgressBar.style.width = '0%';
-          if (avatarContainer) {
-            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+          if (avatarContainer && !isAutomationChallengeWarningActive) {
+            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger', 'limit-neutral');
           }
-          if (avatarLimitBadgeEl) {
+          if (avatarLimitBadgeEl && !isAutomationChallengeWarningActive) {
             avatarLimitBadgeEl.textContent = '--%';
             avatarLimitBadgeEl.className = 'avatar-limit-badge';
           }
@@ -4905,6 +5015,8 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (activeProviderInfo.window_title) {
         document.title = activeProviderInfo.window_title;
       }
+      applyProviderBrandingUI();
+      renderMascotShortcuts();
     }
   } catch (_) {}
   try {

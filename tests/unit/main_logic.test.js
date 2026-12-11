@@ -2423,15 +2423,78 @@ describe('main.js UI Logic & Regression Suite', () => {
       await eventListeners['settings-updated']();
       await vi.advanceTimersByTimeAsync(100);
 
-      // 1) モデル名バッジ & 緑枠 (ready)
+      // 1) Issue #98: モデル名バッジ & 平常時は灰色枠 (limit-neutral: 状態表示なしの明示)
       expect(limitBadge.textContent).toBe('Pro');
-      expect(avatarContainer.classList.contains('limit-safe')).toBe(true);
+      expect(avatarContainer.classList.contains('limit-neutral')).toBe(true);
+      expect(avatarContainer.classList.contains('limit-safe')).toBe(false);
 
-      // 2) 未ログイン時は「要ログイン」＋赤枠
+      // 1.5) 生成中は黄枠 (limit-warn)
+      currentModelState = { state: 'working', statusText: '回答を生成中...', session_state: 'generating', model_name: 'Pro' };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(avatarContainer.classList.contains('limit-warn')).toBe(true);
+      expect(avatarContainer.classList.contains('limit-neutral')).toBe(false);
+
+      // 2) 未ログイン時は「要ログイン」＋赤枠 (limit-danger)
       currentModelState = { state: 'idle', statusText: '未ログイン', session_state: 'logged_out', model_name: null };
       await vi.advanceTimersByTimeAsync(3100);
       expect(limitBadge.textContent).toBe('要ログイン');
       expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+
+      // 2.5) Issue #98: manual_login 由来チャレンジでは要確認警告を重ねず「要ログイン」を維持し、
+      //      automation 由来チャレンジのみ赤枠＋「要確認」＋警告吹き出しを最優先表示する
+      document.body.classList.add('mode-mascot');
+      const mascotBubble = document.getElementById('mascot-bubble');
+      mascotBubble.classList.add('hidden');
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: true, origin: 'manual_login', kind: 'mfa', reason: '2段階認証' },
+      });
+      expect(limitBadge.textContent).toBe('要ログイン');
+      expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: true, origin: 'automation', kind: 'captcha', reason: 'CAPTCHA検知' },
+      });
+      expect(limitBadge.textContent).toBe('要確認');
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      expect(mascotBubble.classList.contains('hidden')).toBe(false);
+      // automation 停止中に通常状態同期が来ても赤枠・要確認を上書きしない
+      currentModelState = { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(limitBadge.textContent).toBe('要確認');
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      // 解除後は平常時（灰色枠）へ戻る
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: false, origin: '', kind: 'none', reason: '' },
+      });
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(limitBadge.textContent).toBe('Pro');
+      expect(avatarContainer.classList.contains('limit-neutral')).toBe(true);
+
+      // 2.8) Issue #102: Gemini 時の便利メッセージ（おまかせショートカット）＆UI文言に Muse 専用文言が混入しないこと
+      const shortcutChips = Array.from(document.querySelectorAll('#mascot-shortcut-chips .mascot-shortcut-chip'));
+      expect(shortcutChips.length).toBe(4);
+      const chipLabels = shortcutChips.map((el) => el.textContent);
+      expect(chipLabels).toEqual([
+        'ここまでの前提を整理して',
+        '会話を仕切り直して',
+        '便利な使い方を教えて',
+        'この会話をまとめて',
+      ]);
+      for (const chip of shortcutChips) {
+        expect(chip.title).not.toContain('Muse');
+        expect(chip.title).not.toContain('MEMORY.md');
+      }
+      // 「便利な使い方を教えて」押下で Gemini 向けプロンプトと手動送信注記が入ること
+      const inputField = document.getElementById('mascot-input-field');
+      const shortcutNote = document.getElementById('mascot-shortcut-note');
+      shortcutChips[2].click();
+      expect(inputField.value).toContain('Gemini の便利な使い方');
+      expect(inputField.value).not.toContain('Muse');
+      expect(shortcutNote.textContent).not.toContain('1ターン消費');
+      expect(inputField.placeholder).toContain('Gemini');
+      expect(inputField.placeholder).not.toContain('Muse');
+      expect(document.getElementById('chat-input').placeholder).toContain('Gemini');
+      expect(document.querySelector('.mascot-bubble-title').textContent).toBe('Gemini');
 
       // 3) supports_live_quotes = false なので設定が enabled: true でも send_live_quotes_wake は一切呼ばれない
       expect(calledCmds.some((c) => c.cmd === 'send_live_quotes_wake')).toBe(false);
@@ -2439,7 +2502,6 @@ describe('main.js UI Logic & Regression Suite', () => {
       expect(calledCmds.some((c) => c.cmd === 'get_avatar_data_url')).toBe(false);
 
       // 5) 手動アバター名変更イベントと縮退運転通知イベントが反映されること
-      document.body.classList.add('mode-mascot');
       eventListeners['avatar-name-changed']({ payload: 'ジェミニちゃん' });
       expect(avatarNameText.textContent).toBe('ジェミニちゃん');
 

@@ -13,6 +13,7 @@
   --color-safe: #10b981;
   --color-warn: #f59e0b;
   --color-danger: #ef4444;
+  --color-neutral: #94a3b8;
 
   --card-bg: rgba(24, 32, 47, 0.65);
   --bubble-assistant: rgba(30, 41, 59, 0.85);
@@ -449,6 +450,10 @@ body {
 
 .progress-bar.danger {
   background: linear-gradient(90deg, #ef4444, #f87171);
+}
+
+.progress-bar.neutral {
+  background: linear-gradient(90deg, #64748b, #94a3b8);
 }
 
 .limit-footer {
@@ -966,6 +971,15 @@ body.mode-mascot .avatar-wrapper.limit-danger.is-hovered {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65), 0 0 24px rgba(239, 68, 68, 0.85);
 }
 
+/* Gemini 平常時（状態表示なしの明示: Issue #98） */
+body.mode-mascot .avatar-wrapper.limit-neutral {
+  border-color: rgba(148, 163, 184, 0.78);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 12px rgba(148, 163, 184, 0.25);
+}
+body.mode-mascot .avatar-wrapper.limit-neutral.is-hovered {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65), 0 0 18px rgba(148, 163, 184, 0.45);
+}
+
 body.mode-mascot .avatar-wrapper.is-hovered {
   transform: scale(1.05);
 }
@@ -1110,6 +1124,11 @@ body.mode-mascot .avatar-name.refreshing {
 .avatar-limit-badge.limit-danger {
   color: var(--color-danger);
   background: rgba(239, 68, 68, 0.22);
+}
+
+.avatar-limit-badge.limit-neutral {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.16);
 }
 
 /* アップデート通知バッジ (Issue #70: 通常・マスコット両モード共通表示) */

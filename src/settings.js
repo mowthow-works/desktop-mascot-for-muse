@@ -546,6 +546,14 @@ async function loadConfigs() {
     if (settingsHeaderTitle && activeProviderInfo.display_name) {
       settingsHeaderTitle.textContent = `Desktop Mascot for ${activeProviderInfo.display_name} 設定`;
     }
+    const ttsReadingHint = document.getElementById('tts-reading-hint');
+    if (ttsReadingHint && activeProviderInfo.display_name) {
+      ttsReadingHint.textContent = `ひとりごと・タッチ反応・${activeProviderInfo.display_name}返信を文単位で読み上げます（コード・URL・1000文字超は除外）`;
+    }
+    const mcpCardDesc = document.getElementById('mcp-card-desc');
+    if (mcpCardDesc && activeProviderInfo.display_name) {
+      mcpCardDesc.textContent = `Antigravity などの外部 MCP クライアントから、ログイン済み ${activeProviderInfo.display_name} チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。アカウント安全のため、MCP 送信には共通レート上限（最小 10 秒間隔 / 最大 3 件/分 / 最大 30 件/時）が自動適用されます。`;
+    }
     if (mcpPortHint && activeProviderInfo.default_mcp_port) {
       mcpPortHint.textContent = `既定は ${activeProviderInfo.default_mcp_port} です。他アプリと競合する場合は変更してください。`;
     }

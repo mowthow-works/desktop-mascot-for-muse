@@ -1214,6 +1214,11 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     // MCP スニペットが gemini-mascot / 18766 であること
     await expect(page.locator('#mcp-config-snippet')).toHaveValue(/"gemini-mascot"/);
     await expect(page.locator('#mcp-config-snippet')).toHaveValue(/18766/);
+    // Issue #102: 設定画面の TTS ヒント・MCP 説明文が Gemini 向けに動的化されていること
+    await expect(page.locator('#tts-reading-hint')).toContainText('Gemini返信');
+    await expect(page.locator('#tts-reading-hint')).not.toContainText('Muse返信');
+    await expect(page.locator('#mcp-card-desc')).toContainText('ログイン済み Gemini チャット');
+    await expect(page.locator('#mcp-card-desc')).not.toContainText('Muse チャット');
     // タブ2 のライブつぶやきカードが非表示であること
     await page.locator('.tab-btn[data-tab="tab-quotes"]').click();
     await expect(page.locator('#live-quotes-enabled')).toBeHidden();
@@ -1231,5 +1236,90 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(savePlugin.args.setting.tts.voice).toBe('none');
     expect(savePlugin.args.setting.tts.caption).toBe('');
     expect(savePlugin.args.setting.tts.speaker).toBe(3);
+  });
+
+  test('Issue #98, #102: Gemini マスコット画面で平常時灰色枠・生成中黄枠・未ログイン赤枠と Gemini 向けおまかせショートカット／プレースホルダーが表示されること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__GEMINI_E2E_STATE__ = { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+      window.__TAURI_LISTENERS__ = {};
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === 'get_provider_info') {
+              return {
+                id: 'gemini',
+                key: 'gemini',
+                display_name: 'Gemini',
+                window_title: 'Desktop Mascot for Gemini',
+                default_avatar_name: 'ハッピー',
+                default_hotkey: 'Ctrl+Shift+G',
+                default_mcp_port: 18766,
+                capabilities: {
+                  supports_usage_limit: false,
+                  supports_model_name_badge: true,
+                  syncs_avatar_name_from_session: false,
+                  supports_remote_avatar_video: false,
+                  supports_custom_session_url: true,
+                  supports_live_quotes: false,
+                },
+              };
+            }
+            if (cmd === 'get_gadget_config') {
+              return { size_mode: 'mascot', mascot_scale: 'standard', avatar_name: 'ハッピー', message_limit: 5 };
+            }
+            if (cmd === 'get_challenge_status') {
+              return { blocked: false, origin: '', kind: 'none', reason: '' };
+            }
+            if (cmd === 'get_avatar_state') {
+              return window.__GEMINI_E2E_STATE__;
+            }
+            if (cmd === 'get_usage_limit') {
+              return { plan_name: 'Pro', model_name: 'Pro', session_state: window.__GEMINI_E2E_STATE__.session_state, used_percent: null, remaining_percent: null, reset_text: '' };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return { setting: { sound_enabled: false, stt: { enabled: false } }, quotes: { touch_reactions: ['はーい'] } };
+            }
+            if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [], setting: {}, quotes: {} };
+            if (cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+            if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: 'こんにちは！' }];
+            if (cmd === 'check_bridge_health') return { r1_avatar: { ok: false }, r2_messages: { ok: true }, r3_input: { ok: true }, r5_limit: { ok: true } };
+            return {};
+          },
+        },
+        event: {
+          listen: async (name, cb) => {
+            window.__TAURI_LISTENERS__[name] = cb;
+            return () => {};
+          },
+        },
+      };
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    // 1. Issue #98: 平常時は灰色枠 (limit-neutral) かつ緑枠 (limit-safe) ではないこと
+    const avatar = page.locator('#avatar-container');
+    await expect(avatar).toHaveClass(/limit-neutral/);
+    await expect(avatar).not.toHaveClass(/limit-safe/);
+    await expect(page.locator('#avatar-limit-badge')).toHaveText('Pro');
+    await expect(page.locator('#avatar-limit-badge')).toHaveClass(/limit-neutral/);
+
+    // 2. Issue #102: クイック入力バーを展開し、Gemini 向けショートカット4件・注記・プレースホルダーを確認
+    await avatar.click({ button: 'right' });
+    await expect(page.locator('#mascot-input-bar')).toBeVisible();
+    await expect(page.locator('#mascot-input-field')).toHaveAttribute('placeholder', /Gemini に質問/);
+    await expect(page.locator('#mascot-shortcut-note')).toContainText('手動送信');
+    await expect(page.locator('#mascot-shortcut-note')).not.toContainText('1ターン消費');
+
+    const chips = page.locator('#mascot-shortcut-chips .mascot-shortcut-chip');
+    await expect(chips).toHaveCount(4);
+    await expect(chips.nth(0)).toHaveText('ここまでの前提を整理して');
+    await expect(chips.nth(2)).toHaveText('便利な使い方を教えて');
+    await expect(chips.nth(3)).toHaveText('この会話をまとめて');
+
+    await chips.nth(2).click();
+    await expect(page.locator('#mascot-input-field')).toHaveValue(/Gemini の便利な使い方/);
+    await expect(page.locator('#mascot-input-field')).not.toHaveValue(/Muse/);
   });
 });
