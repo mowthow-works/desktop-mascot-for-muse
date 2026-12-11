@@ -116,6 +116,26 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
 };
 
 // 状態保持
+let activeProviderInfo = {
+  key: 'muse',
+  display_name: 'Muse',
+  window_title: 'Desktop Mascot for Muse',
+  settings_window_title: 'Desktop Mascot for Muse - 設定',
+  default_avatar_name: 'ラッキー',
+  default_session_url: 'https://muse.ai/?__pwa=1',
+  default_hotkey: 'Ctrl+Shift+M',
+  default_mcp_port: 18765,
+  mcp_server_name: 'desktop-mascot-for-muse',
+  mcp_tool_prefix: 'muse',
+  capabilities: {
+    supports_usage_limit: true,
+    supports_model_name_badge: false,
+    syncs_avatar_name_from_session: true,
+    supports_remote_avatar_video: true,
+    supports_custom_session_url: false,
+    supports_live_quotes: true
+  }
+};
 let currentSetting = {};
 let currentQuotes = {
   touch_reactions: [],
@@ -127,7 +147,12 @@ let currentQuotes = {
 const tabs = document.querySelectorAll('.tab-btn');
 const tabPanes = document.querySelectorAll('.tab-pane');
 
+const settingsHeaderTitle = document.getElementById('settings-header-title');
 const inputAvatarName = document.getElementById('input-avatar-name');
+const inputAvatarNameManual = document.getElementById('input-avatar-name-manual');
+const inputDefaultSessionUrl = document.getElementById('input-default-session-url');
+const btnFillCurrentSessionUrl = document.getElementById('btn-fill-current-session-url');
+const mcpPortHint = document.getElementById('mcp-port-hint');
 const inputIdleThreshold = document.getElementById('input-idle-threshold');
 const inputActionInterval = document.getElementById('input-action-interval');
 const inputDefaultDuration = document.getElementById('input-default-duration');
@@ -501,18 +526,43 @@ async function loadConfigs() {
     if (toggleTtsCoordination) toggleTtsCoordination.checked = ttsCfg.coordination_enabled !== false;
     if (toggleMonologueCooldown) toggleMonologueCooldown.checked = currentSetting.monologue_cooldown_enabled !== false;
 
-    // プロバイダ capability に基づく設定カードの表示切替 (Stage 2)
+    // プロバイダ capability に基づく設定カードの表示切替 (Stage 2 / Stage 3)
     try {
       const pInfo = await invoke('get_provider_info');
-      if (pInfo && pInfo.capabilities) {
-        document.querySelectorAll('[data-capability]').forEach((el) => {
-          const capKey = el.getAttribute('data-capability');
-          if (capKey && Object.prototype.hasOwnProperty.call(pInfo.capabilities, capKey)) {
-            el.style.display = pInfo.capabilities[capKey] ? '' : 'none';
+      if (pInfo && typeof pInfo === 'object' && pInfo.key) {
+        activeProviderInfo = {
+          ...activeProviderInfo,
+          ...pInfo,
+          capabilities: {
+            ...activeProviderInfo.capabilities,
+            ...(pInfo.capabilities || {})
           }
-        });
+        };
       }
     } catch (_) {}
+    if (activeProviderInfo.settings_window_title) {
+      document.title = activeProviderInfo.settings_window_title;
+    }
+    if (settingsHeaderTitle && activeProviderInfo.display_name) {
+      settingsHeaderTitle.textContent = `Desktop Mascot for ${activeProviderInfo.display_name} 設定`;
+    }
+    if (mcpPortHint && activeProviderInfo.default_mcp_port) {
+      mcpPortHint.textContent = `既定は ${activeProviderInfo.default_mcp_port} です。他アプリと競合する場合は変更してください。`;
+    }
+    if (activeProviderInfo.capabilities) {
+      document.querySelectorAll('[data-capability]').forEach((el) => {
+        const capKey = el.getAttribute('data-capability');
+        if (capKey && Object.prototype.hasOwnProperty.call(activeProviderInfo.capabilities, capKey)) {
+          el.style.display = activeProviderInfo.capabilities[capKey] ? '' : 'none';
+        }
+      });
+      document.querySelectorAll('[data-capability-not]').forEach((el) => {
+        const capKey = el.getAttribute('data-capability-not');
+        if (capKey && Object.prototype.hasOwnProperty.call(activeProviderInfo.capabilities, capKey)) {
+          el.style.display = activeProviderInfo.capabilities[capKey] ? 'none' : '';
+        }
+      });
+    }
     // 設定画面を開いたときに自動検出を実行（常時ポーリングはしない）
     runTtsHealthCheck({ silent: true });
 
@@ -546,6 +596,12 @@ async function loadConfigs() {
     try {
       const gConfig = await invoke('get_gadget_config');
       if (gConfig) {
+        if (inputAvatarNameManual) {
+          inputAvatarNameManual.value = (gConfig.avatar_name || activeProviderInfo.default_avatar_name || 'Gemini').trim();
+        }
+        if (inputDefaultSessionUrl) {
+          inputDefaultSessionUrl.value = typeof gConfig.default_session_url === 'string' ? gConfig.default_session_url : '';
+        }
         if (gConfig.mascot_scale) {
           const targetRadio = document.querySelector(`input[name="mascot-scale"][value="${gConfig.mascot_scale}"]`);
           if (targetRadio) targetRadio.checked = true;
@@ -2659,6 +2715,24 @@ btnSave.addEventListener('click', async () => {
       await invoke('set_update_notify_enabled', { enabled: toggleUpdateNotifyEnabled.checked });
     }
 
+    if (
+      activeProviderInfo.capabilities &&
+      activeProviderInfo.capabilities.syncs_avatar_name_from_session === false &&
+      inputAvatarNameManual
+    ) {
+      const nextAvatarName = inputAvatarNameManual.value.trim();
+      await invoke('set_avatar_name', { name: nextAvatarName });
+    }
+
+    if (
+      activeProviderInfo.capabilities &&
+      activeProviderInfo.capabilities.supports_custom_session_url === true &&
+      inputDefaultSessionUrl
+    ) {
+      const rawDefaultUrl = inputDefaultSessionUrl.value.trim();
+      await invoke('set_default_session_url', { url: rawDefaultUrl });
+    }
+
     if (toggleMcpEnabled && inputMcpPort) {
       const mcpPort = parseInt(inputMcpPort.value, 10);
       if (!Number.isInteger(mcpPort) || mcpPort < 1024 || mcpPort > 65535) {
@@ -2702,13 +2776,15 @@ btnCancel.addEventListener('click', async () => {
 // MCP サーバー連携UIロジック (Issue #86)
 // ==========================================
 function buildMcpConfigSnippet(port, token) {
+  const defaultPort = activeProviderInfo.default_mcp_port || 18765;
+  const serverKey = `${activeProviderInfo.key || 'muse'}-mascot`;
   const safePort = Number.isInteger(Number(port)) && Number(port) >= 1024 && Number(port) <= 65535
     ? Number(port)
-    : 18765;
+    : defaultPort;
   const safeToken = (token && String(token).trim()) ? String(token).trim() : '<保存すると自動生成されます>';
   return JSON.stringify({
     mcpServers: {
-      'muse-mascot': {
+      [serverKey]: {
         serverUrl: `http://127.0.0.1:${safePort}/mcp`,
         headers: {
           Authorization: `Bearer ${safeToken}`
@@ -2719,15 +2795,38 @@ function buildMcpConfigSnippet(port, token) {
 }
 
 function updateMcpSnippetPreview() {
-  const portVal = inputMcpPort ? parseInt(inputMcpPort.value, 10) : 18765;
+  const defaultPort = activeProviderInfo.default_mcp_port || 18765;
+  const portVal = inputMcpPort ? parseInt(inputMcpPort.value, 10) : defaultPort;
   const tokenVal = inputMcpToken ? inputMcpToken.value : '';
-  const safePort = Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535 ? portVal : 18765;
+  const safePort = Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535 ? portVal : defaultPort;
   if (mcpEndpointDisplayEl) {
     mcpEndpointDisplayEl.textContent = `http://127.0.0.1:${safePort}/mcp`;
   }
   if (mcpConfigSnippetEl) {
     mcpConfigSnippetEl.value = buildMcpConfigSnippet(safePort, tokenVal);
   }
+}
+
+if (btnFillCurrentSessionUrl) {
+  btnFillCurrentSessionUrl.addEventListener('click', async () => {
+    try {
+      btnFillCurrentSessionUrl.disabled = true;
+      btnFillCurrentSessionUrl.textContent = '取得中...';
+      const status = await invoke('get_session_status');
+      const curUrl = status && typeof status.url === 'string' ? status.url.trim() : '';
+      if (curUrl && curUrl.startsWith('https://gemini.google.com/')) {
+        if (inputDefaultSessionUrl) inputDefaultSessionUrl.value = curUrl;
+        showStatus('現在開いている Gemini ページ URL を反映しました', 'success');
+      } else {
+        showStatus('有効な Gemini URL（https://gemini.google.com/...）を取得できませんでした', 'error');
+      }
+    } catch (err) {
+      showStatus(`URL 取得エラー: ${err}`, 'error');
+    } finally {
+      btnFillCurrentSessionUrl.disabled = false;
+      btnFillCurrentSessionUrl.textContent = '📍 今開いているページを登録';
+    }
+  });
 }
 
 function renderMcpStatus(status) {

@@ -13,7 +13,7 @@
       <div class="header-title-box">
         <div class="header-icon">⚙️</div>
         <div>
-          <h1>Desktop Mascot for Muse 設定</h1>
+          <h1 id="settings-header-title">Desktop Mascot for Muse 設定</h1>
           <p class="header-sub">マスコット動作タイマー・セリフ・動画プラグインの管理</p>
         </div>
       </div>
@@ -41,6 +41,41 @@
               <span class="badge-synced">Muse本体と自動同期</span>
             </div>
             <p class="form-hint">※アバター名は Muse 本体のセッションから自動取得・同期されるため、本設定画面では変更できません。</p>
+          </div>
+        </div>
+
+        <!-- 手動アバター名設定（Gemini 向け: syncs_avatar_name_from_session = false） -->
+        <div class="card" data-capability-not="syncs_avatar_name_from_session" style="display: none;">
+          <div class="card-header">
+            <h3>アバター情報</h3>
+          </div>
+          <div class="form-group">
+            <label for="input-avatar-name-manual">マスコット表示名（最大 24 文字）</label>
+            <input type="text" id="input-avatar-name-manual" maxlength="24" value="Gemini" placeholder="例: Gemini">
+            <p class="form-hint">※マスコットのネームプレートに表示する名前を自由に設定できます（空欄の場合は既定名）。</p>
+          </div>
+        </div>
+
+        <!-- デフォルト起動先 URL 設定（Gemini 専用 Gem 等: supports_custom_session_url = true） -->
+        <div class="card" data-capability="supports_custom_session_url" style="display: none;">
+          <div class="card-header">
+            <h3>🌐 セッション起動先 URL（通常チャット / 専用 Gem）</h3>
+          </div>
+          <p class="card-desc">
+            セッション画面を起動する際の初期 URL を指定できます。空欄の場合は通常の Gemini チャット（<code>https://gemini.google.com/app</code>）が開きます。専用 Gem（<code>https://gemini.google.com/gem/...</code>）を設定すると起動時から専用 Gem で作業できます。
+          </p>
+          <div class="form-group">
+            <label for="input-default-session-url">
+              デフォルト起動先 URL
+              <span class="unit">https://gemini.google.com/...</span>
+            </label>
+            <div class="mcp-token-row">
+              <input type="text" id="input-default-session-url" placeholder="https://gemini.google.com/app（空欄で既定）">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-fill-current-session-url">📍 今開いているページを登録</button>
+            </div>
+            <p class="form-hint" data-capability="supports_model_name_badge" style="display: none;">
+              ※モデル選択はセッション画面で手動切替してください。ネームプレートには現在の選択モデルを表示します（MCP からの自動モデル切替は行いません）。
+            </p>
           </div>
         </div>
 
@@ -529,7 +564,7 @@
                   <span class="unit">1024〜65535</span>
                 </label>
                 <input type="number" id="input-mcp-port" min="1024" max="65535" step="1" value="18765">
-                <p class="form-hint">既定は 18765 です。他アプリと競合する場合は変更してください。</p>
+                <p class="form-hint" id="mcp-port-hint">既定は 18765 です。他アプリと競合する場合は変更してください。</p>
               </div>
 
               <div class="form-group">
@@ -567,7 +602,7 @@
       <!-- タブ2: 放置アクション ＆ セリフ -->
       <section class="tab-pane" id="tab-quotes">
         <!-- Muse本体によるライブつぶやき生成（ウェイク方式） (Issue #37) -->
-        <div class="card">
+        <div class="card" data-capability="supports_live_quotes">
           <div class="card-header">
             <h3>✨ Muse本体によるライブつぶやき生成（ウェイク方式）</h3>
           </div>

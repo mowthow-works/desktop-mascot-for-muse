@@ -396,7 +396,23 @@ let activeTtsLease = null; // { leaseId, endpointUrl, seq }
 let ttsLeaseRenewTimer = null;
 
 // Stage 2: プロバイダ情報・チャレンジ停止ゲート状態
-let activeProviderInfo = { key: 'muse', display_name: 'Muse', capabilities: {} };
+let activeProviderInfo = {
+  key: 'muse',
+  display_name: 'Muse',
+  default_avatar_name: 'ラッキー',
+  default_tts_voice: null,
+  default_tts_caption: null,
+  default_tts_speaker: null,
+  capabilities: {
+    supports_usage_limit: true,
+    supports_model_name_badge: false,
+    syncs_avatar_name_from_session: true,
+    supports_remote_avatar_video: true,
+    supports_custom_session_url: false,
+    supports_live_quotes: true
+  }
+};
+let lastKnownModelName = null;
 let isChallengeBlocked = false;
 let activeChallengeState = null;
 
@@ -1108,17 +1124,32 @@ function mapBubbleKindToTtsPriority(kind) {
 }
 
 function resolveTtsVoiceParams(ttsCfg) {
+  const fallbackVoice =
+    typeof activeProviderInfo?.default_tts_voice === 'string' && activeProviderInfo.default_tts_voice.trim() !== ''
+      ? activeProviderInfo.default_tts_voice.trim()
+      : null;
+  const fallbackCaption =
+    typeof activeProviderInfo?.default_tts_caption === 'string' && activeProviderInfo.default_tts_caption.trim() !== ''
+      ? activeProviderInfo.default_tts_caption.trim()
+      : null;
+  const fallbackSpeaker =
+    activeProviderInfo?.default_tts_speaker !== null &&
+    activeProviderInfo?.default_tts_speaker !== undefined &&
+    Number.isInteger(Number(activeProviderInfo.default_tts_speaker))
+      ? Number(activeProviderInfo.default_tts_speaker)
+      : null;
+
   const voice = typeof ttsCfg?.voice === 'string' && ttsCfg.voice.trim() !== ''
     ? ttsCfg.voice.trim()
-    : null;
+    : fallbackVoice;
   const caption = typeof ttsCfg?.caption === 'string' && ttsCfg.caption.trim() !== ''
     ? ttsCfg.caption.trim()
-    : null;
+    : fallbackCaption;
   const rawSp = ttsCfg?.speaker;
   const speaker =
     rawSp !== null && rawSp !== undefined && rawSp !== '' && Number.isInteger(Number(rawSp))
       ? Number(rawSp)
-      : null;
+      : fallbackSpeaker;
   const coordinationEnabled = ttsCfg?.coordination_enabled !== false;
   return { voice, caption, speaker, coordinationEnabled };
 }
@@ -2760,6 +2791,8 @@ function buildLiveQuotesWakePrompt(batchCount, timeSlot) {
 }
 
 async function maybeTriggerLiveQuotesWake() {
+  // プロバイダ capability で無効化されている場合（Gemini 等）は裏タイマー・自動ウェイクを一切起動しない
+  if (activeProviderInfo?.capabilities?.supports_live_quotes === false) return;
   const lq = pluginSettings.live_quotes;
   // 1. 機能が有効である
   if (!lq || lq.enabled !== true) return;
@@ -3185,8 +3218,9 @@ async function loadAvatar(forceRefresh = false) {
     }
 
     let idleDataUrl = pack && pack.idle ? pack.idle : '';
-    // もし avatars/idle.mp4 が未配置（git clone 直後など）の場合は、セッションWebViewから自動取得してフォールバック
-    if (!idleDataUrl) {
+    // もし avatars/idle.mp4 が未配置（git clone 直後など）かつリモート動画取得対応プロバイダの場合のみセッションからフォールバック
+    const supportsRemoteVideo = activeProviderInfo?.capabilities?.supports_remote_avatar_video !== false;
+    if (!idleDataUrl && supportsRemoteVideo) {
       try {
         idleDataUrl = await invoke('get_avatar_data_url', { forceRefresh });
       } catch (_) {}
@@ -3497,7 +3531,69 @@ function applyChallengeState(state) {
   }
 }
 
-// Muse 本体のリアルタイム動作状態同期 (Issue #35)
+function applyProviderModelStatusDisplay({ modelName = null, sessionState = 'ready' } = {}) {
+  const cleanModel = (typeof modelName === 'string' && modelName.trim()) ? modelName.trim() : null;
+  if (cleanModel) {
+    lastKnownModelName = cleanModel;
+  }
+  const effectiveModel = cleanModel || lastKnownModelName;
+  const displayModel = effectiveModel || '---';
+
+  const normalizedState =
+    sessionState === 'logged_out' ? 'logged_out'
+      : (sessionState === 'generating' ? 'generating' : 'ready');
+
+  const levelClass =
+    normalizedState === 'logged_out' ? 'limit-danger'
+      : (normalizedState === 'generating' ? 'limit-warn' : 'limit-safe');
+  const statusLabel =
+    normalizedState === 'logged_out' ? 'セッション切れ'
+      : (normalizedState === 'generating' ? '生成中...' : '待機中');
+  const barWidth =
+    normalizedState === 'logged_out' ? '0%'
+      : (normalizedState === 'generating' ? '60%' : '100%');
+  const statusColor =
+    normalizedState === 'logged_out' ? 'var(--color-danger)'
+      : (normalizedState === 'generating' ? 'var(--color-warn)' : 'var(--color-safe)');
+
+  if (planBadge) {
+    planBadge.textContent = effectiveModel || activeProviderInfo.display_name || 'Gemini';
+  }
+  if (limitPercentText) {
+    limitPercentText.textContent = statusLabel;
+    limitPercentText.style.color = statusColor;
+  }
+  if (limitProgressBar) {
+    limitProgressBar.style.width = barWidth;
+    limitProgressBar.className = 'progress-bar';
+    if (normalizedState === 'generating') {
+      limitProgressBar.classList.add('warn');
+    } else if (normalizedState === 'logged_out') {
+      limitProgressBar.classList.add('danger');
+    }
+  }
+  if (limitResetText) {
+    limitResetText.textContent =
+      normalizedState === 'logged_out'
+        ? 'セッション画面でログインしてください（エラー時は通常ブラウザでアカウント状態を確認）'
+        : (effectiveModel ? `モデル: ${effectiveModel}` : 'モデル情報を取得中...');
+  }
+
+  // チャレンジ検知停止中は「要確認」の赤枠表示を上書きしない
+  if (!isChallengeBlocked) {
+    if (avatarContainer) {
+      avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+      avatarContainer.classList.add(levelClass);
+    }
+    if (avatarLimitBadgeEl) {
+      avatarLimitBadgeEl.textContent = normalizedState === 'logged_out' ? '要ログイン' : displayModel;
+      avatarLimitBadgeEl.className = `avatar-limit-badge ${levelClass}`;
+      avatarLimitBadgeEl.title = `モデル: ${displayModel} / 状態: ${statusLabel}`;
+    }
+  }
+}
+
+// セッション本体のリアルタイム動作状態同期 (Issue #35, Stage 3 capability 駆動)
 async function syncAvatarStateWithMuse() {
   if (isNavigatingForWake) return;
   try {
@@ -3505,6 +3601,15 @@ async function syncAvatarStateWithMuse() {
     if (res) {
       const state = res.state || 'idle';
       const statusText = (res.statusText || '').trim();
+      if (activeProviderInfo?.capabilities?.supports_model_name_badge === true) {
+        const derivedSessionState =
+          res.session_state ||
+          ((state === 'working' || state === 'making_something' || state === 'waking') ? 'generating' : 'ready');
+        applyProviderModelStatusDisplay({
+          modelName: res.model_name || null,
+          sessionState: derivedSessionState
+        });
+      }
 
       // ステータスピル更新: 「リンク済み」「待機中」等の待機テキストやアバター名そのものは表示しない (Issue #35, #57)
       if (avatarStatusPillEl && avatarStatusTextEl) {
@@ -3862,6 +3967,26 @@ async function recoverSessionAndRefetchLimit(triggerReason, options = {}) {
 
 async function loadUsageLimit(forceRefresh = false, options = {}) {
   if (isReloadingSession && !options.allowDuringReload) return;
+
+  // 利用枠ゲージ非対応・モデル名バッジ対応プロバイダ（Gemini 等）はモデル名＆3状態枠表示へ委譲
+  if (activeProviderInfo?.capabilities?.supports_usage_limit === false) {
+    try {
+      const st = await invoke('get_avatar_state');
+      if (st && typeof st === 'object') {
+        const s = st.state || 'idle';
+        const sessionState =
+          st.session_state ||
+          ((s === 'working' || s === 'making_something' || s === 'waking') ? 'generating' : 'ready');
+        applyProviderModelStatusDisplay({
+          modelName: st.model_name || null,
+          sessionState
+        });
+      }
+    } catch (err) {
+      console.warn('loadUsageLimit(model badge mode) error:', err);
+    }
+    return;
+  }
 
   let fetchedValid = false;
   try {
@@ -4706,6 +4831,25 @@ window.addEventListener('DOMContentLoaded', async () => {
         playLupinTyping(`⚠️ ${msg}`, [], { kind: 'notice', skipTts: true });
       }
     });
+    // 起動時縮退運転警告（MCP ポート競合・ホットキー登録失敗等）(Stage 3)
+    window.__TAURI__.event.listen('startup-warning', (event) => {
+      const msg = event?.payload?.message;
+      if (msg && document.body.classList.contains('mode-mascot')) {
+        playLupinTyping(`⚠️ ${msg}`, [], { kind: 'notice', skipTts: true });
+      }
+    });
+    // 手動アバター名変更イベント（Gemini 等）(Stage 3)
+    window.__TAURI__.event.listen('avatar-name-changed', (event) => {
+      const fallbackName = activeProviderInfo?.default_avatar_name || 'Gemini';
+      const nextName = (typeof event?.payload === 'string' && event.payload.trim())
+        ? event.payload.trim()
+        : fallbackName;
+      if (avatarNameTextEl) {
+        avatarNameTextEl.textContent = nextName;
+      } else if (avatarNameEl) {
+        avatarNameEl.textContent = nextName;
+      }
+    });
     // アップデート通知設定変更イベントを受信 (Issue #70)
     window.__TAURI__.event.listen('update-notify-config-changed', (event) => {
       const payload = event?.payload;
@@ -4746,11 +4890,21 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   chatInput.addEventListener('input', adjustTextareaHeight);
 
-  // Stage 2: プロバイダ情報とチャレンジ停止状態の初期同期
+  // Stage 2 / Stage 3: プロバイダ情報とチャレンジ停止状態の初期同期
   try {
     const pInfo = await invoke('get_provider_info');
     if (pInfo && pInfo.key) {
-      activeProviderInfo = pInfo;
+      activeProviderInfo = {
+        ...activeProviderInfo,
+        ...pInfo,
+        capabilities: {
+          ...activeProviderInfo.capabilities,
+          ...(pInfo.capabilities || {})
+        }
+      };
+      if (activeProviderInfo.window_title) {
+        document.title = activeProviderInfo.window_title;
+      }
     }
   } catch (_) {}
   try {
@@ -4793,7 +4947,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   };
 
   // キャッシュ済みのアバターと利用枠を即時表示
-  loadLiveQuotesPool();
+  if (activeProviderInfo?.capabilities?.supports_live_quotes !== false) {
+    loadLiveQuotesPool();
+  }
   loadAvatar(false);
   loadLipsyncPack();
   loadUsageLimit(false);
@@ -4855,7 +5011,9 @@ window.addEventListener('DOMContentLoaded', async () => {
       await loadChatMessages();
       await syncAvatarStateWithMuse();
       checkIdleAction();
-      maybeTriggerLiveQuotesWake();
+      if (activeProviderInfo?.capabilities?.supports_live_quotes !== false) {
+        maybeTriggerLiveQuotesWake();
+      }
       loadUsageLimit(false);
       ensureActiveAvatarSlot(); // 定期自己修復チェック (Issue #31)
     }

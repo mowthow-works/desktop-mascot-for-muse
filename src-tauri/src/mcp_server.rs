@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+#[allow(dead_code)]
 pub const DEFAULT_MCP_PORT: u16 = 18765;
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -145,7 +146,7 @@ impl Default for ServerRuntime {
     fn default() -> Self {
         Self {
             running: false,
-            port: DEFAULT_MCP_PORT,
+            port: provider::current_provider().default_mcp_port,
             auth_token: String::new(),
             last_error: None,
             shutdown_tx: None,
@@ -240,7 +241,7 @@ pub fn endpoint_url_for_port(port: u16) -> String {
 pub fn init_from_config(app: AppHandle) {
     let mut cfg = load_config_internal(&app);
     if cfg.mcp_port < 1024 {
-        cfg.mcp_port = DEFAULT_MCP_PORT;
+        cfg.mcp_port = provider::current_provider().default_mcp_port;
     }
     if cfg.mcp_enabled
         && cfg
@@ -260,7 +261,29 @@ pub fn init_from_config(app: AppHandle) {
     let token = cfg.mcp_auth_token.clone().unwrap_or_default();
 
     tauri::async_runtime::spawn(async move {
-        let _ = apply_config(&app, enabled, port, Some(token)).await;
+        let status = apply_config(&app, enabled, port, Some(token)).await;
+        if enabled {
+            if let Some(ref err_msg) = status.last_error {
+                crate::append_recovery_log(
+                    &app,
+                    "mcp_bind_failed_degraded",
+                    &format!("port={}, err={}", port, err_msg),
+                );
+                let app_notify = app.clone();
+                let msg = format!(
+                    "MCP サーバーの起動に失敗しました（ポート {} / {}）。マスコット本体は通常どおり動作します。設定画面でポートを変更してください。",
+                    port, err_msg
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if let Some(main_win) = tauri::Manager::get_webview_window(&app_notify, "main") {
+                    let _ = tauri::Emitter::emit(
+                        &main_win,
+                        "startup-warning",
+                        serde_json::json!({ "kind": "mcp_bind", "message": msg }),
+                    );
+                }
+            }
+        }
     });
 }
 
@@ -740,7 +763,7 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
     let (expected_port, expected_token) = if let Ok(rt) = runtime_mutex().lock() {
         (rt.port, rt.auth_token.clone())
     } else {
-        (DEFAULT_MCP_PORT, String::new())
+        (provider::current_provider().default_mcp_port, String::new())
     };
 
     if let Err(rej) = validate_http_request(

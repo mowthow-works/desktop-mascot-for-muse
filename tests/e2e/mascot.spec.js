@@ -1147,4 +1147,89 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.goto('/settings.html');
     await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
   });
+
+  test('Stage 3 (Issue #97): Gemini capability 時の設定画面出し分け（手動アバター名・専用 Gem URL・MCP 18766・ライブつぶやき非表示）と保存が機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__TAURI_INVOKED__ = [];
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_provider_info') {
+              return {
+                id: 'gemini',
+                key: 'gemini',
+                display_name: 'Gemini',
+                settings_window_title: 'Desktop Mascot for Gemini - 設定',
+                default_avatar_name: 'Gemini',
+                default_session_url: 'https://gemini.google.com/app',
+                default_hotkey: 'Ctrl+Shift+G',
+                default_mcp_port: 18766,
+                mcp_server_name: 'desktop-mascot-for-gemini',
+                mcp_tool_prefix: 'gemini',
+                capabilities: {
+                  supports_usage_limit: false,
+                  supports_model_name_badge: true,
+                  syncs_avatar_name_from_session: false,
+                  supports_remote_avatar_video: false,
+                  supports_custom_session_url: true,
+                  supports_live_quotes: false,
+                },
+              };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return {
+                setting: {
+                  idle_threshold_sec: 180,
+                  action_interval_sec: 180,
+                  tts: { enabled: true, endpoint_url: 'http://127.0.0.1:8080/tts', volume: 80, timeout_sec: 30, voice: 'none', caption: '', speaker: 3, coordination_enabled: true },
+                },
+                quotes: { touch_reactions: ['はーい'], default_idle_quotes: ['待機中'], videos: {} },
+              };
+            }
+            if (cmd === 'get_gadget_config') {
+              return { mascot_scale: 'standard', update_notify_enabled: true, avatar_name: 'Gemini', default_session_url: '' };
+            }
+            if (cmd === 'get_mcp_status' || cmd === 'update_mcp_config') {
+              return { enabled: true, running: true, port: args?.port || 18766, endpoint_url: `http://127.0.0.1:${args?.port || 18766}/mcp`, auth_token: 'tok-gem', last_error: null };
+            }
+            if (cmd === 'get_challenge_status') return { blocked: false, kind: 'none', reason: '' };
+            if (cmd === 'check_tts_bridge_health') return { online: true, engine: 'irodori', ready: true, detail: 'OK' };
+            if (cmd === 'check_stt_bridge_health') return { online: false, detail: 'offline' };
+            if (cmd === 'get_lipsync_status' || cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+            if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [] };
+            return true;
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+    });
+
+    await page.goto('/settings.html');
+    await expect(page.locator('#settings-header-title')).toHaveText('Desktop Mascot for Gemini 設定');
+    // Muse 読取専用アバターカードは非表示、Gemini 手動入力カード＆専用 Gem URL カードが表示
+    await expect(page.locator('#input-avatar-name')).toBeHidden();
+    await expect(page.locator('#input-avatar-name-manual')).toBeVisible();
+    await expect(page.locator('#input-default-session-url')).toBeVisible();
+    // MCP スニペットが gemini-mascot / 18766 であること
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/"gemini-mascot"/);
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/18766/);
+    // タブ2 のライブつぶやきカードが非表示であること
+    await page.locator('.tab-btn[data-tab="tab-quotes"]').click();
+    await expect(page.locator('#live-quotes-enabled')).toBeHidden();
+
+    // タブ1へ戻って手動アバター名と専用 Gem URL を保存
+    await page.locator('.tab-btn[data-tab="tab-timers"]').click();
+    await page.locator('#input-avatar-name-manual').fill('ジェミニ秘書');
+    await page.locator('#input-default-session-url').fill('https://gemini.google.com/gem/my-gem-1');
+    await page.locator('#btn-save').click();
+
+    const invoked = await page.evaluate(() => window.__TAURI_INVOKED__);
+    expect(invoked.find((c) => c.cmd === 'set_avatar_name' && c.args?.name === 'ジェミニ秘書')).toBeTruthy();
+    expect(invoked.find((c) => c.cmd === 'set_default_session_url' && c.args?.url === 'https://gemini.google.com/gem/my-gem-1')).toBeTruthy();
+    const savePlugin = invoked.find((c) => c.cmd === 'save_plugin_configs');
+    expect(savePlugin.args.setting.tts.voice).toBe('none');
+    expect(savePlugin.args.setting.tts.caption).toBe('');
+    expect(savePlugin.args.setting.tts.speaker).toBe(3);
+  });
 });

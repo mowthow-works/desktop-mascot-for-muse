@@ -2320,4 +2320,149 @@ describe('main.js UI Logic & Regression Suite', () => {
       global.Audio = origAudio;
     }
   });
+
+  it('Stage 3 (Issue #97): Gemini capability 時はモデル名3状態枠表示・ライブつぶやき完全無効・リモート動画非取得・client_id="gemini" クロスプロバイダ調停が動作すること', async () => {
+    const avatarContainer = document.getElementById('avatar-container');
+    const limitBadge = document.getElementById('avatar-limit-badge');
+    const avatarNameText = document.getElementById('avatar-name-text');
+    const calledCmds = [];
+    const ttsCalls = [];
+    const releasedLeases = [];
+    const playedAudios = [];
+
+    const origAudio = global.Audio;
+    global.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this._listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(ev, fn) {
+        this._listeners[ev] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    const triggerAvatarTouch = () => {
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    };
+
+    try {
+      let currentModelState = { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        calledCmds.push({ cmd, args });
+        if (cmd === 'get_provider_info') {
+          return {
+            id: 'gemini',
+            key: 'gemini',
+            display_name: 'Gemini',
+            default_avatar_name: 'Gemini',
+            default_mcp_port: 18766,
+            capabilities: {
+              supports_usage_limit: false,
+              supports_model_name_badge: true,
+              syncs_avatar_name_from_session: false,
+              supports_remote_avatar_video: false,
+              supports_custom_session_url: true,
+              supports_live_quotes: false,
+            },
+          };
+        }
+        if (cmd === 'get_avatar_state') {
+          return currentModelState;
+        }
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              idle_threshold_sec: 1,
+              action_interval_sec: 1,
+              live_quotes: { enabled: true, target_mode: 'main', min_interval_min: 1, daily_limit: 6 },
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['Gemini の独り言だよ'] },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          ttsCalls.push(args);
+          return 'data:audio/mpeg;base64,SUQz';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'lease-gemini-mono-1', preempted: false, fallback_play: false };
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          // 他プロバイダ (Muse) の reply 割り込みによるバージインを模擬
+          return { ok: true, preempted: true };
+        }
+        if (cmd === 'release_tts_playback_turn') {
+          releasedLeases.push(args.leaseId);
+          return true;
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        return {};
+      });
+
+      // window の DOMContentLoaded を再発火して Gemini プロバイダ情報で初期化し直す
+      calledCmds.length = 0;
+      window.dispatchEvent(new Event('DOMContentLoaded'));
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(100);
+
+      // 1) モデル名バッジ & 緑枠 (ready)
+      expect(limitBadge.textContent).toBe('Pro');
+      expect(avatarContainer.classList.contains('limit-safe')).toBe(true);
+
+      // 2) 未ログイン時は「要ログイン」＋赤枠
+      currentModelState = { state: 'idle', statusText: '未ログイン', session_state: 'logged_out', model_name: null };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(limitBadge.textContent).toBe('要ログイン');
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+
+      // 3) supports_live_quotes = false なので設定が enabled: true でも send_live_quotes_wake は一切呼ばれない
+      expect(calledCmds.some((c) => c.cmd === 'send_live_quotes_wake')).toBe(false);
+      // 4) supports_remote_avatar_video = false なので get_avatar_data_url は呼ばれない
+      expect(calledCmds.some((c) => c.cmd === 'get_avatar_data_url')).toBe(false);
+
+      // 5) 手動アバター名変更イベントと縮退運転通知イベントが反映されること
+      document.body.classList.add('mode-mascot');
+      eventListeners['avatar-name-changed']({ payload: 'ジェミニちゃん' });
+      expect(avatarNameText.textContent).toBe('ジェミニちゃん');
+
+      eventListeners['startup-warning']({ payload: { kind: 'mcp_bind', message: 'ポート 18766 競合テスト' } });
+      expect(document.getElementById('mascot-bubble').classList.contains('hidden')).toBe(false);
+
+      // 6) client_id="gemini" で TTS 送信され、他プロバイダ reply バージインで即停止＋リース解放されること
+      ttsCalls.length = 0;
+      playedAudios.length = 0;
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(ttsCalls.length).toBeGreaterThanOrEqual(1);
+      expect(ttsCalls[ttsCalls.length - 1].clientId).toBe('gemini');
+      expect(ttsCalls[ttsCalls.length - 1].priority).toBe('monologue');
+      expect(playedAudios.length).toBeGreaterThanOrEqual(1);
+      const latestAudio = playedAudios[playedAudios.length - 1];
+      expect(latestAudio.paused).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(latestAudio.paused).toBe(true);
+      expect(releasedLeases).toContain('lease-gemini-mono-1');
+    } finally {
+      global.Audio = origAudio;
+    }
+  });
 });

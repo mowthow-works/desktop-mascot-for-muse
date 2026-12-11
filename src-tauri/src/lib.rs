@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -17,6 +17,7 @@ mod ipc_sync;
 mod mcp_server;
 mod provider;
 mod safety;
+mod tray_icon;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
 const EMBEDDED_QUOTES_JSON: &str = include_str!("../assets/avatars/plugin/quotes.json");
@@ -52,6 +53,25 @@ static SESSION_RELOADING: AtomicBool = AtomicBool::new(false);
 static PENDING_POST_RESUME_RECOVERY: AtomicBool = AtomicBool::new(false);
 static LAST_OS_POWER_RESUME_MS: AtomicU64 = AtomicU64::new(0);
 static POWER_RESUME_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+const MAIN_TRAY_ID: &str = "main_tray";
+static TRAY_PROVIDER_HEADER: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
+static LAST_TRAY_WARNING_STATE: AtomicBool = AtomicBool::new(false);
+
+fn sync_tray_for_challenge_state(app: &AppHandle, state: &safety::ChallengeState) {
+    let warn = tray_icon::is_automation_challenge_warning(state);
+    let prev = LAST_TRAY_WARNING_STATE.swap(warn, Ordering::AcqRel);
+    if prev == warn {
+        return;
+    }
+    let spec = provider::current_provider();
+    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        let _ = tray.set_icon(Some(tray_icon::build_tray_icon(spec.id, warn)));
+        let _ = tray.set_tooltip(Some(tray_icon::format_tray_tooltip(spec, warn)));
+    }
+    if let Some(header) = TRAY_PROVIDER_HEADER.get() {
+        let _ = header.set_text(tray_icon::format_tray_menu_header(spec, warn));
+    }
+}
 
 const OS_POWER_RESUME_DEBOUNCE_MS: u64 = 10_000;
 const OS_POWER_RESUME_RETRY_DELAYS_MS: &[u64] = &[3_000, 4_000, 8_000];
@@ -144,8 +164,14 @@ pub(crate) fn append_recovery_log(app: &AppHandle, event: &str, detail: &str) {
     }
 }
 
+static SESSION_WAS_LOGGED_OUT: AtomicBool = AtomicBool::new(false);
+
 /// ブリッジの detect_challenge / check_health.challenge 応答を評価し、
 /// 検知時は ChallengeGate を停止状態へ遷移させて全進行中 MCP ジョブを終了・ログ記録・UI 通知する。
+///
+/// 未ログイン状態での利用者手動ログイン操作中（セッション可視中）に 2FA を踏んだ場合のみ
+/// origin="manual_login" と記録し、ログイン完了確認後に自動解除できるようにする。
+/// 自動化・バックグラウンド由来のチャレンジは常に origin="automation"（自動再開絶対禁止）。
 pub(crate) fn evaluate_challenge_from_bridge_value(
     app: &AppHandle,
     val: &serde_json::Value,
@@ -171,17 +197,32 @@ pub(crate) fn evaluate_challenge_from_bridge_value(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let (changed, state) = safety::trip_challenge_gate(kind, reason, url, matched_selector);
+    let session_visible = app
+        .get_webview_window("session")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let origin = if session_visible
+        && SESSION_WAS_LOGGED_OUT.load(Ordering::Acquire)
+        && (kind == "mfa" || kind == "account_verify")
+    {
+        "manual_login"
+    } else {
+        "automation"
+    };
+
+    let (changed, state) =
+        safety::trip_challenge_gate_with_origin(kind, reason, url, matched_selector, origin);
     let mcp_err = state.format_mcp_error();
     mcp_server::fail_all_pending_jobs_for_challenge(&mcp_err);
+    sync_tray_for_challenge_state(app, &state);
 
     if changed {
         append_recovery_log(
             app,
             "challenge_detected",
             &format!(
-                "kind={}, selector={}, url={}, reason={}",
-                state.kind, state.matched_selector, state.url, state.reason
+                "kind={}, origin={}, selector={}, url={}, reason={}",
+                state.kind, state.origin, state.matched_selector, state.url, state.reason
             ),
         );
         if let Some(main_win) = app.get_webview_window("main") {
@@ -216,7 +257,6 @@ async fn acquire_bridge_lock() -> BridgeLockGuard {
     BridgeLockGuard
 }
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const RELEASES_ATOM_URL: &str = "https://github.com/mowthow-works/desktop-mascot-for-muse/releases.atom";
 const RELEASE_DISTRIBUTION_URL: &str = "https://mowthow-works.com/desktop-mascot-for-muse/";
 const UPDATE_CHECK_INTERVAL_SEC: i64 = 6 * 3600;
@@ -249,7 +289,7 @@ pub struct UsageLimitInfo {
 }
 
 fn default_avatar_name() -> String {
-    "ラッキー".to_string()
+    provider::current_provider().default_avatar_name.to_string()
 }
 
 fn default_last_normal_mode() -> String {
@@ -269,7 +309,7 @@ fn default_update_notify_enabled() -> bool {
 }
 
 fn default_mcp_port() -> u16 {
-    mcp_server::DEFAULT_MCP_PORT
+    provider::current_provider().default_mcp_port
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -327,6 +367,9 @@ pub struct GadgetConfig {
     pub mcp_port: u16,
     #[serde(default)]
     pub mcp_auth_token: Option<String>,
+    /// プロバイダ固有のデフォルト起動先 URL（Gemini の専用 Gem `/gem/...` 等）
+    #[serde(default)]
+    pub default_session_url: Option<String>,
 }
 
 impl Default for GadgetConfig {
@@ -335,7 +378,7 @@ impl Default for GadgetConfig {
             size_mode: "mascot".to_string(),
             last_normal_mode: "small".to_string(),
             message_limit: 5,
-            hotkey: "Ctrl+Shift+M".to_string(),
+            hotkey: provider::current_provider().default_hotkey.to_string(),
             avatar_name: default_avatar_name(),
             mascot_scale: default_mascot_scale(),
             mascot_bubble_on_left: default_mascot_bubble_on_left(),
@@ -355,8 +398,48 @@ impl Default for GadgetConfig {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_auth_token: None,
+            default_session_url: None,
         }
     }
+}
+
+/// カスタム起動先 URL（Gemini の `/app` または専用 Gem `/gem/...`）の検証と正規化。
+/// 空文字列は既定 URL へのリセットとして `Ok(None)` を返す。
+pub fn validate_and_normalize_default_session_url_for_spec(
+    raw: &str,
+    spec: &provider::ProviderSpec,
+) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !spec.capabilities.supports_custom_session_url {
+        return Err("このプロバイダではカスタム起動先 URL は利用できません。".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| "有効な URL 形式（https://gemini.google.com/...）で入力してください。".to_string())?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return Err("起動先 URL は https:// で始まる必要があります。".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !spec.allowed_domains.iter().any(|dom| host == *dom) {
+        return Err("起動先 URL には gemini.google.com のページ（/app または /gem/...）のみ指定できます。".to_string());
+    }
+    Ok(Some(parsed.as_str().to_string()))
+}
+
+pub fn resolve_session_start_url_for_spec(
+    config: &GadgetConfig,
+    spec: &provider::ProviderSpec,
+) -> String {
+    if spec.capabilities.supports_custom_session_url {
+        if let Some(raw) = config.default_session_url.as_deref() {
+            if let Ok(Some(valid)) = validate_and_normalize_default_session_url_for_spec(raw, spec) {
+                return valid;
+            }
+        }
+    }
+    spec.default_session_url.to_string()
 }
 
 static CONFIG_STORE: OnceLock<Mutex<Option<GadgetConfig>>> = OnceLock::new();
@@ -716,6 +799,7 @@ fn is_likely_auth_or_sso_redirect_url(url: &tauri::Url) -> bool {
         || path.contains("/saml")
         || path.contains("/auth/")
         || path.contains("/checkpoint/")
+        || path.starts_with("/verification/")
         || path.starts_with("/login")
         || path.starts_with("/signin")
     {
@@ -729,6 +813,8 @@ fn is_likely_auth_or_sso_redirect_url(url: &tauri::Url) -> bool {
             || h.starts_with("sso.")
             || h.starts_with("accounts.")
             || h.starts_with("accountscenter.")
+            || h == "myaccount.google.com"
+            || h == "consent.google.com"
             || h.starts_with("id.")
         {
             return true;
@@ -877,24 +963,75 @@ fn session_webview_browser_args() -> String {
     SESSION_WEBVIEW_BROWSER_ARGS.join(" ")
 }
 
+static POST_LOGIN_AUTO_RETURN_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+const MAX_POST_LOGIN_AUTO_RETURN_ATTEMPTS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostLoginAutoReturnDecision {
+    Ignore,
+    AutoReturn,
+    LimitReached,
+}
+
+/// Google 本人確認後の戻り先欠落（`https://myaccount.google.com/?utm_source=sign_in_no_continue`）を検知する。
+fn should_auto_return_from_post_login_landing(
+    url: &tauri::Url,
+    spec: &provider::ProviderSpec,
+) -> bool {
+    if spec.id != provider::ProviderId::Gemini {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !host.eq_ignore_ascii_case("myaccount.google.com") {
+        return false;
+    }
+    let path = url.path();
+    if path != "/" && !path.is_empty() {
+        return false;
+    }
+    url.query()
+        .map(|q| q.to_ascii_lowercase().contains("sign_in_no_continue"))
+        .unwrap_or(false)
+}
+
+/// 自動復帰の実行可否（セッション画面が可視の手動フロー中のみ、かつ最大 2 回上限）。
+fn decide_post_login_auto_return(
+    url: &tauri::Url,
+    spec: &provider::ProviderSpec,
+    is_session_visible: bool,
+    attempts_so_far: u32,
+) -> PostLoginAutoReturnDecision {
+    if !is_session_visible || !should_auto_return_from_post_login_landing(url, spec) {
+        return PostLoginAutoReturnDecision::Ignore;
+    }
+    if attempts_so_far >= MAX_POST_LOGIN_AUTO_RETURN_ATTEMPTS {
+        PostLoginAutoReturnDecision::LimitReached
+    } else {
+        PostLoginAutoReturnDecision::AutoReturn
+    }
+}
+
 pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("session") {
         return Ok(win);
     }
 
-    let url = provider::current_provider()
-        .default_session_url
+    let config = load_config_internal(app);
+    let spec = provider::current_provider();
+    let start_url = resolve_session_start_url_for_spec(&config, spec);
+    let url = start_url
         .parse::<tauri::Url>()
         .map_err(|e| format!("URL parse error: {}", e))?;
 
-    let config = load_config_internal(app);
     let (init_w, init_h) = config.session_size.unwrap_or((1024.0, 768.0));
 
     let app_for_nav = app.clone();
     let app_for_new_window = app.clone();
     let app_for_title = app.clone();
 
-    let spec = provider::current_provider();
     let mut builder = WebviewWindowBuilder::new(app, "session", WebviewUrl::External(url))
         .title(spec.session_window_title)
         .inner_size(init_w, init_h)
@@ -903,10 +1040,56 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
         // Tauri 側のネイティブ D&D フックを無効化する
         .disable_drag_drop_handler()
         .on_navigation(move |url| {
+            let spec_now = provider::current_provider();
+            if is_on_provider_primary_domain(url.as_str(), spec_now) {
+                POST_LOGIN_AUTO_RETURN_COUNT.store(0, Ordering::Release);
+            }
             let is_visible = app_for_nav
                 .get_webview_window("session")
                 .and_then(|w| w.is_visible().ok())
                 .unwrap_or(false);
+            let prev_attempts = POST_LOGIN_AUTO_RETURN_COUNT.load(Ordering::Acquire);
+            match decide_post_login_auto_return(&url, spec_now, is_visible, prev_attempts) {
+                PostLoginAutoReturnDecision::AutoReturn => {
+                    let next_attempt = POST_LOGIN_AUTO_RETURN_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+                    let app_ret = app_for_nav.clone();
+                    let cfg = load_config_internal(&app_ret);
+                    let home_url = resolve_session_start_url_for_spec(&cfg, spec_now);
+                    append_recovery_log(
+                        &app_ret,
+                        "auto_return_from_post_login_landing",
+                        &format!("attempt={}, from={}, to={}", next_attempt, url.as_str(), home_url),
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        if let (Some(win), Ok(parsed_home)) = (
+                            app_ret.get_webview_window("session"),
+                            home_url.parse::<tauri::Url>(),
+                        ) {
+                            let _ = win.navigate(parsed_home);
+                        }
+                    });
+                    return false;
+                }
+                PostLoginAutoReturnDecision::LimitReached => {
+                    append_recovery_log(
+                        &app_for_nav,
+                        "auto_return_limit_reached",
+                        &format!("attempts={}, url={}", prev_attempts, url.as_str()),
+                    );
+                    if let Some(main_win) = app_for_nav.get_webview_window("main") {
+                        let _ = main_win.emit(
+                            "startup-warning",
+                            serde_json::json!({
+                                "kind": "post_login_return_limit",
+                                "message": "Google アカウント画面からの自動復帰上限に達しました。トレイメニューの「セッションを再読み込み」をお試しください。"
+                            }),
+                        );
+                    }
+                    // ループ停止：そのままページを表示してユーザーの手動操作へ委ねる
+                    return true;
+                }
+                PostLoginAutoReturnDecision::Ignore => {}
+            }
             if decide_session_navigation_action(&url, is_visible)
                 == SessionNavigationAction::OpenExternallyAndBlock
             {
@@ -916,6 +1099,25 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
             true
         })
         .on_new_window(move |url, _features| {
+            let spec_now = provider::current_provider();
+            let is_visible = app_for_new_window
+                .get_webview_window("session")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            // 9点アプリランチャーの「Gemini」アイコン等（可視状態＋HTTPS＋本ドメイン遷移）は
+            // 別ポップアップに逃がさずセッション本体ウィンドウで開く（非表示バックグラウンド時は許可しない）
+            if is_on_provider_primary_domain(url.as_str(), spec_now) {
+                if is_visible {
+                    let app_nav = app_for_new_window.clone();
+                    let target_url = url.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(win) = app_nav.get_webview_window("session") {
+                            let _ = win.navigate(target_url);
+                        }
+                    });
+                }
+                return tauri::webview::NewWindowResponse::Deny;
+            }
             if should_open_session_url_externally(&url) {
                 spawn_open_external_url(
                     &app_for_new_window,
@@ -958,9 +1160,7 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
     let browser_args = session_webview_browser_args();
     builder = builder.additional_browser_args(&browser_args);
 
-    // Google OAuth 対策の最新 Chrome / Edge User-Agent
-    builder = builder.user_agent(USER_AGENT);
-
+    // 意図的な User-Agent 偽装は一切行わず、WebView2 本来の正規 Edge UA（Sec-CH-UA と完全一致）を使用する。
     // ページロード毎に bridge_core.js + プロバイダ固有アダプタを初期化スクリプトとして注入
     builder = builder.initialization_script(provider::combined_bridge_script());
 
@@ -1525,6 +1725,9 @@ async fn send_live_quotes_wake(
     text: String,
     chat_url: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    if !provider::current_provider().capabilities.supports_live_quotes {
+        return Err("このプロバイダではライブつぶやき（自動ウェイク）は無効化されています。".to_string());
+    }
     if safety::is_challenge_blocked() {
         return Err(safety::challenge_gate_status().format_mcp_error());
     }
@@ -2304,28 +2507,92 @@ async fn get_usage_limit(
     Ok(fallback)
 }
 
+/// セッション URL がプロバイダの本ドメイン（認証用 accounts.google.com 等を除く）へ戻っているか判定する。
+fn is_on_provider_primary_domain(url_str: &str, spec: &provider::ProviderSpec) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url_str) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    spec.allowed_domains
+        .iter()
+        .any(|dom| h == *dom || h.ends_with(&format!(".{}", dom)))
+}
+
 #[tauri::command]
 async fn get_avatar_state(app: AppHandle) -> Result<serde_json::Value, String> {
     let session = ensure_session_window(&app)?;
-    run_bridge_action(&session, "get_avatar_state", &serde_json::json!({}), 4000).await
+    let res = run_bridge_action(&session, "get_avatar_state", &serde_json::json!({}), 4000).await?;
+    let session_state = res
+        .get("session_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ready");
+    if session_state == "logged_out" {
+        SESSION_WAS_LOGGED_OUT.store(true, Ordering::Release);
+    }
+    if let Some(ch) = res.get("challenge") {
+        let _ = evaluate_challenge_from_bridge_value(&app, ch);
+    }
+    Ok(res)
 }
 
 #[tauri::command]
 async fn check_bridge_health(app: AppHandle) -> Result<serde_json::Value, String> {
     let session = ensure_session_window(&app)?;
     let res = run_bridge_action(&session, "check_health", &serde_json::json!({}), 6000).await?;
-    if let Some(ch) = res.get("challenge") {
-        let _ = evaluate_challenge_from_bridge_value(&app, ch);
+    let session_state = res
+        .get("session_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ready");
+    if session_state == "logged_out" {
+        SESSION_WAS_LOGGED_OUT.store(true, Ordering::Release);
     }
-    if let Some(name) = res.get("avatar_name").and_then(|v| v.as_str()) {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            let trimmed_owned = trimmed.to_string();
-            update_config_internal(&app, |config| {
-                if config.avatar_name != trimmed_owned {
-                    config.avatar_name = trimmed_owned;
-                }
-            });
+    let challenged = res
+        .get("challenge")
+        .map(|ch| evaluate_challenge_from_bridge_value(&app, ch))
+        .unwrap_or(false);
+    let input_ok = res
+        .get("r3_input")
+        .and_then(|v| v.get("ok"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let current_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+    let on_primary_domain = is_on_provider_primary_domain(&current_url, provider::current_provider());
+
+    // manual_login 由来 2FA のみ、4条件（origin=="manual_login" + !challenged + session_state=="ready"
+    // + r3_input.ok + 本ドメイン復帰）をすべて満たした場合に限定して自動解除する。
+    // automation 由来の停止状態は clear_challenge_if_manual_login_origin() 内で常に拒否される。
+    if !challenged && session_state == "ready" && input_ok && on_primary_domain {
+        SESSION_WAS_LOGGED_OUT.store(false, Ordering::Release);
+        let (cleared_now, st) = safety::clear_challenge_if_manual_login_origin();
+        if cleared_now {
+            sync_tray_for_challenge_state(&app, &st);
+            append_recovery_log(
+                &app,
+                "challenge_manual_login_completed",
+                &format!("url={}, input_ok=true", current_url),
+            );
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.emit("challenge-state-changed", &st);
+            }
+        }
+    }
+    if provider::current_provider().capabilities.syncs_avatar_name_from_session {
+        if let Some(name) = res.get("avatar_name").and_then(|v| v.as_str()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                let trimmed_owned = trimmed.to_string();
+                update_config_internal(&app, |config| {
+                    if config.avatar_name != trimmed_owned {
+                        config.avatar_name = trimmed_owned;
+                    }
+                });
+            }
         }
     }
     Ok(res)
@@ -2404,6 +2671,7 @@ async fn resume_after_challenge(app: AppHandle) -> Result<ChallengeResumeResult,
     }
 
     let (_changed, cleared) = safety::clear_challenge_gate();
+    sync_tray_for_challenge_state(&app, &cleared);
     append_recovery_log(&app, "challenge_resumed", "user_confirmed_and_verified");
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.emit("challenge-state-changed", &cleared);
@@ -2420,6 +2688,7 @@ async fn resume_after_challenge(app: AppHandle) -> Result<ChallengeResumeResult,
 #[tauri::command]
 async fn force_resume_after_challenge(app: AppHandle) -> Result<ChallengeResumeResult, String> {
     let (_changed, cleared) = safety::clear_challenge_gate();
+    sync_tray_for_challenge_state(&app, &cleared);
     append_recovery_log(&app, "challenge_force_resumed", "user_manual_force_override");
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.emit("challenge-state-changed", &cleared);
@@ -2524,8 +2793,11 @@ fn get_mascot_default_position(win: &WebviewWindow, scale_str: &str) -> (i32, i3
         let scale = monitor.scale_factor();
         let win_w = (mw * scale) as i32;
         let win_h = (mh * scale) as i32;
-        // デスクトップ右下隅（タスクバーの上マージン約 56px、右端マージン約 20px）
-        let x = mon_pos.x + (mon_size.width as i32) - win_w - 20;
+        let offset_slots = provider::current_provider().default_pos_offset_slots.max(0);
+        // 2体同時初回起動時に完全に重ならないよう、Gemini 側は Muse の左隣へオフセット配置する
+        let horizontal_offset = offset_slots * ((win_w / 2).max(160) + 16);
+        let raw_x = mon_pos.x + (mon_size.width as i32) - win_w - 20 - horizontal_offset;
+        let x = raw_x.max(mon_pos.x + 12);
         let y = mon_pos.y + (mon_size.height as i32) - win_h - 56;
         (x, y)
     } else {
@@ -2865,10 +3137,53 @@ async fn restore_from_mascot(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 async fn open_in_browser(app: AppHandle) -> Result<(), String> {
-    let _ = app
-        .opener()
-        .open_url(provider::current_provider().browser_url, None::<&str>);
+    let spec = provider::current_provider();
+    let cfg = load_config_internal(&app);
+    let target_url = if spec.capabilities.supports_custom_session_url {
+        resolve_session_start_url_for_spec(&cfg, spec)
+    } else {
+        spec.browser_url.to_string()
+    };
+    let _ = app.opener().open_url(target_url, None::<&str>);
     Ok(())
+}
+
+#[tauri::command]
+fn set_avatar_name(app: AppHandle, name: String) -> Result<String, String> {
+    let trimmed = name.trim();
+    let effective = if trimmed.is_empty() {
+        default_avatar_name()
+    } else {
+        trimmed.chars().take(24).collect::<String>()
+    };
+    update_config_internal(&app, |cfg| {
+        cfg.avatar_name = effective.clone();
+    });
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("avatar-name-changed", &effective);
+    }
+    Ok(effective)
+}
+
+#[tauri::command]
+fn set_default_session_url(app: AppHandle, url: String) -> Result<String, String> {
+    let spec = provider::current_provider();
+    let normalized = validate_and_normalize_default_session_url_for_spec(&url, spec)?;
+    let updated = update_config_internal(&app, |cfg| {
+        cfg.default_session_url = normalized.clone();
+    });
+    Ok(resolve_session_start_url_for_spec(&updated, spec))
+}
+
+#[tauri::command]
+fn launch_other_provider(app: AppHandle) -> Result<(), String> {
+    let spec = provider::current_provider();
+    append_recovery_log(
+        &app,
+        "launch_other_provider",
+        &format!("from={}, target={}", spec.key, spec.other_provider_key),
+    );
+    ipc_sync::spawn_other_provider_process(spec.other_provider_key)
 }
 
 async fn restore_mascot_window(app: &AppHandle, focus: bool) {
@@ -3309,7 +3624,34 @@ async fn reload_session_internal(
         &format!("reason={}, force={}, before_url={}", reason_str, is_force, before_url),
     );
 
-    if let Err(e) = session.reload() {
+    let spec = provider::current_provider();
+    if is_force {
+        POST_LOGIN_AUTO_RETURN_COUNT.store(0, Ordering::Release);
+    }
+    // 手動リロード時に Google 本人確認後の myaccount.google.com 等（本ドメイン外）へ留まっている場合は、
+    // プロバイダの開始 URL（https://gemini.google.com/app 等）へ明示的に戻す
+    let mut expected_target_url = before_url.clone();
+    if is_force && !is_on_provider_primary_domain(&before_url, spec) {
+        let cfg = load_config_internal(&app);
+        let home_url = resolve_session_start_url_for_spec(&cfg, spec);
+        append_recovery_log(
+            &app,
+            "reload_return_to_home",
+            &format!("reason={}, before_url={}, target={}", reason_str, before_url, home_url),
+        );
+        if let Ok(parsed_home) = home_url.parse::<tauri::Url>() {
+            if let Err(e) = session.navigate(parsed_home) {
+                let msg = format!("Session navigate to home failed: {}", e);
+                append_recovery_log(
+                    &app,
+                    "reload_failed",
+                    &format!("reason={}, error={}, before_url={}", reason_str, msg, before_url),
+                );
+                return Err(msg);
+            }
+            expected_target_url = home_url;
+        }
+    } else if let Err(e) = session.reload() {
         let msg = format!("Session reload failed: {}", e);
         append_recovery_log(
             &app,
@@ -3323,24 +3665,24 @@ async fn reload_session_internal(
         .await
         .unwrap_or(false);
     let mut after_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
-    let mut url_matched = is_same_chat_url(&before_url, &after_url);
+    let mut url_matched = is_same_chat_url(&expected_target_url, &after_url);
 
-    if !url_matched && before_url.starts_with("https://") {
+    if !url_matched && expected_target_url.starts_with("https://") {
         append_recovery_log(
             &app,
             "reload_url_mismatch",
             &format!(
-                "reason={}, before_url={}, after_url={} (attempting restore)",
-                reason_str, before_url, after_url
+                "reason={}, expected_url={}, after_url={} (attempting restore)",
+                reason_str, expected_target_url, after_url
             ),
         );
-        if let Ok(parsed_url) = before_url.parse::<tauri::Url>() {
+        if let Ok(parsed_url) = expected_target_url.parse::<tauri::Url>() {
             if session.navigate(parsed_url).is_ok() {
-                final_ready = wait_for_chat_ready(&session, Some(&before_url), 15000, true)
+                final_ready = wait_for_chat_ready(&session, Some(&expected_target_url), 15000, true)
                     .await
                     .unwrap_or(false);
                 after_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
-                url_matched = is_same_chat_url(&before_url, &after_url);
+                url_matched = is_same_chat_url(&expected_target_url, &after_url);
             }
         }
     }
@@ -3903,10 +4245,35 @@ async fn check_for_app_update(
     let now_epoch = chrono::Utc::now().timestamp();
     let mut cfg = load_config_internal(&app);
     let last_attempt = LAST_UPDATE_ATTEMPT_EPOCH.load(Ordering::Relaxed);
+    let spec = provider::current_provider();
+
+    // 更新チェック代表制: Muse と同時起動中の Gemini 側では重複チェック・重複通知を抑止する
+    // （Gemini 単独起動時のみフォールバックでチェックを実行。同一版の別プロファイル間重複通知は仕様上許容）
+    if spec.id == provider::ProviderId::Gemini
+        && !force_check.unwrap_or(false)
+        && ipc_sync::is_provider_instance_running("muse")
+    {
+        return Ok(UpdateCheckResponse {
+            update_available: false,
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            latest_version: cfg.update_latest_version.clone(),
+            show_badge: false,
+            show_bubble: false,
+            distribution_url: RELEASE_DISTRIBUTION_URL.to_string(),
+            notify_enabled: cfg.update_notify_enabled,
+        });
+    }
 
     if should_fetch_update(&cfg, force_check, now_epoch, last_attempt) {
         LAST_UPDATE_ATTEMPT_EPOCH.store(now_epoch, Ordering::SeqCst);
-        if let Ok(Ok(xml)) = tokio::task::spawn_blocking(fetch_releases_atom_xml).await {
+        let fetched = tokio::task::spawn_blocking(|| {
+            let Some(_update_lock) = ipc_sync::try_lock_update_check() else {
+                return Err("update check locked by another process".to_string());
+            };
+            fetch_releases_atom_xml()
+        })
+        .await;
+        if let Ok(Ok(xml)) = fetched {
             if let Some(latest_ver) = extract_latest_stable_version_from_atom(&xml) {
                 let checked_epoch = chrono::Utc::now().timestamp();
                 cfg = update_config_internal(&app, |c| {
@@ -5200,10 +5567,31 @@ fn plan_autostart_reconciliation(saved: Option<bool>, os_enabled: bool) -> Autos
     }
 }
 
+fn current_provider_autostart_is_enabled(app: &AppHandle) -> bool {
+    let spec = provider::current_provider();
+    if spec.id == provider::ProviderId::Muse {
+        app.autolaunch().is_enabled().unwrap_or(false)
+    } else {
+        ipc_sync::provider_autostart_is_enabled(spec.key)
+    }
+}
+
+fn current_provider_autostart_set_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let spec = provider::current_provider();
+    if spec.id == provider::ProviderId::Muse {
+        if enabled {
+            app.autolaunch().enable().map_err(|e| e.to_string())
+        } else {
+            app.autolaunch().disable().map_err(|e| e.to_string())
+        }
+    } else {
+        ipc_sync::provider_autostart_set_enabled(spec.key, enabled)
+    }
+}
+
 fn sync_autostart_on_startup(app: &AppHandle) -> bool {
     let config = load_config_internal(app);
-    let autolaunch = app.autolaunch();
-    let os_enabled = autolaunch.is_enabled().unwrap_or(false);
+    let os_enabled = current_provider_autostart_is_enabled(app);
     let plan = plan_autostart_reconciliation(config.autostart_enabled, os_enabled);
 
     if plan.should_save_config {
@@ -5213,16 +5601,13 @@ fn sync_autostart_on_startup(app: &AppHandle) -> bool {
     }
 
     if plan.should_apply_os {
-        let apply_res = if plan.desired_enabled {
-            autolaunch.enable()
-        } else {
-            autolaunch.disable()
-        };
+        let apply_res = current_provider_autostart_set_enabled(app, plan.desired_enabled);
         append_recovery_log(
             app,
             "autostart_reconcile",
             &format!(
-                "saved={:?}, os_enabled={}, desired={}, ok={}",
+                "provider={}, saved={:?}, os_enabled={}, desired={}, ok={}",
+                provider::current_provider().key,
                 config.autostart_enabled,
                 os_enabled,
                 plan.desired_enabled,
@@ -5233,6 +5618,16 @@ fn sync_autostart_on_startup(app: &AppHandle) -> bool {
             return plan.desired_enabled;
         }
         return os_enabled;
+    }
+
+    if plan.desired_enabled && provider::current_provider().id != provider::ProviderId::Muse {
+        if let Ok(true) = ipc_sync::provider_autostart_sync_exe_path_if_enabled(provider::current_provider().key) {
+            append_recovery_log(
+                app,
+                "autostart_exe_path_synced",
+                &format!("provider={}", provider::current_provider().key),
+            );
+        }
     }
 
     plan.desired_enabled
@@ -5275,6 +5670,19 @@ pub fn run() {
                         "reinitialized_failsafe_cooldown",
                     );
                 }
+                let restored_challenge = safety::init_challenge_gate_path(data_dir);
+                if restored_challenge.blocked {
+                    append_recovery_log(
+                        handle,
+                        "challenge_state_restored_on_boot",
+                        &format!(
+                            "kind={}, origin={}, url={}",
+                            restored_challenge.kind,
+                            restored_challenge.origin,
+                            restored_challenge.url
+                        ),
+                    );
+                }
             }
 
             // 初期設定ファイル（setting.json / quotes.json）の自動シード配置
@@ -5287,7 +5695,23 @@ pub fn run() {
             // OS 電源イベント（スリープ復帰・Modern Standby）検知リスナーを登録 (Issue #92)
             register_os_power_resume_listeners(handle);
 
-            // システムトレイの初期化
+            // システムトレイの初期化（起動時復元された自動化停止状態も即座に反映）
+            let initial_challenge_warn =
+                tray_icon::is_automation_challenge_warning(&safety::challenge_gate_status());
+            LAST_TRAY_WARNING_STATE.store(initial_challenge_warn, Ordering::Release);
+
+            let provider_header_label =
+                tray_icon::format_tray_menu_header(spec, initial_challenge_warn);
+            let item_provider_header = MenuItem::with_id(
+                handle,
+                "provider_header",
+                &provider_header_label,
+                false,
+                None::<&str>,
+            )?;
+            let _ = TRAY_PROVIDER_HEADER.set(item_provider_header.clone());
+            let item_header_sep = PredefinedMenuItem::separator(handle)?;
+
             let toggle_label = format!("セッション画面 ⇄ マスコット ({})", spec.default_hotkey);
             let toggle_app = MenuItem::with_id(handle, "toggle_app", &toggle_label, true, None::<&str>)?;
             let open_session = MenuItem::with_id(handle, "open_session", "セッション画面を開く (公式UI)", true, None::<&str>)?;
@@ -5365,16 +5789,23 @@ pub fn run() {
                 &[&item_scale_large, &item_scale_standard, &item_scale_small],
             )?;
 
-            let open_browser = MenuItem::with_id(handle, "open_browser", "ブラウザで Muse を開く", true, None::<&str>)?;
+            let launch_other_label = format!("{} マスコットを起動", spec.other_provider_label);
+            let item_launch_other =
+                MenuItem::with_id(handle, "launch_other_provider", &launch_other_label, true, None::<&str>)?;
+            let open_browser_label = format!("ブラウザで {} を開く", spec.display_name);
+            let open_browser = MenuItem::with_id(handle, "open_browser", &open_browser_label, true, None::<&str>)?;
             let quit = MenuItem::with_id(handle, "quit", "終了", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 handle,
                 &[
+                    &item_provider_header,
+                    &item_header_sep,
                     &toggle_app,
                     &open_session,
                     &reload_session_item,
                     &item_resume_challenge,
+                    &item_launch_other,
                     &item_settings,
                     &item_open_mascot_devtools,
                     &item_open_session_devtools,
@@ -5388,10 +5819,13 @@ pub fn run() {
                 ],
             )?;
 
-            let _tray = TrayIconBuilder::new()
-                .icon(tauri::include_image!("icons/128x128.png"))
+            let initial_tray_icon = tray_icon::build_tray_icon(spec.id, initial_challenge_warn);
+            let initial_tray_tooltip = tray_icon::format_tray_tooltip(spec, initial_challenge_warn);
+
+            let _tray = TrayIconBuilder::with_id(MAIN_TRAY_ID)
+                .icon(initial_tray_icon)
                 .menu(&menu)
-                .tooltip(spec.tray_tooltip)
+                .tooltip(&initial_tray_tooltip)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "toggle_app" => {
@@ -5417,6 +5851,9 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let _ = resume_after_challenge(app_clone).await;
                         });
+                    }
+                    "launch_other_provider" => {
+                        let _ = launch_other_provider(app.clone());
                     }
                     "open_settings" => {
                         let app_clone = app.clone();
@@ -5450,22 +5887,13 @@ pub fn run() {
                         });
                     }
                     "toggle_autostart" => {
-                        let autolaunch = app.autolaunch();
-                        let currently_enabled = autolaunch.is_enabled().unwrap_or(false);
-                        if currently_enabled {
-                            if autolaunch.disable().is_ok() {
-                                let _ = item_autostart_clone.set_checked(false);
-                                update_config_internal(app, |cfg| {
-                                    cfg.autostart_enabled = Some(false);
-                                });
-                            }
-                        } else {
-                            if autolaunch.enable().is_ok() {
-                                let _ = item_autostart_clone.set_checked(true);
-                                update_config_internal(app, |cfg| {
-                                    cfg.autostart_enabled = Some(true);
-                                });
-                            }
+                        let currently_enabled = current_provider_autostart_is_enabled(app);
+                        let next = !currently_enabled;
+                        if current_provider_autostart_set_enabled(app, next).is_ok() {
+                            let _ = item_autostart_clone.set_checked(next);
+                            update_config_internal(app, |cfg| {
+                                cfg.autostart_enabled = Some(next);
+                            });
                         }
                     }
                     "toggle_sound" => {
@@ -5538,16 +5966,28 @@ pub fn run() {
                 })
                 .build(handle)?;
 
-            // グローバルホットキーの登録: 最小化 / 元に戻す
+            // グローバルホットキーの登録: 最小化 / 元に戻す（衝突時もクラッシュさせず縮退運転＋警告通知）
+            let mut hotkey_register_error: Option<String> = None;
             if let Ok(shortcut) = spec.default_hotkey.parse::<Shortcut>() {
-                let _ = app.global_shortcut().on_shortcut(shortcut, |app, _sc, event| {
+                if let Err(e) = app.global_shortcut().on_shortcut(shortcut, |app, _sc, event| {
                     if event.state() == ShortcutState::Pressed {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = toggle_minimize_restore(app_clone).await;
                         });
                     }
-                });
+                }) {
+                    let msg = format!(
+                        "グローバルホットキー（{}）の登録に失敗しました（他アプリと競合の可能性があります）。トレイメニューからの操作は引き続き利用できます。",
+                        spec.default_hotkey
+                    );
+                    append_recovery_log(
+                        handle,
+                        "hotkey_register_failed_degraded",
+                        &format!("hotkey={}, err={}", spec.default_hotkey, e),
+                    );
+                    hotkey_register_error = Some(msg);
+                }
             }
 
             // MCP サーバーを main ウィンドウ生成より先に初期化 (Issue #86, Stage 2 競合防止)
@@ -5593,6 +6033,16 @@ pub fn run() {
                         serde_json::json!({
                             "message": "送信レート履歴ファイルが破損していたため安全側（クールダウン付与）で再初期化しました。"
                         }),
+                    );
+                });
+            }
+            if let Some(hk_msg) = hotkey_register_error {
+                let mw_clone = main_win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    let _ = mw_clone.emit(
+                        "startup-warning",
+                        serde_json::json!({ "kind": "hotkey_register", "message": hk_msg }),
                     );
                 });
             }
@@ -5720,6 +6170,9 @@ pub fn run() {
             toggle_minimize_restore,
             save_current_window_position,
             open_in_browser,
+            set_avatar_name,
+            set_default_session_url,
+            launch_other_provider,
             open_or_show_session,
             hide_session,
             reload_session,
@@ -6776,15 +7229,35 @@ mod tests {
 
     #[test]
     fn test_session_webview_browser_args() {
+        let expected: &[&str] = &[
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+        ];
+        // 完全一致 allowlist（UA 偽装や自動化検知回避フラグの混入を静的に禁止）
+        assert_eq!(SESSION_WEBVIEW_BROWSER_ARGS, expected);
+
         let args = session_webview_browser_args();
-        assert_eq!(
-            args,
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
-        );
         let tokens: Vec<&str> = args.split_whitespace().collect();
-        assert_eq!(tokens.len(), 4);
+        assert_eq!(tokens, expected);
         let unique: std::collections::HashSet<&str> = tokens.iter().copied().collect();
         assert_eq!(unique.len(), tokens.len());
+
+        let lower = args.to_ascii_lowercase();
+        for forbidden in [
+            "--user-agent",
+            "--disable-blink-features",
+            "--enable-automation",
+            "--remote-debugging-port",
+            "--headless",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "SESSION_WEBVIEW_BROWSER_ARGS に禁止フラグが含まれています: {}",
+                forbidden
+            );
+        }
     }
 
     #[test]
@@ -6862,5 +7335,94 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn test_validate_and_resolve_default_session_url_for_specs() {
+        let gem = &provider::GEMINI_PROVIDER;
+        let muse = &provider::MUSE_PROVIDER;
+
+        // 空文字はリセット (Ok(None))
+        assert_eq!(validate_and_normalize_default_session_url_for_spec("", gem).unwrap(), None);
+        assert_eq!(validate_and_normalize_default_session_url_for_spec("   ", gem).unwrap(), None);
+
+        // Gemini の /app および専用 Gem URL は許可
+        assert_eq!(
+            validate_and_normalize_default_session_url_for_spec(
+                "https://gemini.google.com/gem/review-gem-123",
+                gem
+            )
+            .unwrap(),
+            Some("https://gemini.google.com/gem/review-gem-123".to_string())
+        );
+        assert_eq!(
+            validate_and_normalize_default_session_url_for_spec(
+                "https://gemini.google.com/u/1/gem/abc",
+                gem
+            )
+            .unwrap(),
+            Some("https://gemini.google.com/u/1/gem/abc".to_string())
+        );
+
+        // 不正スキーム・別ホストは拒否
+        assert!(validate_and_normalize_default_session_url_for_spec("http://gemini.google.com/app", gem).is_err());
+        assert!(validate_and_normalize_default_session_url_for_spec("https://accounts.google.com/signin", gem).is_err());
+        assert!(validate_and_normalize_default_session_url_for_spec("https://evil.example.com/gem/1", gem).is_err());
+        assert!(validate_and_normalize_default_session_url_for_spec("not-a-url", gem).is_err());
+
+        // Muse ではカスタム起動 URL 非対応
+        assert!(validate_and_normalize_default_session_url_for_spec("https://muse.ai/chat", muse).is_err());
+
+        // resolve_session_start_url_for_spec のフォールバック検証
+        let mut cfg = GadgetConfig::default();
+        assert_eq!(resolve_session_start_url_for_spec(&cfg, gem), "https://gemini.google.com/app");
+        assert_eq!(resolve_session_start_url_for_spec(&cfg, muse), "https://muse.ai/?__pwa=1");
+
+        cfg.default_session_url = Some("https://gemini.google.com/gem/review-gem-123".to_string());
+        assert_eq!(
+            resolve_session_start_url_for_spec(&cfg, gem),
+            "https://gemini.google.com/gem/review-gem-123"
+        );
+        assert_eq!(resolve_session_start_url_for_spec(&cfg, muse), "https://muse.ai/?__pwa=1");
+
+        cfg.default_session_url = Some("https://evil.example.com/phish".to_string());
+        assert_eq!(resolve_session_start_url_for_spec(&cfg, gem), "https://gemini.google.com/app");
+
+        // 本ドメイン復帰判定（manual_login 2FA 解除条件用）
+        assert!(is_on_provider_primary_domain("https://gemini.google.com/app", gem));
+        assert!(is_on_provider_primary_domain("https://gemini.google.com/gem/abc", gem));
+        assert!(!is_on_provider_primary_domain("https://accounts.google.com/v3/signin", gem));
+        assert!(!is_on_provider_primary_domain("https://www.google.com/sorry", gem));
+        assert!(!is_on_provider_primary_domain("https://muse.ai/?__pwa=1", gem));
+        assert!(is_on_provider_primary_domain("https://muse.ai/?__pwa=1", muse));
+        assert!(!is_on_provider_primary_domain("https://accounts.google.com/", muse));
+
+        // Google 本人確認後の sign_in_no_continue 自動復帰判定（可視限定＆最大2回上限）
+        let landed = tauri::Url::parse("https://myaccount.google.com/?utm_source=sign_in_no_continue&hl=ja").unwrap();
+        let verify = tauri::Url::parse("https://myaccount.google.com/verification/selfie/precollection?utm_source=sign_in_no_continue").unwrap();
+        let normal_myaccount = tauri::Url::parse("https://myaccount.google.com/security").unwrap();
+        assert!(should_auto_return_from_post_login_landing(&landed, gem));
+        assert!(!should_auto_return_from_post_login_landing(&verify, gem));
+        assert!(!should_auto_return_from_post_login_landing(&normal_myaccount, gem));
+        assert!(!should_auto_return_from_post_login_landing(&landed, muse));
+
+        // 非表示（バックグラウンド）では自動復帰しない
+        assert_eq!(
+            decide_post_login_auto_return(&landed, gem, false, 0),
+            PostLoginAutoReturnDecision::Ignore
+        );
+        // 可視中は 0回目・1回目のみ自動復帰、2回目以降は上限到達で停止
+        assert_eq!(
+            decide_post_login_auto_return(&landed, gem, true, 0),
+            PostLoginAutoReturnDecision::AutoReturn
+        );
+        assert_eq!(
+            decide_post_login_auto_return(&landed, gem, true, 1),
+            PostLoginAutoReturnDecision::AutoReturn
+        );
+        assert_eq!(
+            decide_post_login_auto_return(&landed, gem, true, 2),
+            PostLoginAutoReturnDecision::LimitReached
+        );
     }
 }

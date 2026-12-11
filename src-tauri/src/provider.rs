@@ -7,6 +7,7 @@ use tauri::{AppHandle, Manager};
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
     Muse,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -38,6 +39,12 @@ pub struct ProviderSpec {
     pub allowed_domains: &'static [&'static str],
     pub allowed_exact_hosts: &'static [&'static str],
     pub bridge_adapter_js: &'static str,
+    pub default_tts_voice: Option<&'static str>,
+    pub default_tts_caption: Option<&'static str>,
+    pub default_tts_speaker: Option<u32>,
+    pub default_pos_offset_slots: i32,
+    pub other_provider_key: &'static str,
+    pub other_provider_label: &'static str,
     pub capabilities: ProviderCapabilities,
 }
 
@@ -46,16 +53,25 @@ pub struct ProviderInfoPayload {
     pub id: ProviderId,
     pub key: &'static str,
     pub display_name: &'static str,
+    pub window_title: &'static str,
+    pub settings_window_title: &'static str,
     pub default_avatar_name: &'static str,
+    pub default_session_url: &'static str,
     pub default_hotkey: &'static str,
     pub default_mcp_port: u16,
     pub mcp_server_name: &'static str,
     pub mcp_tool_prefix: &'static str,
+    pub default_tts_voice: Option<&'static str>,
+    pub default_tts_caption: Option<&'static str>,
+    pub default_tts_speaker: Option<u32>,
+    pub other_provider_key: &'static str,
+    pub other_provider_label: &'static str,
     pub capabilities: ProviderCapabilities,
 }
 
 pub static BRIDGE_CORE_JS: &str = include_str!("bridge_core.js");
 static MUSE_ADAPTER_JS: &str = include_str!("adapters/muse_adapter.js");
+static GEMINI_ADAPTER_JS: &str = include_str!("adapters/gemini_adapter.js");
 
 pub static MUSE_PROVIDER: ProviderSpec = ProviderSpec {
     id: ProviderId::Muse,
@@ -88,6 +104,12 @@ pub static MUSE_PROVIDER: ProviderSpec = ProviderSpec {
         "login.live.com",
     ],
     bridge_adapter_js: MUSE_ADAPTER_JS,
+    default_tts_voice: None,
+    default_tts_caption: None,
+    default_tts_speaker: None,
+    default_pos_offset_slots: 0,
+    other_provider_key: "gemini",
+    other_provider_label: "Gemini",
     capabilities: ProviderCapabilities {
         supports_usage_limit: true,
         supports_model_name_badge: false,
@@ -95,6 +117,46 @@ pub static MUSE_PROVIDER: ProviderSpec = ProviderSpec {
         supports_remote_avatar_video: true,
         supports_custom_session_url: false,
         supports_live_quotes: true,
+    },
+};
+
+pub static GEMINI_PROVIDER: ProviderSpec = ProviderSpec {
+    id: ProviderId::Gemini,
+    key: "gemini",
+    display_name: "Gemini",
+    window_title: "Desktop Mascot for Gemini",
+    settings_window_title: "Desktop Mascot for Gemini - 設定",
+    session_window_title: "Gemini - Session",
+    tray_tooltip: "Desktop Mascot for Gemini",
+    default_avatar_name: "Gemini",
+    default_session_url: "https://gemini.google.com/app",
+    browser_url: "https://gemini.google.com/app",
+    default_hotkey: "Ctrl+Shift+G",
+    default_mcp_port: 18766,
+    mcp_server_name: "desktop-mascot-for-gemini",
+    mcp_tool_prefix: "gemini",
+    legacy_data_dir_name: "works.mowthow.gemini.gadgets",
+    allowed_domains: &["gemini.google.com"],
+    allowed_exact_hosts: &[
+        "accounts.google.com",
+        "myaccount.google.com",
+        "consent.google.com",
+        "accounts.youtube.com",
+    ],
+    bridge_adapter_js: GEMINI_ADAPTER_JS,
+    default_tts_voice: None,
+    default_tts_caption: None,
+    default_tts_speaker: None,
+    default_pos_offset_slots: 1,
+    other_provider_key: "muse",
+    other_provider_label: "Muse",
+    capabilities: ProviderCapabilities {
+        supports_usage_limit: false,
+        supports_model_name_badge: true,
+        syncs_avatar_name_from_session: false,
+        supports_remote_avatar_video: false,
+        supports_custom_session_url: true,
+        supports_live_quotes: false,
     },
 };
 
@@ -111,19 +173,21 @@ where
         if let Some(val) = lower.strip_prefix("--provider=") {
             return match val {
                 "muse" => Ok(ProviderId::Muse),
+                "gemini" => Ok(ProviderId::Gemini),
                 other => Err(format!(
-                    "未知のプロバイダ指定です: --provider={}（対応値: muse）",
+                    "未知のプロバイダ指定です: --provider={}（対応値: muse, gemini）",
                     other
                 )),
             };
         } else if lower == "--provider" {
             let Some(next_val) = iter.next() else {
-                return Err("プロバイダ名が指定されていません（例: --provider=muse）".to_string());
+                return Err("プロバイダ名が指定されていません（例: --provider=muse または --provider=gemini）".to_string());
             };
             return match next_val.trim().to_ascii_lowercase().as_str() {
                 "muse" => Ok(ProviderId::Muse),
+                "gemini" => Ok(ProviderId::Gemini),
                 other => Err(format!(
-                    "未知のプロバイダ指定です: --provider {}（対応値: muse）",
+                    "未知のプロバイダ指定です: --provider {}（対応値: muse, gemini）",
                     other
                 )),
             };
@@ -141,6 +205,7 @@ pub fn init_provider_from_cli() -> Result<&'static ProviderSpec, String> {
 pub fn current_provider() -> &'static ProviderSpec {
     match ACTIVE_PROVIDER.get().copied().unwrap_or(ProviderId::Muse) {
         ProviderId::Muse => &MUSE_PROVIDER,
+        ProviderId::Gemini => &GEMINI_PROVIDER,
     }
 }
 
@@ -157,11 +222,19 @@ pub fn current_provider_info() -> ProviderInfoPayload {
         id: spec.id,
         key: spec.key,
         display_name: spec.display_name,
+        window_title: spec.window_title,
+        settings_window_title: spec.settings_window_title,
         default_avatar_name: spec.default_avatar_name,
+        default_session_url: spec.default_session_url,
         default_hotkey: spec.default_hotkey,
         default_mcp_port: spec.default_mcp_port,
         mcp_server_name: spec.mcp_server_name,
         mcp_tool_prefix: spec.mcp_tool_prefix,
+        default_tts_voice: spec.default_tts_voice,
+        default_tts_caption: spec.default_tts_caption,
+        default_tts_speaker: spec.default_tts_speaker,
+        other_provider_key: spec.other_provider_key,
+        other_provider_label: spec.other_provider_label,
         capabilities: spec.capabilities.clone(),
     }
 }
@@ -290,6 +363,14 @@ mod tests {
             Ok(ProviderId::Muse)
         );
         assert_eq!(
+            parse_provider_from_args(vec!["--provider=gemini".to_string()]),
+            Ok(ProviderId::Gemini)
+        );
+        assert_eq!(
+            parse_provider_from_args(vec!["--provider".to_string(), "GEMINI".to_string()]),
+            Ok(ProviderId::Gemini)
+        );
+        assert_eq!(
             parse_provider_from_args(vec!["--provider".to_string(), "MUSE".to_string()]),
             Ok(ProviderId::Muse)
         );
@@ -401,5 +482,59 @@ mod tests {
         assert!(is_allowed_host_for_spec(&MUSE_PROVIDER, "www.facebook.com"));
         assert!(!is_allowed_host_for_spec(&MUSE_PROVIDER, "example.com"));
         assert!(!is_allowed_host_for_spec(&MUSE_PROVIDER, "notmuse.ai"));
+    }
+
+    #[test]
+    fn test_gemini_provider_spec_and_data_dir_isolation() {
+        assert_eq!(GEMINI_PROVIDER.key, "gemini");
+        assert_eq!(GEMINI_PROVIDER.default_mcp_port, 18766);
+        assert_ne!(GEMINI_PROVIDER.default_mcp_port, MUSE_PROVIDER.default_mcp_port);
+        assert_eq!(GEMINI_PROVIDER.default_hotkey, "Ctrl+Shift+G");
+        assert_eq!(GEMINI_PROVIDER.mcp_tool_prefix, "gemini");
+        assert_eq!(GEMINI_PROVIDER.legacy_data_dir_name, "works.mowthow.gemini.gadgets");
+        assert!(!GEMINI_PROVIDER.capabilities.supports_usage_limit);
+        assert!(GEMINI_PROVIDER.capabilities.supports_model_name_badge);
+        assert!(!GEMINI_PROVIDER.capabilities.syncs_avatar_name_from_session);
+        assert!(!GEMINI_PROVIDER.capabilities.supports_remote_avatar_video);
+        assert!(GEMINI_PROVIDER.capabilities.supports_custom_session_url);
+        assert!(!GEMINI_PROVIDER.capabilities.supports_live_quotes);
+        assert!(GEMINI_PROVIDER.default_tts_voice.is_none());
+        assert!(GEMINI_PROVIDER.default_tts_caption.is_none());
+        assert!(GEMINI_PROVIDER.default_tts_speaker.is_none());
+
+        assert!(is_allowed_host_for_spec(&GEMINI_PROVIDER, "gemini.google.com"));
+        assert!(is_allowed_host_for_spec(&GEMINI_PROVIDER, "accounts.google.com"));
+        assert!(is_allowed_host_for_spec(&GEMINI_PROVIDER, "myaccount.google.com"));
+        assert!(is_allowed_host_for_spec(&GEMINI_PROVIDER, "consent.google.com"));
+        assert!(is_allowed_host_for_spec(&GEMINI_PROVIDER, "accounts.youtube.com"));
+        // 許可ホストは完全一致であり、サフィックス偽装・プレフィックス偽装を通さないこと
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "myaccount.google.com.evil.example"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "evil-myaccount.google.com"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "sub.myaccount.google.com"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "consent.google.com.evil.example"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "accounts.youtube.com.evil.example"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "accounts.google.com.evil.example"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "www.google.com"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "muse.ai"));
+        assert!(!is_allowed_host_for_spec(&GEMINI_PROVIDER, "example.com"));
+
+        let local_root = temp_test_dir("gemini_localroot");
+        let exe_normal = temp_test_dir("gemini_exe_normal");
+        fs::create_dir_all(exe_normal.join("avatars")).unwrap();
+        assert_eq!(
+            resolve_provider_data_dir_from_base(&local_root, Some(&exe_normal), &GEMINI_PROVIDER),
+            local_root.join("works.mowthow.gemini.gadgets")
+        );
+
+        let exe_portable = temp_test_dir("gemini_exe_portable");
+        fs::write(exe_portable.join("portable.flag"), "").unwrap();
+        assert_eq!(
+            resolve_provider_data_dir_from_base(&local_root, Some(&exe_portable), &GEMINI_PROVIDER),
+            exe_portable.join("data").join("gemini")
+        );
+
+        let _ = fs::remove_dir_all(&local_root);
+        let _ = fs::remove_dir_all(&exe_normal);
+        let _ = fs::remove_dir_all(&exe_portable);
     }
 }

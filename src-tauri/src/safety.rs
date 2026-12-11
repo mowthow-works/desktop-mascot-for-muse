@@ -244,6 +244,9 @@ pub struct ChallengeState {
     pub url: String,
     pub matched_selector: String,
     pub detected_at: Option<String>,
+    /// 発火由来: "automation"（既定・自動再開絶対禁止）または "manual_login"（初回手動ログイン中 2FA のみ完了後自動解除可）
+    #[serde(default)]
+    pub origin: String,
 }
 
 impl Default for ChallengeState {
@@ -255,6 +258,7 @@ impl Default for ChallengeState {
             url: String::new(),
             matched_selector: String::new(),
             detected_at: None,
+            origin: String::new(),
         }
     }
 }
@@ -279,13 +283,78 @@ impl ChallengeState {
 }
 
 pub struct ChallengeGate {
+    state_path: Option<PathBuf>,
     state: ChallengeState,
 }
 
 impl ChallengeGate {
     pub fn new() -> Self {
+        Self::with_path(None)
+    }
+
+    pub fn with_path(state_path: Option<PathBuf>) -> Self {
+        let mut loaded = ChallengeState::default();
+        if let Some(ref p) = state_path {
+            if let Ok(raw) = fs::read_to_string(p) {
+                if let Ok(parsed) = serde_json::from_str::<ChallengeState>(&raw) {
+                    if parsed.blocked {
+                        loaded = parsed;
+                        if loaded.origin.is_empty() {
+                            loaded.origin = "automation".to_string();
+                        }
+                    }
+                }
+            }
+        }
         Self {
-            state: ChallengeState::default(),
+            state_path,
+            state: loaded,
+        }
+    }
+
+    pub fn bind_path_if_unset(&mut self, path: PathBuf) -> ChallengeState {
+        if self.state_path.is_some() {
+            return self.state.clone();
+        }
+        if !self.state.blocked {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<ChallengeState>(&raw) {
+                    if parsed.blocked {
+                        let mut restored = parsed;
+                        if restored.origin.is_empty() {
+                            restored.origin = "automation".to_string();
+                        }
+                        self.state = restored;
+                    }
+                }
+            }
+        }
+        self.state_path = Some(path);
+        if self.state.blocked && self.state.origin != "manual_login" {
+            self.persist();
+        }
+        self.state.clone()
+    }
+
+    fn persist(&self) {
+        let Some(ref path) = self.state_path else {
+            return;
+        };
+        if !self.state.blocked || self.state.origin == "manual_login" {
+            let _ = fs::remove_file(path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.state) {
+            let tmp_path = path.with_extension("json.tmp");
+            if fs::write(&tmp_path, &json).is_ok() {
+                if fs::rename(&tmp_path, path).is_err() {
+                    let _ = fs::write(path, &json);
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
         }
     }
 
@@ -297,8 +366,9 @@ impl ChallengeGate {
         self.state.clone()
     }
 
-    /// チャレンジを検知した際に停止状態へ遷移させる（自動再開は絶対にしない）。
+    /// チャレンジを検知した際に停止状態へ遷移させる（自動化由来の自動再開は絶対にしない）。
     /// 状態が Normal -> Blocked へ新規遷移した場合、または種別・理由が更新された場合 true を返す。
+    #[allow(dead_code)]
     pub fn trip(
         &mut self,
         kind: &str,
@@ -306,11 +376,32 @@ impl ChallengeGate {
         url: &str,
         matched_selector: &str,
     ) -> bool {
+        self.trip_with_origin(kind, reason, url, matched_selector, "automation")
+    }
+
+    /// 発火由来（"automation" / "manual_login"）を明示して停止状態へ遷移させる。
+    /// 既に "automation" 由来で停止中の場合、"manual_login" へ格下げはしない（Fail-Safe 維持）。
+    pub fn trip_with_origin(
+        &mut self,
+        kind: &str,
+        reason: &str,
+        url: &str,
+        matched_selector: &str,
+        origin: &str,
+    ) -> bool {
         let was_blocked = self.state.blocked;
+        let effective_origin = if was_blocked && self.state.origin != "manual_login" {
+            "automation"
+        } else if origin == "manual_login" {
+            "manual_login"
+        } else {
+            "automation"
+        };
         let same_sig = was_blocked
             && self.state.kind == kind
             && self.state.reason == reason
-            && self.state.url == url;
+            && self.state.url == url
+            && self.state.origin == effective_origin;
         self.state = ChallengeState {
             blocked: true,
             kind: if kind.trim().is_empty() {
@@ -322,8 +413,20 @@ impl ChallengeGate {
             url: url.trim().to_string(),
             matched_selector: matched_selector.trim().to_string(),
             detected_at: Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+            origin: effective_origin.to_string(),
         };
+        self.persist();
         !same_sig
+    }
+
+    /// 手動ログイン中の 2FA 通過に伴う解除のみを許可する（自動化由来の停止は絶対に解除しない）。
+    pub fn clear_if_manual_login_origin(&mut self) -> bool {
+        if !self.state.blocked || self.state.origin != "manual_login" {
+            return false;
+        }
+        self.state = ChallengeState::default();
+        self.persist();
+        true
     }
 
     /// 利用者の明示的な再開操作かつ正常画面・ログイン維持確認後のみ解除する。
@@ -332,6 +435,7 @@ impl ChallengeGate {
             return false;
         }
         self.state = ChallengeState::default();
+        self.persist();
         true
     }
 }
@@ -363,6 +467,19 @@ pub fn check_and_record_send(channel: SendChannel) -> Result<(), RateLimitReject
     guard.check_and_record_at(channel, now)
 }
 
+/// ChallengeGate の永続化ファイル（`<data_dir>/challenge_gate_state.json`）を初期化・復元する。
+/// プロセス再起動をまたいでも自動化由来の停止状態を維持する。
+pub fn init_challenge_gate_path(data_dir: &Path) -> ChallengeState {
+    let path = data_dir.join("challenge_gate_state.json");
+    if let Ok(mut guard) = CHALLENGE_GATE
+        .get_or_init(|| Mutex::new(ChallengeGate::new()))
+        .lock()
+    {
+        return guard.bind_path_if_unset(path);
+    }
+    ChallengeState::default()
+}
+
 pub fn challenge_gate_status() -> ChallengeState {
     CHALLENGE_GATE
         .get_or_init(|| Mutex::new(ChallengeGate::new()))
@@ -379,12 +496,34 @@ pub fn is_challenge_blocked() -> bool {
         .unwrap_or(false)
 }
 
+#[allow(dead_code)]
 pub fn trip_challenge_gate(kind: &str, reason: &str, url: &str, matched_selector: &str) -> (bool, ChallengeState) {
+    trip_challenge_gate_with_origin(kind, reason, url, matched_selector, "automation")
+}
+
+pub fn trip_challenge_gate_with_origin(
+    kind: &str,
+    reason: &str,
+    url: &str,
+    matched_selector: &str,
+    origin: &str,
+) -> (bool, ChallengeState) {
     if let Ok(mut guard) = CHALLENGE_GATE
         .get_or_init(|| Mutex::new(ChallengeGate::new()))
         .lock()
     {
-        let changed = guard.trip(kind, reason, url, matched_selector);
+        let changed = guard.trip_with_origin(kind, reason, url, matched_selector, origin);
+        return (changed, guard.status());
+    }
+    (false, ChallengeState::default())
+}
+
+pub fn clear_challenge_if_manual_login_origin() -> (bool, ChallengeState) {
+    if let Ok(mut guard) = CHALLENGE_GATE
+        .get_or_init(|| Mutex::new(ChallengeGate::new()))
+        .lock()
+    {
+        let changed = guard.clear_if_manual_login_origin();
         return (changed, guard.status());
     }
     (false, ChallengeState::default())
@@ -526,6 +665,64 @@ mod tests {
         assert!(gate.clear());
         assert!(!gate.is_blocked());
         assert!(!gate.clear());
+
+        // 自動化由来の停止は clear_if_manual_login_origin で絶対に解除されない
+        gate.trip_with_origin("captcha", "test", "https://google.com/sorry", "url:/sorry", "automation");
+        assert!(!gate.clear_if_manual_login_origin());
+        assert!(gate.is_blocked());
+        // manual_login での再発火でも automation 由来から格下げされない
+        gate.trip_with_origin("mfa", "2fa", "https://accounts.google.com/v3/signin/challenge/totp", "url:totp", "manual_login");
+        assert!(!gate.clear_if_manual_login_origin());
+        assert!(gate.clear());
+
+        // 手動ログイン由来の 2FA のみ clear_if_manual_login_origin で解除できる
+        gate.trip_with_origin("mfa", "2fa", "https://accounts.google.com/v3/signin/challenge/totp", "url:totp", "manual_login");
+        assert!(gate.clear_if_manual_login_origin());
+        assert!(!gate.is_blocked());
+    }
+
+    #[test]
+    fn test_challenge_gate_persists_automation_block_across_restart() {
+        let tmp_file = std::env::temp_dir().join(format!(
+            "muse_challenge_gate_test_{}.json",
+            Uuid::new_v4()
+        ));
+        let _ = fs::remove_file(&tmp_file);
+
+        // 1. automation 由来の停止は永続化され、再起動相当の新インスタンスでも blocked を維持する
+        {
+            let mut g1 = ChallengeGate::with_path(Some(tmp_file.clone()));
+            g1.trip_with_origin(
+                "bot_check",
+                "Google /sorry を検知しました",
+                "https://www.google.com/sorry",
+                "url:/sorry",
+                "automation",
+            );
+            assert!(tmp_file.exists());
+        }
+        {
+            let mut g2 = ChallengeGate::with_path(Some(tmp_file.clone()));
+            assert!(g2.is_blocked());
+            assert_eq!(g2.status().origin, "automation");
+            assert!(!g2.clear_if_manual_login_origin());
+            assert!(g2.clear());
+            assert!(!tmp_file.exists());
+        }
+
+        // 2. manual_login 由来の一時 2FA は永続ファイルへ書かない
+        {
+            let mut g3 = ChallengeGate::with_path(Some(tmp_file.clone()));
+            g3.trip_with_origin(
+                "mfa",
+                "2FA",
+                "https://accounts.google.com/v3/signin/challenge/totp",
+                "url:totp",
+                "manual_login",
+            );
+            assert!(!tmp_file.exists());
+        }
+        let _ = fs::remove_file(&tmp_file);
     }
 
     #[test]
