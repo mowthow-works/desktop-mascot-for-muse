@@ -16,6 +16,7 @@ function mountGeminiBridge(url = 'https://gemini.google.com/app') {
   delete window.__MASCOT_EXTERNAL_LINK_HOOKED__;
   delete window.__GEMINI_BRIDGE__;
   delete window.__GEMINI_LAST_SENT_AT__;
+  delete window.__GEMINI_CONV_TITLE_CACHE__;
 
   window.history.replaceState({}, '', '/');
   Object.defineProperty(window, 'location', {
@@ -238,10 +239,12 @@ describe('bridge_core.js + gemini_adapter.js Stage 3 Suite (Issue #97)', () => {
 
         const health = await bridge.checkHealth();
         expect(health.session_state).toBe('logged_out');
+        expect(health.chat_title).toBeNull();
         expect(health.r3_input.ok).toBe(false);
 
         const avatar = await bridge.getAvatarState();
         expect(avatar.session_state).toBe('logged_out');
+        expect(avatar.chat_title).toBeNull();
 
         const limit = await bridge.fetchUsageLimit();
         expect(limit.session_state).toBe('logged_out');
@@ -269,5 +272,73 @@ describe('bridge_core.js + gemini_adapter.js Stage 3 Suite (Issue #97)', () => {
         addEventSpy.mockRestore();
       }
     }
+  });
+
+  it('extractChatTitle (Issue #94): 会話タイトル・折りたたみサイドバー／アンマウント後のキャッシュ維持・Gem名・新規チャット明示を正確に処理すること', async () => {
+    // 1. トップバーの .conversation-title から会話タイトルを取得
+    document.body.innerHTML = `
+      <header>
+        <div class="conversation-title">開発計画の相談</div>
+      </header>
+      <button data-test-id="bard-mode-menu-button">Pro</button>
+      <div class="ql-editor" role="textbox" contenteditable="true"></div>
+    `;
+    let bridge = mountGeminiBridge('https://gemini.google.com/app/conv-100');
+    expect(bridge.extractChatTitle()).toBe('開発計画の相談');
+    const st1 = await bridge.getAvatarState();
+    expect(st1.chat_title).toBe('開発計画の相談');
+    const health1 = await bridge.checkHealth();
+    expect(health1.chat_title).toBe('開発計画の相談');
+
+    // 2. サイドバー開状態から会話IDをパッシブキャッシュし、後でサイドバーが DOM からアンマウントされてもタイトルを維持する
+    document.body.innerHTML = `
+      <nav>
+        <a href="/app/conv-other">別の会話</a>
+        <a href="/app/conv-94">安曇野市の天気予報</a>
+      </nav>
+      <div class="ql-editor" role="textbox" contenteditable="true"></div>
+    `;
+    bridge = mountGeminiBridge('https://gemini.google.com/app/conv-94');
+    expect(bridge.extractChatTitle()).toBe('安曇野市の天気予報');
+
+    // サイドバーを閉じて nav が DOM から消えても、キャッシュから復元されること
+    document.body.innerHTML = `<div class="ql-editor" role="textbox" contenteditable="true"></div>`;
+    expect(bridge.extractChatTitle()).toBe('安曇野市の天気予報');
+
+    // 3. Gem 画面 (/gem/code-reviewer) で Gem 名を抽出
+    document.body.innerHTML = `
+      <div data-test-id="bot-name">コードレビュー Gem</div>
+      <div class="ql-editor" role="textbox" contenteditable="true"></div>
+    `;
+    bridge = mountGeminiBridge('https://gemini.google.com/gem/code-reviewer');
+    expect(bridge.extractChatTitle()).toBe('コードレビュー Gem');
+
+    // 4. 新規チャット (/app) では汎用ラベル（Gemini / Pro）を除外しつつ「新しいチャット」を明示返却する
+    document.body.innerHTML = `
+      <header><div class="conversation-title">Gemini</div></header>
+      <button data-test-id="bard-mode-menu-button">Pro</button>
+      <div class="ql-editor" role="textbox" contenteditable="true"></div>
+    `;
+    bridge = mountGeminiBridge('https://gemini.google.com/app');
+    expect(bridge.extractChatTitle()).toBe('新しいチャット');
+
+    // 5. 非チャット画面 (/library) やキャッシュ無しの不明スレッドでは null を返す
+    document.body.innerHTML = `<main>ライブラリ</main>`;
+    bridge = mountGeminiBridge('https://gemini.google.com/library');
+    expect(bridge.extractChatTitle()).toBeNull();
+
+    // 6. logged_out 検知時にキャッシュが確実にクリアされること（アカウント切替時の残留防止）
+    document.body.innerHTML = `
+      <nav><a href="/app/conv-secret">プライベート会話</a></nav>
+      <div class="ql-editor" role="textbox" contenteditable="true"></div>
+    `;
+    bridge = mountGeminiBridge('https://gemini.google.com/app/conv-secret');
+    expect(bridge.extractChatTitle()).toBe('プライベート会話');
+    expect(window.__GEMINI_CONV_TITLE_CACHE__['conv-secret']).toBe('プライベート会話');
+
+    // ログアウト状態（入力欄なし＋ログインボタン）になるとキャッシュが空になること
+    document.body.innerHTML = `<a href="https://accounts.google.com/ServiceLogin">ログイン</a>`;
+    expect(bridge.extractChatTitle()).toBeNull();
+    expect(window.__GEMINI_CONV_TITLE_CACHE__).toBeUndefined();
   });
 });

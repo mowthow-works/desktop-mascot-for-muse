@@ -76,6 +76,7 @@ let unreadCount = 0;
 // マスコット吹き出し要素
 const mascotBubble = document.getElementById('mascot-bubble');
 const mascotBubbleTitle = mascotBubble ? mascotBubble.querySelector('.mascot-bubble-title') : null;
+const mascotBubbleChatNameEl = document.getElementById('mascot-bubble-chat-name');
 const mascotTtsStatusEl = document.getElementById('mascot-tts-status');
 const mascotTtsLabelEl = document.getElementById('mascot-tts-label');
 const mascotBubbleText = document.getElementById('mascot-bubble-text');
@@ -83,8 +84,10 @@ const mascotBubbleCursor = document.getElementById('mascot-bubble-cursor');
 const btnBubbleClose = document.getElementById('btn-bubble-close');
 const mascotBubbleOptions = document.getElementById('mascot-bubble-options');
 
-// マスコットミニ入力バー要素 (Issue #27) ＋ おまかせショートカット (Issue #68)
+// マスコットミニ入力バー要素 (Issue #27) ＋ おまかせショートカット (Issue #68) ＋ チャット名ラベル (Issue #94)
 const mascotInputBar = document.getElementById('mascot-input-bar');
+const mascotInputChatHeaderEl = document.getElementById('mascot-input-chat-header');
+const mascotInputChatNameEl = document.getElementById('mascot-input-chat-name');
 const mascotInputField = document.getElementById('mascot-input-field');
 const btnMascotInputSend = document.getElementById('btn-mascot-input-send');
 const btnMascotInputMic = document.getElementById('btn-mascot-input-mic');
@@ -133,6 +136,8 @@ let autoHideTimer = null;
 let currentBubbleKind = 'message'; // 'message' | 'quote' | 'update'
 let currentUpdateBubbleVersion = null;
 let currentUpdateInfo = null;
+let currentChatTitle = null; // セッション WebView から同期された現在のチャット名 (Issue #94)
+let bubbleSnapshotChatTitle = null; // 表示中の吹き出し本文に紐付くスナップショットチャット名 (Issue #94)
 let pendingUpdateBubbleVersion = null;
 let isCheckingAppUpdate = false;
 
@@ -1686,6 +1691,63 @@ function startTypingLoop(text) {
   }, delay);
 }
 
+function normalizeChatTitleText(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * 吹き出しヘッダー（スナップショット固定）および入力バー上部（現在値リアルタイム追随）の
+ * チャット名ラベル表示を同期する (Issue #94)
+ */
+function syncMascotChatNameDisplays() {
+  if (mascotBubbleChatNameEl) {
+    const showBubbleChat =
+      currentBubbleKind === 'message' &&
+      !isSessionVisible &&
+      Boolean(bubbleSnapshotChatTitle);
+    if (showBubbleChat) {
+      mascotBubbleChatNameEl.textContent = bubbleSnapshotChatTitle;
+      mascotBubbleChatNameEl.title = bubbleSnapshotChatTitle;
+      mascotBubbleChatNameEl.classList.remove('hidden');
+    } else {
+      mascotBubbleChatNameEl.textContent = '';
+      mascotBubbleChatNameEl.removeAttribute('title');
+      mascotBubbleChatNameEl.classList.add('hidden');
+    }
+  }
+
+  if (mascotInputChatHeaderEl && mascotInputChatNameEl) {
+    const wasHidden = mascotInputChatHeaderEl.classList.contains('hidden');
+    const showInputChat = !isSessionVisible && Boolean(currentChatTitle);
+    if (showInputChat) {
+      mascotInputChatNameEl.textContent = currentChatTitle;
+      mascotInputChatNameEl.title = currentChatTitle;
+      mascotInputChatHeaderEl.classList.remove('hidden');
+    } else {
+      mascotInputChatNameEl.textContent = '';
+      mascotInputChatNameEl.removeAttribute('title');
+      mascotInputChatHeaderEl.classList.add('hidden');
+    }
+    const nowHidden = mascotInputChatHeaderEl.classList.contains('hidden');
+    if (wasHidden !== nowHidden && mascotInputBar && !mascotInputBar.classList.contains('hidden')) {
+      scheduleSyncMascotHitRects();
+    }
+  }
+}
+
+function updateCurrentChatTitle(rawTitle) {
+  const nextTitle = normalizeChatTitleText(rawTitle);
+  if (nextTitle === currentChatTitle) {
+    syncMascotChatNameDisplays();
+    return;
+  }
+  currentChatTitle = nextTitle;
+  // 吹き出し側のスナップショット (bubbleSnapshotChatTitle) は上書きせず、入力バー側のみリアルタイム追随させる
+  syncMascotChatNameDisplays();
+}
+
 function applyMascotBubbleAppearance(kind) {
   const resolvedKind = (kind === 'quote' || kind === 'update') ? kind : 'message';
   currentBubbleKind = resolvedKind;
@@ -1705,6 +1767,7 @@ function applyMascotBubbleAppearance(kind) {
       mascotBubbleTitle.textContent = getProviderDisplayName();
     }
   }
+  syncMascotChatNameDisplays();
 }
 
 function playLupinTyping(text, options = [], meta = {}) {
@@ -1734,6 +1797,10 @@ function playLupinTyping(text, options = [], meta = {}) {
     (currentTypingTargetText && cleanedText.startsWith(currentTypingTargetText) && cleanedText.length >= currentTypingTargetText.length) ||
     (currentShown && cleanedText.startsWith(currentShown) && cleanedText.length >= currentShown.length)
   )) {
+    if (kind === 'message' && !bubbleSnapshotChatTitle && currentChatTitle) {
+      bubbleSnapshotChatTitle = currentChatTitle;
+      syncMascotChatNameDisplays();
+    }
     currentTypingTargetText = cleanedText;
     currentTypingOptions = Array.isArray(options) ? options : [];
 
@@ -1756,6 +1823,8 @@ function playLupinTyping(text, options = [], meta = {}) {
   }
 
   // まったく新しい別メッセージの場合は初期化して開始
+  bubbleSnapshotChatTitle = (kind === 'message') ? currentChatTitle : null;
+  syncMascotChatNameDisplays();
   if (typingTimer) {
     clearInterval(typingTimer);
     typingTimer = null;
@@ -1830,6 +1899,7 @@ function hideMascotBubble() {
   deferredAutoHidePending = false;
   currentBubbleKind = 'message';
   currentUpdateBubbleVersion = null;
+  bubbleSnapshotChatTitle = null;
   if (mascotBubble) {
     mascotBubble.classList.add('hidden');
     mascotBubble.classList.remove('is-quote', 'is-update');
@@ -1838,6 +1908,7 @@ function hideMascotBubble() {
   if (mascotBubbleTitle) {
     mascotBubbleTitle.textContent = getProviderDisplayName();
   }
+  syncMascotChatNameDisplays();
   if (mascotBubbleOptions) {
     mascotBubbleOptions.classList.add('hidden');
     mascotBubbleOptions.innerHTML = '';
@@ -2079,6 +2150,7 @@ function openMascotInput(options = {}) {
   resetMascotShortcutSelection();
   clearMascotSttStatus();
   syncMascotSttMicVisibility();
+  syncMascotChatNameDisplays();
   mascotInputBar.classList.remove('hidden');
   mascotInputField.value = initialText;
   mascotInputField.focus();
@@ -2598,6 +2670,9 @@ async function runHealthCheck() {
       } else if (avatarNameEl) {
         avatarNameEl.textContent = h.avatar_name;
       }
+    }
+    if ('chat_title' in h) {
+      updateCurrentChatTitle(h.chat_title);
     }
 
     if (h.avatar_state) {
@@ -3721,6 +3796,9 @@ async function syncAvatarStateWithMuse() {
     if (res) {
       const state = res.state || 'idle';
       const statusText = (res.statusText || '').trim();
+      if ('chat_title' in res) {
+        updateCurrentChatTitle(res.chat_title);
+      }
       if (activeProviderInfo?.capabilities?.supports_model_name_badge === true) {
         const derivedSessionState =
           res.session_state ||
@@ -4260,6 +4338,7 @@ async function updateSessionStatus() {
   try {
     const status = await invoke('get_session_status');
     isSessionVisible = status.visible;
+    syncMascotChatNameDisplays();
     if (isSessionVisible) {
       clearUnreadBadge();
     }
@@ -4923,11 +5002,13 @@ window.addEventListener('DOMContentLoaded', async () => {
     window.__TAURI__.event.listen('session-visibility-changed', (event) => {
       isSessionVisible = !!event.payload;
       clearMascotHoverState();
+      syncMascotChatNameDisplays();
       if (isSessionVisible) {
         hideMascotBubble();
         clearUnreadBadge();
       } else {
-        // セッション画面からマスコット画面に戻った瞬間、最新の利用枠を自動取得 (Issue #33)
+        // セッション画面からマスコット画面に戻った瞬間、最新のチャット名・状態と利用枠を自動同期 (Issue #33, #94)
+        syncAvatarStateWithMuse();
         loadUsageLimit(true);
         flushPendingUpdateBubble(300);
       }

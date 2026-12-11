@@ -181,6 +181,13 @@
         : null;
     },
 
+    extractChatTitle() {
+      const adapter = getAdapter();
+      return adapter && typeof adapter.extractChatTitle === 'function'
+        ? adapter.extractChatTitle()
+        : null;
+    },
+
     scanDomForLimit() {
       const adapter = getAdapter();
       return adapter && typeof adapter.scanDomForLimit === 'function'

@@ -2689,3 +2689,196 @@ describe('Issue #106: 新規チャット1発目返信の吹き出し表示＆Mus
     expect(unread.textContent).toBe('');
   });
 });
+
+describe('Issue #94: マスコット状態でのチャット名表示（吹き出しヘッダー＋入力バー上部）', () => {
+  let registeredDomListeners = [];
+  let origWindowAddEventListener;
+
+  function bootMascotForChatTitle({ initialChatTitle = 'メインチャット' } = {}) {
+    vi.useFakeTimers();
+    registeredDomListeners = [];
+    origWindowAddEventListener = window.addEventListener.bind(window);
+    window.addEventListener = (type, fn, opts) => {
+      registeredDomListeners.push({ type, fn, opts });
+      return origWindowAddEventListener(type, fn, opts);
+    };
+
+    const eventListeners = {};
+    const state = {
+      chatTitle: initialChatTitle,
+      messages: [{ role: 'assistant', text: '初期メッセージ' }],
+      sessionVisible: false,
+    };
+
+    const invokeMock = vi.fn(async (cmd) => {
+      if (cmd === 'get_provider_info') {
+        return {
+          id: 'muse',
+          key: 'muse',
+          display_name: 'Muse',
+          default_avatar_name: 'ラッキー',
+          capabilities: {
+            supports_usage_limit: true,
+            supports_model_name_badge: false,
+            syncs_avatar_name_from_session: true,
+            supports_remote_avatar_video: true,
+            supports_custom_session_url: false,
+            supports_live_quotes: true,
+          },
+        };
+      }
+      if (cmd === 'get_gadget_config') {
+        return { size_mode: 'mascot', mascot_scale: 'standard', message_limit: 5, avatar_name: 'ラッキー' };
+      }
+      if (cmd === 'get_session_status') {
+        return { exists: true, visible: state.sessionVisible, url: 'https://muse.ai/?__pwa=1' };
+      }
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: { sound_enabled: false, stt: { enabled: false }, tts: { enabled: false } },
+          quotes: { touch_reactions: ['はーい！'] },
+        };
+      }
+      if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [] };
+      if (cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+      if (cmd === 'get_chat_messages') return state.messages;
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', statusText: 'リンク済み', chat_title: state.chatTitle };
+      }
+      if (cmd === 'get_usage_limit') {
+        return { plan_name: 'Pro', used_percent: 20, remaining_percent: 80, reset_text: '' };
+      }
+      if (cmd === 'check_bridge_health') {
+        return {
+          avatar_name: 'ラッキー',
+          avatar_state: 'idle',
+          chat_title: state.chatTitle,
+          r1_avatar: { ok: true },
+          r2_messages: { ok: true },
+          r3_input: { ok: true },
+          r5_limit: { ok: true },
+        };
+      }
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      return {};
+    });
+
+    window.__TAURI__ = {
+      core: { invoke: invokeMock },
+      event: {
+        listen: vi.fn((name, cb) => {
+          eventListeners[name] = cb;
+          return Promise.resolve(() => {});
+        }),
+      },
+    };
+    window.HTMLMediaElement.prototype.play = vi.fn(() => Promise.resolve());
+    window.URL.createObjectURL = vi.fn(() => 'blob:mock-video-url');
+    window.focus = vi.fn();
+
+    const bodyMatch = indexHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    document.body.className = 'mode-mascot';
+    document.body.innerHTML = bodyMatch ? bodyMatch[1].replace(/<script[\s\S]*?<\/script>/gi, '') : '';
+
+    new Function(sttAudioJs)();
+    new Function(mainJs)();
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+    return { invokeMock, eventListeners, state };
+  }
+
+  afterEach(() => {
+    for (const { type, fn, opts } of registeredDomListeners) {
+      window.removeEventListener(type, fn, opts);
+    }
+    if (origWindowAddEventListener) {
+      window.addEventListener = origWindowAddEventListener;
+    }
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it('吹き出しは表示開始時スナップショットを保持し、入力バーはチャット切替にリアルタイム追随すること', async () => {
+    const { state } = bootMascotForChatTitle({ initialChatTitle: 'メインチャット' });
+
+    // 初回ベースライン同期
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleTitle = bubble.querySelector('.mascot-bubble-title');
+    const bubbleChatName = document.getElementById('mascot-bubble-chat-name');
+    const inputHeader = document.getElementById('mascot-input-chat-header');
+    const inputChatName = document.getElementById('mascot-input-chat-name');
+
+    // 1. 新着メッセージ受信 -> 吹き出しヘッダーに「メインチャット」、既存タイトルは「Muse」のまま
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'assistant', text: 'メインチャットからの返信です' },
+    ];
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleTitle.textContent).toBe('Muse');
+    expect(bubbleChatName.classList.contains('hidden')).toBe(false);
+    expect(bubbleChatName.textContent).toBe('メインチャット');
+    expect(bubbleChatName.title).toBe('メインチャット');
+
+    // 2. 吹き出し表示中にチャットがサイドチャットへ切り替わっても、表示中吹き出しのスナップショットは上書きされない
+    state.chatTitle = '撮影用 デモ の サイドチャット';
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(bubbleChatName.textContent).toBe('メインチャット');
+
+    // 3. クイック入力バーを開くと、切り替え後の最新チャット名が表示される
+    document.getElementById('btn-mascot-quick-input').click();
+    expect(inputHeader.classList.contains('hidden')).toBe(false);
+    expect(inputChatName.textContent).toBe('撮影用 デモ の サイドチャット');
+    expect(inputChatName.title).toBe('撮影用 デモ の サイドチャット');
+
+    // 4. 入力バーを開いたまま別チャットへ切り替えるとライブ追随する
+    state.chatTitle = 'リリース準備スレッド';
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(inputChatName.textContent).toBe('リリース準備スレッド');
+
+    // 5. chat_title が null（取得不可）になったら非表示にフォールバックする
+    state.chatTitle = null;
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(inputHeader.classList.contains('hidden')).toBe(true);
+    expect(inputChatName.textContent).toBe('');
+  });
+
+  it('ひとりごと吹き出し・セッション画面表示中はチャット名を非表示にし、セッションから戻ると即時同期すること', async () => {
+    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
+      initialChatTitle: '撮影用 デモ の サイドチャット',
+    });
+
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const avatarContainer = document.getElementById('avatar-container');
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleChatName = document.getElementById('mascot-bubble-chat-name');
+    const inputHeader = document.getElementById('mascot-input-chat-header');
+
+    // 1. ひとりごと（quote）ではチャット名を非表示
+    avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubble.classList.contains('is-quote')).toBe(true);
+    expect(bubbleChatName.classList.contains('hidden')).toBe(true);
+
+    // 2. セッション画面表示中 (session-visibility-changed: true) は入力バー上のチャット名も非表示
+    document.getElementById('btn-mascot-quick-input').click();
+    expect(inputHeader.classList.contains('hidden')).toBe(false);
+    state.sessionVisible = true;
+    eventListeners['session-visibility-changed']?.({ payload: true });
+    expect(inputHeader.classList.contains('hidden')).toBe(true);
+
+    // 3. セッション画面でチャットを切り替えてマスコットモードに戻ると即時同期される
+    state.sessionVisible = false;
+    state.chatTitle = '切り替え後の新サイドチャット';
+    invokeMock.mockClear();
+    eventListeners['session-visibility-changed']?.({ payload: false });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
+    expect(document.getElementById('mascot-input-chat-name').textContent).toBe('切り替え後の新サイドチャット');
+  });
+});

@@ -687,6 +687,158 @@ function isDomainOrSub(host, domain) {
   return host === domain || host.endsWith(`.${domain}`);
 }
 
+/**
+ * 現在開いている Gemini の会話タイトルまたは Gem 名を抽出する (Issue #94)
+ * - Gemini 本ドメイン以外（アカウント管理・ログイン等）では DOM に一切接触せず null を返す
+ * - 安定して取得できない場合や新規未開始チャットでは null を返す（無理な推測はしない）
+ */
+function extractGeminiChatTitle(modelName = null) {
+  if (!isPrimaryGeminiHost()) {
+    try { delete window.__GEMINI_CONV_TITLE_CACHE__; } catch (_) {}
+    return null;
+  }
+  try {
+    if (detectSessionState() === 'logged_out') {
+      try { delete window.__GEMINI_CONV_TITLE_CACHE__; } catch (_) {}
+      return null;
+    }
+
+    const modelLower = (modelName || '').trim().toLowerCase();
+    const GENERIC_LABELS = new Set([
+      'gemini', 'google gemini', 'gemini - session', 'menu', 'メニュー',
+      'settings', '設定', '新しいチャット', 'new chat', 'recent', '最近',
+      'gems', 'gem マネージャー', 'gem manager', 'pro', 'flash', 'thinking',
+      '高速モード', '思考モード', '自動モード'
+    ]);
+
+    const extractCleanText = (el) => {
+      if (!el) return '';
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll('mat-icon, svg, .cdk-visually-hidden, .sr-only, [aria-hidden="true"]').forEach(n => n.remove());
+      return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    };
+
+    const isValidTitle = (el, text, { allowHidden = false } = {}) => {
+      if (!text || text.length < 1 || text.length > 100) return false;
+      if (text.startsWith('__MASCOT_') || text.startsWith('__MUSE_')) return false;
+      const lower = text.toLowerCase();
+      if (GENERIC_LABELS.has(lower)) return false;
+      if (modelLower && lower === modelLower) return false;
+      if (el) {
+        if (!allowHidden && !isElementVisible(el)) return false;
+        if (isInsideChatContent(el)) return false;
+        if (el.closest('[role="dialog"], [aria-modal="true"]')) return false;
+      }
+      return true;
+    };
+
+    const pathname = ((typeof window !== 'undefined' && window.location && window.location.pathname) || '').trim();
+    const normPath = pathname.replace(/\/+$/, '');
+    const convMatch = pathname.match(/\/(?:app|gem\/[^/]+)\/([a-zA-Z0-9_-]{6,})/);
+    const activeConvId = convMatch ? convMatch[1] : null;
+
+    // サイドバーが開いている間に会話ID→タイトルをパッシブキャッシュ（後でサイドバーを閉じても維持）
+    const titleCache = (window.__GEMINI_CONV_TITLE_CACHE__ = window.__GEMINI_CONV_TITLE_CACHE__ || {});
+    const cacheTitle = (convId, title) => {
+      if (!convId || !title) return;
+      const keys = Object.keys(titleCache);
+      if (keys.length >= 200 && !(convId in titleCache)) {
+        delete titleCache[keys[0]];
+      }
+      titleCache[convId] = title;
+    };
+    try {
+      const navLinks = document.querySelectorAll('a[href*="/app/"], a[href*="/gem/"]');
+      for (const link of navLinks) {
+        const href = link.getAttribute('href') || '';
+        const m = href.match(/\/(?:app|gem\/[^/]+)\/([a-zA-Z0-9_-]{6,})/);
+        if (!m) continue;
+        const t = extractCleanText(link);
+        if (isValidTitle(link, t, { allowHidden: true })) {
+          cacheTitle(m[1], t);
+        }
+      }
+    } catch (_) {}
+
+    // 1. トップバーのアクティブ会話タイトル（狭幅・サイドバー折りたたみ時でも可視の場合）
+    const topBarSelectors = [
+      'top-bar-actions [data-test-id="conversation-title"]',
+      'top-bar-actions .conversation-title',
+      'conversation-actions-menu .conversation-title',
+      '[data-test-id="conversation-title"]',
+      'header .conversation-title',
+    ];
+    for (const sel of topBarSelectors) {
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(sel)); } catch (_) {}
+      for (const el of nodes) {
+        // サイドバー内の会話一覧アイテムは優先度2で選択中のみ拾うため除外
+        if (el.closest('side-navigation-content, mat-sidenav, nav, [data-test-id="conversations-list"]')) continue;
+        const text = extractCleanText(el);
+        if (isValidTitle(el, text)) {
+          if (activeConvId) cacheTitle(activeConvId, text);
+          return text;
+        }
+      }
+    }
+
+    // 2. 現在の URL (/app/<convId> または /gem/<gemId>/<convId>) に一致する選択中サイドナビ項目またはキャッシュ
+    if (activeConvId) {
+      const selectedNavSelectors = [
+        `a[href*="${activeConvId}"] .conversation-title`,
+        `a[href*="${activeConvId}"]`,
+        '[data-test-id="conversation"].selected .conversation-title',
+        '.conversation.selected .conversation-title',
+        '[aria-current="page"] .conversation-title',
+      ];
+      for (const sel of selectedNavSelectors) {
+        let nodes = [];
+        try { nodes = Array.from(document.querySelectorAll(sel)); } catch (_) {}
+        for (const el of nodes) {
+          const text = extractCleanText(el);
+          if (isValidTitle(el, text, { allowHidden: true })) {
+            cacheTitle(activeConvId, text);
+            return text;
+          }
+        }
+      }
+      // サイドバー折りたたみ等で「最近のチャット」が DOM からアンマウントされた場合はキャッシュから復元
+      if (titleCache[activeConvId]) {
+        return titleCache[activeConvId];
+      }
+    }
+
+    // 3. Gem 専用ページ (/gem/<id>) の Gem 名
+    if (/\/gem\/[^/]+/i.test(pathname)) {
+      const gemTitleSelectors = [
+        '[data-test-id="bot-name"]',
+        '[data-test-id="gem-name"]',
+        'bot-info h1',
+        '.bot-name',
+        '.gem-title',
+      ];
+      for (const sel of gemTitleSelectors) {
+        let nodes = [];
+        try { nodes = Array.from(document.querySelectorAll(sel)); } catch (_) {}
+        for (const el of nodes) {
+          const text = extractCleanText(el);
+          if (isValidTitle(el, text)) return text;
+        }
+      }
+    }
+
+    // 4. 新規チャット画面 (/app または /) で入力欄が存在する場合は「新しいチャット」を明示返却
+    const isNewChatRoute = normPath === '' || normPath === '/' || /^\/app$/i.test(normPath) || /^\/u\/\d+\/app$/i.test(normPath);
+    if (isNewChatRoute && queryFirst(SELECTORS.chatInput).el) {
+      return '新しいチャット';
+    }
+
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 const geminiAdapter = {
   providerKey: 'gemini',
   sessionTitle: 'Gemini - Session',
@@ -714,6 +866,11 @@ const geminiAdapter = {
     return null;
   },
 
+  extractChatTitle() {
+    if (!isPrimaryGeminiHost()) return null;
+    return extractGeminiChatTitle(extractModelName());
+  },
+
   async getAvatarState() {
     try {
       const challenge = detectGeminiChallenge();
@@ -724,6 +881,7 @@ const geminiAdapter = {
           is_generating: false,
           session_state: 'logged_out',
           model_name: null,
+          chat_title: null,
           challenge,
           source: 'gemini_non_primary_host'
         };
@@ -733,6 +891,7 @@ const geminiAdapter = {
       const thinking = isThinkingActive();
       const toolActive = isToolExecutionActive();
       const sessionState = detectSessionState();
+      const chatTitle = sessionState === 'logged_out' ? null : extractGeminiChatTitle(modelName);
 
       if (toolActive) {
         return {
@@ -741,6 +900,7 @@ const geminiAdapter = {
           is_generating: true,
           session_state: 'generating',
           model_name: modelName,
+          chat_title: chatTitle,
           challenge,
           source: 'gemini_tool'
         };
@@ -753,6 +913,7 @@ const geminiAdapter = {
           is_generating: true,
           session_state: 'generating',
           model_name: modelName,
+          chat_title: chatTitle,
           challenge,
           source: stopBtn ? 'gemini_stop_btn' : 'gemini_thinking'
         };
@@ -766,6 +927,7 @@ const geminiAdapter = {
           is_generating: true,
           session_state: 'generating',
           model_name: modelName,
+          chat_title: chatTitle,
           challenge,
           source: 'gemini_waking'
         };
@@ -777,6 +939,7 @@ const geminiAdapter = {
         is_generating: false,
         session_state: sessionState,
         model_name: modelName,
+        chat_title: chatTitle,
         challenge,
         source: 'gemini_idle'
       };
@@ -787,6 +950,7 @@ const geminiAdapter = {
         is_generating: false,
         session_state: 'ready',
         model_name: null,
+        chat_title: null,
         challenge: { detected: false, kind: 'none', reason: '', url: '', matched_selector: '' },
         source: 'error'
       };
@@ -800,6 +964,7 @@ const geminiAdapter = {
         avatar_name: null,
         avatar_state: 'idle',
         model_name: null,
+        chat_title: null,
         session_state: 'logged_out',
         avatar_src: '',
         challenge: initialChallenge,
@@ -814,12 +979,16 @@ const geminiAdapter = {
     const modelName = extractModelName();
     const avatarStateInfo = await this.getAvatarState();
     const sessionState = avatarStateInfo.session_state || detectSessionState();
+    const chatTitle = avatarStateInfo && 'chat_title' in avatarStateInfo
+      ? avatarStateInfo.chat_title
+      : null;
     const challenge = avatarStateInfo.challenge || initialChallenge;
 
     return {
       avatar_name: null,
       avatar_state: avatarStateInfo.state,
       model_name: modelName,
+      chat_title: chatTitle,
       session_state: sessionState,
       avatar_src: '',
       challenge,

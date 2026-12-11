@@ -933,4 +933,109 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(mfaRes.detected).toBe(true);
     expect(mfaRes.kind).toBe('mfa');
   });
+
+  it('extractChatTitle / getAvatarState / checkHealth (Issue #94): サイドチャット名・メインチャット・非ルート不明・未ログインを正確に判定する', async () => {
+    const origPath = window.location.pathname + window.location.search;
+    try {
+      // 1. サイドチャット画面: 左上の戻るボタン隣接ピルからチャット名を抽出し、本文・アバター名・ステータスを誤抽出しない
+      window.history.replaceState({}, '', '/?__pwa=1');
+      document.body.innerHTML = `
+        <header class="top-bar">
+          <div class="left-nav">
+            <button aria-label="戻る" id="btn-back"><svg></svg></button>
+            <div class="sidechat-pill"><svg></svg><span>撮影用 デモ の サイドチャット</span></div>
+          </div>
+          <div class="avatar-header">
+            <video data-hatch-media-owner="avatar-layer" src=""></video>
+            <span>ラッキー</span>
+            <span>リンク済み</span>
+          </div>
+        </header>
+        <main>
+          <div class="group/msg">
+            <div class="prose"><h1>本文内の見出しはチャット名ではない</h1></div>
+          </div>
+          <textarea placeholder="メッセージを入力"></textarea>
+        </main>
+      `;
+
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('撮影用 デモ の サイドチャット');
+      const sideState = await window.__MASCOT_BRIDGE__.getAvatarState();
+      expect(sideState.chat_title).toBe('撮影用 デモ の サイドチャット');
+      const sideHealth = await window.__MASCOT_BRIDGE__.checkHealth();
+      expect(sideHealth.chat_title).toBe('撮影用 デモ の サイドチャット');
+
+      // 2. メインチャット画面（ルート URL + チャット UI 存在 + サイドチャット見出し無し） -> 'メインチャット'
+      document.body.innerHTML = `
+        <header class="top-bar">
+          <div class="avatar-header">
+            <video data-hatch-media-owner="avatar-layer" src=""></video>
+            <span>ラッキー</span>
+            <span>リンク済み</span>
+          </div>
+        </header>
+        <main>
+          <div class="group/msg"><div class="prose">こんにちは！</div></div>
+          <textarea placeholder="メッセージを入力"></textarea>
+        </main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('メインチャット');
+      const mainState = await window.__MASCOT_BRIDGE__.getAvatarState();
+      expect(mainState.chat_title).toBe('メインチャット');
+
+      // 3. 非ルート URL (/thread/room-42) でアクティブナビ項目があれば抽出（兄弟の非表示/曜日・日時ラベルは除外）、無ければ誤ってメインチャットにせず null
+      window.history.replaceState({}, '', '/thread/room-42');
+      document.body.innerHTML = `
+        <aside>
+          <nav>
+            <button aria-current="page">
+              <span class="truncate">設計レビュー用スレッド</span>
+              <span class="text-muted">土</span>
+              <span style="display: none;">非表示メタ</span>
+            </button>
+          </nav>
+        </aside>
+        <main><textarea placeholder="メッセージを入力"></textarea></main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('設計レビュー用スレッド');
+
+      // .truncate が無い構造でも、独立した末尾の曜日/時刻ノードは除去しつつタイトル末尾の文字（「粘土」等）は削らない
+      document.body.innerHTML = `
+        <aside>
+          <nav>
+            <a href="/thread/room-42" aria-current="page">
+              <span>撮影用 デモ の サイドチャット</span>
+              <span>土</span>
+            </a>
+          </nav>
+        </aside>
+        <main><textarea placeholder="メッセージを入力"></textarea></main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('撮影用 デモ の サイドチャット');
+
+      document.body.innerHTML = `
+        <aside>
+          <nav>
+            <a href="/thread/room-42" aria-current="page">粘土</a>
+          </nav>
+        </aside>
+        <main><textarea placeholder="メッセージを入力"></textarea></main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('粘土');
+
+      document.body.innerHTML = `<main><textarea placeholder="メッセージを入力"></textarea></main>`;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBeNull();
+
+      // 4. 設定画面 (/settings) または未ログイン（チャット UI なし） -> null
+      window.history.replaceState({}, '', '/settings');
+      document.body.innerHTML = `<main><textarea placeholder="メッセージを入力"></textarea></main>`;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBeNull();
+
+      window.history.replaceState({}, '', '/');
+      document.body.innerHTML = `<main><button>ログイン</button></main>`;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBeNull();
+    } finally {
+      window.history.replaceState({}, '', origPath || '/');
+    }
+  });
 });
