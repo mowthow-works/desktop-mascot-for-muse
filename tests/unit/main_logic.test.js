@@ -2528,3 +2528,164 @@ describe('main.js UI Logic & Regression Suite', () => {
     }
   });
 });
+
+describe('Issue #106: 新規チャット1発目返信の吹き出し表示＆Muse起動時過去ログ非誤爆', () => {
+  let registeredDomListeners = [];
+  let origWindowAddEventListener;
+
+  function bootFreshMascot(getMessagesImpl) {
+    vi.useFakeTimers();
+    registeredDomListeners = [];
+    origWindowAddEventListener = window.addEventListener.bind(window);
+    window.addEventListener = (type, fn, opts) => {
+      registeredDomListeners.push({ type, fn, opts });
+      return origWindowAddEventListener(type, fn, opts);
+    };
+
+    const invokeMock = vi.fn(async (cmd) => {
+      if (cmd === 'get_provider_info') {
+        return {
+          id: 'gemini',
+          key: 'gemini',
+          display_name: 'Gemini',
+          default_avatar_name: 'ハッピー',
+          capabilities: {
+            supports_usage_limit: false,
+            supports_model_name_badge: true,
+            syncs_avatar_name_from_session: false,
+            supports_remote_avatar_video: false,
+            supports_custom_session_url: true,
+            supports_live_quotes: false,
+          },
+        };
+      }
+      if (cmd === 'get_gadget_config') {
+        return { size_mode: 'mascot', mascot_scale: 'standard', message_limit: 5, avatar_name: 'ハッピー' };
+      }
+      if (cmd === 'get_session_status') return { exists: true, visible: false };
+      if (cmd === 'get_plugin_configs') {
+        return { setting: { sound_enabled: false, stt: { enabled: false }, tts: { enabled: false } }, quotes: {} };
+      }
+      if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [] };
+      if (cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+      if (cmd === 'get_chat_messages') return getMessagesImpl();
+      if (cmd === 'get_avatar_state') return { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+      if (cmd === 'get_usage_limit') return { plan_name: 'Pro', model_name: 'Pro', session_state: 'ready', used_percent: null, remaining_percent: null, reset_text: '' };
+      if (cmd === 'check_bridge_health') return { r1_avatar: { ok: false }, r2_messages: { ok: true }, r3_input: { ok: true }, r5_limit: { ok: true } };
+      if (cmd === 'send_chat_message') return { success: true };
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      return {};
+    });
+
+    window.__TAURI__ = {
+      core: { invoke: invokeMock },
+      event: { listen: vi.fn(() => Promise.resolve(() => {})) },
+    };
+    window.HTMLMediaElement.prototype.play = vi.fn(() => Promise.resolve());
+    window.URL.createObjectURL = vi.fn(() => 'blob:mock-video-url');
+    window.focus = vi.fn();
+
+    const bodyMatch = indexHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    document.body.className = 'mode-mascot';
+    document.body.innerHTML = bodyMatch ? bodyMatch[1].replace(/<script[\s\S]*?<\/script>/gi, '') : '';
+
+    new Function(sttAudioJs)();
+    new Function(mainJs)();
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+    return { invokeMock };
+  }
+
+  afterEach(() => {
+    for (const { type, fn, opts } of registeredDomListeners) {
+      window.removeEventListener(type, fn, opts);
+    }
+    if (origWindowAddEventListener) {
+      window.addEventListener = origWindowAddEventListener;
+    }
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it('シグナル1: 新規チャット（履歴0件）からクイック入力送信後、1発目の返信が吹き出しに表示され未読バッジも増えること', async () => {
+    let messages = [];
+    bootFreshMascot(() => messages);
+
+    // 起動直後（まだ初回ポーリング完了前）でも送信で履歴ゼロ確定
+    await vi.advanceTimersByTimeAsync(100);
+    const inputField = document.getElementById('mascot-input-field');
+    const bubble = document.getElementById('mascot-bubble');
+    const unread = document.getElementById('unread-badge');
+
+    inputField.value = 'ここまでの前提を整理して';
+    inputField.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.advanceTimersByTimeAsync(200);
+
+    // Gemini から1発目の返信が到着
+    messages = [
+      { role: 'user', text: 'ここまでの前提を整理して' },
+      { role: 'assistant', text: 'この会話はまだ始まったばかりです。' },
+    ];
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+
+    // 確定待機 (2.0s) で未読バッジも加算されること
+    await vi.advanceTimersByTimeAsync(2200);
+    expect(unread.textContent).toBe('1');
+  });
+
+  it('シグナル2: MCP/直接送信で user のみ観測された後、1発目の assistant 返信が吹き出しに表示されること', async () => {
+    let messages = [];
+    bootFreshMascot(() => messages);
+
+    // 初回 syncAllSequential -> loadChatMessages は 1800ms 後に実行される
+    messages = [{ role: 'user', text: 'MCPからの最初の質問' }];
+    await vi.advanceTimersByTimeAsync(2000);
+
+    const bubble = document.getElementById('mascot-bubble');
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // 次の 3s ポーリングで1発目の返信が到着
+    messages = [
+      { role: 'user', text: 'MCPからの最初の質問' },
+      { role: 'assistant', text: 'MCP 1発目の返信です！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+  });
+
+  it('高速返信レース対策: 空チャット連続2回観測後に user+assistant が同時到着しても1発目の吹き出しが表示されること', async () => {
+    let messages = [];
+    bootFreshMascot(() => messages);
+
+    // 1回目 (1500ms) + 2回目 (3000ms) の2回連続で空配列 [] を観測 -> 履歴ゼロ確定
+    await vi.advanceTimersByTimeAsync(4600);
+    const bubble = document.getElementById('mascot-bubble');
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // ポーリング間隔内に user + assistant が同時に揃う高速返信
+    messages = [
+      { role: 'user', text: '高速質問' },
+      { role: 'assistant', text: '即答しました！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+  });
+
+  it('Muse 起動時保護: 起動直後に一瞬だけ空配列 [] が1回返り直後に過去ログが現れても吹き出しが誤爆しないこと', async () => {
+    let pollCount = 0;
+    bootFreshMascot(() => {
+      pollCount += 1;
+      if (pollCount === 1) return [];
+      return [{ role: 'assistant', text: '昨日までの過去ログです' }];
+    });
+
+    // 1回目 (1500ms): [] のみ（まだ1回なので確定しない）
+    // 2回目 (3000ms): 過去ログが出現 -> lastSeenAssistantText へ記録のみで吹き出しは出さない
+    await vi.advanceTimersByTimeAsync(4600);
+    const bubble = document.getElementById('mascot-bubble');
+    const unread = document.getElementById('unread-badge');
+    expect(pollCount).toBeGreaterThanOrEqual(2);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+    expect(unread.textContent).toBe('');
+  });
+});

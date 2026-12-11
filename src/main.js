@@ -117,7 +117,15 @@ const healthR5 = document.getElementById('health-r5');
 let isSessionVisible = false;
 let currentLimit = 5;
 let lastSeenAssistantText = null;
+let consecutiveEmptyChatPollCount = 0;
 let pendingAssistantText = null;
+
+function markEmptyChatBaselineIfUnset() {
+  if (lastSeenAssistantText === null) {
+    lastSeenAssistantText = '';
+  }
+  consecutiveEmptyChatPollCount = 0;
+}
 let assistantCommitTimer = null;
 let lastKnownAvatarBlobUrl = null;
 let typingTimer = null;
@@ -2476,6 +2484,8 @@ async function sendMascotQuickMessage() {
       isWakingForLiveQuotes = false;
       await restoreSessionUrlAfterWake();
     }
+    // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
+    markEmptyChatBaselineIfUnset();
     await invoke('send_chat_message', { text });
   } catch (err) {
     console.error('sendMascotQuickMessage error:', err);
@@ -3795,46 +3805,67 @@ async function loadChatMessages() {
       renderMessages(messages);
     }
 
-    // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期
-    if (messages && messages.length > 0) {
-      const assistantMsgs = messages.filter(m => m.role === 'assistant');
-      const latestAssistantObj = assistantMsgs.length > 0 ? assistantMsgs[assistantMsgs.length - 1] : null;
-      const latestAssistant = latestAssistantObj ? latestAssistantObj.text : null;
-      const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
-      if (latestAssistant) {
+    // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期 (Issue #106)
+    if (Array.isArray(messages)) {
+      if (messages.length === 0) {
         if (lastSeenAssistantText === null) {
-          // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
-          lastSeenAssistantText = latestAssistant;
-        } else if (latestAssistant !== lastSeenAssistantText) {
-          // 新着、またはストリーミング途中のメッセージを受信！
-          cancelPendingTtsDebounce();
-          pendingAssistantText = latestAssistant;
-          const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(latestAssistant);
-          if (!isWakeMsg) recordInteraction();
-
-          // マスコットモード時は即座に吹き出しに最新返答テキストを表示（「考え中…」から最新回答へ即座に更新・シームレス追記）
-          // ただしセッション画面表示中やウェイク中はカタカタ音・吹き出し再生を抑止 (Issue #29, #46)
-          if (document.body.classList.contains('mode-mascot') && !isSessionVisible) {
-            if (!isWakeMsg) playLupinTyping(latestAssistant, latestOptions, { skipTts: true });
+          // SPA ロード直後の一瞬の空配列（Muse 起動時）で過去ログを誤爆させないため、
+          // 連続2回エラーなく空チャットを観測した時点で「初期履歴0件」と確定する（高速返信レース対策）
+          consecutiveEmptyChatPollCount += 1;
+          if (consecutiveEmptyChatPollCount >= 2) {
+            markEmptyChatBaselineIfUnset();
           }
+        }
+      } else {
+        consecutiveEmptyChatPollCount = 0;
+        const userMsgs = messages.filter(m => m.role === 'user');
+        const assistantMsgs = messages.filter(m => m.role === 'assistant');
+        const latestAssistantObj = assistantMsgs.length > 0 ? assistantMsgs[assistantMsgs.length - 1] : null;
+        const latestAssistant = latestAssistantObj ? latestAssistantObj.text : null;
+        const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
 
-          if (assistantCommitTimer) {
-            clearTimeout(assistantCommitTimer);
-            assistantCommitTimer = null;
-          }
+        // Issue #106 シグナル2: user 発話あり・assistant 0 件なら新規チャット1発目の応答待ちと確定
+        // （MCP 送信やセッション画面直接送信の1発目も取りこぼさない）
+        if (assistantMsgs.length === 0 && userMsgs.length > 0 && lastSeenAssistantText === null) {
+          markEmptyChatBaselineIfUnset();
+        }
 
-          // テキストの増加・更新が止まって 2.0 秒経過したら「生成完了」とみなして完了リアクションを実行
-          assistantCommitTimer = setTimeout(() => {
-            commitPendingAssistantMessage();
-          }, 2000);
-        } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
-          // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)
-          // 吹き出しが「このメッセージ自体」を表示しているときだけ反映する。
-          // （選択肢クリック後の「送信中…」表示中に、回答前メッセージの選択肢が再表示されるのを防ぐ）
-          const isShowingThisMessage = currentTypingTargetText === cleanMascotMessageText(latestAssistant);
-          if (isShowingThisMessage && !mascotBubble.classList.contains('hidden') && !typingTimer) {
-            currentTypingOptions = latestOptions;
-            renderMascotOptions(latestOptions);
+        if (latestAssistant) {
+          if (lastSeenAssistantText === null) {
+            // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
+            lastSeenAssistantText = latestAssistant;
+          } else if (latestAssistant !== lastSeenAssistantText) {
+            // 新着、またはストリーミング途中のメッセージを受信！
+            cancelPendingTtsDebounce();
+            pendingAssistantText = latestAssistant;
+            const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(latestAssistant);
+            if (!isWakeMsg) recordInteraction();
+
+            // マスコットモード時は即座に吹き出しに最新返答テキストを表示（「考え中…」から最新回答へ即座に更新・シームレス追記）
+            // ただしセッション画面表示中・クイック入力バー展開中・ウェイク中は入力阻害を防ぐため吹き出し再生を抑止 (Issue #29, #46, #106)
+            const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+            if (document.body.classList.contains('mode-mascot') && !isSessionVisible && !isInputActive) {
+              if (!isWakeMsg) playLupinTyping(latestAssistant, latestOptions, { skipTts: true });
+            }
+
+            if (assistantCommitTimer) {
+              clearTimeout(assistantCommitTimer);
+              assistantCommitTimer = null;
+            }
+
+            // テキストの増加・更新が止まって 2.0 秒経過したら「生成完了」とみなして完了リアクションを実行
+            assistantCommitTimer = setTimeout(() => {
+              commitPendingAssistantMessage();
+            }, 2000);
+          } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
+            // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)
+            // 吹き出しが「このメッセージ自体」を表示しているときだけ反映する。
+            // （選択肢クリック後の「送信中…」表示中に、回答前メッセージの選択肢が再表示されるのを防ぐ）
+            const isShowingThisMessage = currentTypingTargetText === cleanMascotMessageText(latestAssistant);
+            if (isShowingThisMessage && !mascotBubble.classList.contains('hidden') && !typingTimer) {
+              currentTypingOptions = latestOptions;
+              renderMascotOptions(latestOptions);
+            }
           }
         }
       }
@@ -3845,6 +3876,7 @@ async function loadChatMessages() {
     statusDot.className = 'status-dot active';
   } catch (err) {
     console.warn('loadChatMessages error:', err);
+    consecutiveEmptyChatPollCount = 0;
     // メッセージがまだないか未ログイン
     if (chatMessagesContainer.children.length === 0 || chatMessagesContainer.querySelector('.chat-placeholder')) {
       showEmptyPlaceholder(`${getProviderDisplayName()} のメッセージが見つかりません。セッション画面でログインしてください。`);
@@ -3924,6 +3956,8 @@ async function handleSendMessage() {
     chatInput.value = '';
     adjustTextareaHeight();
 
+    // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
+    markEmptyChatBaselineIfUnset();
     await invoke('send_chat_message', { text });
 
     // Muse の返信反映のため、1.5 秒後と 4 秒後に再取得
