@@ -8,6 +8,16 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
     { role: 'user', text: '今日のタスクを教えて。' },
     { role: 'assistant', text: '承知しました！本日のスケジュールを確認しますね。' }
   ];
+  if (cmd === 'get_delivery_status') return {
+    total_count: 3,
+    assistant_count: 2,
+    user_count: 1,
+    last_user_index: 1,
+    last_assistant_index: 2,
+    delivery_status: 'ok',
+    delivery_detail: null,
+    session_focused: false
+  };
   if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 17, remaining_percent: 83, reset_text: '1週間の上限は11月6日にリセットされます', updated_at: '2026-11-02 21:00' };
   if (cmd === 'check_for_app_update') return {
     update_available: false,
@@ -76,6 +86,7 @@ let unreadCount = 0;
 // マスコット吹き出し要素
 const mascotBubble = document.getElementById('mascot-bubble');
 const mascotBubbleTitle = mascotBubble ? mascotBubble.querySelector('.mascot-bubble-title') : null;
+const mascotBubbleChatNameEl = document.getElementById('mascot-bubble-chat-name');
 const mascotTtsStatusEl = document.getElementById('mascot-tts-status');
 const mascotTtsLabelEl = document.getElementById('mascot-tts-label');
 const mascotBubbleText = document.getElementById('mascot-bubble-text');
@@ -83,8 +94,10 @@ const mascotBubbleCursor = document.getElementById('mascot-bubble-cursor');
 const btnBubbleClose = document.getElementById('btn-bubble-close');
 const mascotBubbleOptions = document.getElementById('mascot-bubble-options');
 
-// マスコットミニ入力バー要素 (Issue #27) ＋ おまかせショートカット (Issue #68)
+// マスコットミニ入力バー要素 (Issue #27) ＋ おまかせショートカット (Issue #68) ＋ チャット名ラベル (Issue #94)
 const mascotInputBar = document.getElementById('mascot-input-bar');
+const mascotInputChatHeaderEl = document.getElementById('mascot-input-chat-header');
+const mascotInputChatNameEl = document.getElementById('mascot-input-chat-name');
 const mascotInputField = document.getElementById('mascot-input-field');
 const btnMascotInputSend = document.getElementById('btn-mascot-input-send');
 const btnMascotInputMic = document.getElementById('btn-mascot-input-mic');
@@ -117,7 +130,15 @@ const healthR5 = document.getElementById('health-r5');
 let isSessionVisible = false;
 let currentLimit = 5;
 let lastSeenAssistantText = null;
+let consecutiveEmptyChatPollCount = 0;
 let pendingAssistantText = null;
+
+function markEmptyChatBaselineIfUnset() {
+  if (lastSeenAssistantText === null) {
+    lastSeenAssistantText = '';
+  }
+  consecutiveEmptyChatPollCount = 0;
+}
 let assistantCommitTimer = null;
 let lastKnownAvatarBlobUrl = null;
 let typingTimer = null;
@@ -125,6 +146,8 @@ let autoHideTimer = null;
 let currentBubbleKind = 'message'; // 'message' | 'quote' | 'update'
 let currentUpdateBubbleVersion = null;
 let currentUpdateInfo = null;
+let currentChatTitle = null; // セッション WebView から同期された現在のチャット名 (Issue #94)
+let bubbleSnapshotChatTitle = null; // 表示中の吹き出し本文に紐付くスナップショットチャット名 (Issue #94)
 let pendingUpdateBubbleVersion = null;
 let isCheckingAppUpdate = false;
 
@@ -396,9 +419,77 @@ let activeTtsLease = null; // { leaseId, endpointUrl, seq }
 let ttsLeaseRenewTimer = null;
 
 // Stage 2: プロバイダ情報・チャレンジ停止ゲート状態
-let activeProviderInfo = { key: 'muse', display_name: 'Muse', capabilities: {} };
+let activeProviderInfo = {
+  key: 'muse',
+  display_name: 'Muse',
+  default_avatar_name: 'ラッキー',
+  default_tts_voice: null,
+  default_tts_caption: null,
+  default_tts_speaker: null,
+  capabilities: {
+    supports_usage_limit: true,
+    supports_model_name_badge: false,
+    syncs_avatar_name_from_session: true,
+    supports_remote_avatar_video: true,
+    supports_custom_session_url: false,
+    supports_live_quotes: true
+  }
+};
+let lastKnownModelName = null;
 let isChallengeBlocked = false;
+let isAutomationChallengeWarningActive = false;
 let activeChallengeState = null;
+
+function getProviderDisplayName() {
+  return (activeProviderInfo && activeProviderInfo.display_name) || 'Muse';
+}
+
+function isAutomationChallengeWarning(state) {
+  // fail-closed: manual_login 由来のみ警告抑止し、automation および未指定時は警告赤を最優先する
+  return Boolean(state && state.blocked && state.origin !== 'manual_login');
+}
+
+function applyProviderBrandingUI() {
+  const displayName = getProviderDisplayName();
+  const supportsUsageLimit = activeProviderInfo?.capabilities?.supports_usage_limit !== false;
+
+  const appTitleEl = document.querySelector('.app-title');
+  if (appTitleEl) appTitleEl.textContent = displayName;
+
+  const avatarPlaceholderEl = document.querySelector('.avatar-placeholder-text');
+  if (avatarPlaceholderEl) avatarPlaceholderEl.textContent = displayName;
+
+  if (btnOpenBrowser) {
+    btnOpenBrowser.title = `ブラウザで ${displayName} を開く (R6)`;
+  }
+  if (mascotInputField) {
+    mascotInputField.placeholder = `${displayName} に質問... (Enterで送信 / Escで閉じる)`;
+  }
+  if (chatInput && !chatInput.disabled) {
+    chatInput.placeholder = `${displayName} にメッセージを入力... (Enterで送信)`;
+  }
+  const hotkeyTipEl = document.querySelector('.hotkey-tip');
+  if (hotkeyTipEl && activeProviderInfo?.default_hotkey) {
+    hotkeyTipEl.innerHTML = `ホットキー: <kbd>${activeProviderInfo.default_hotkey}</kbd>`;
+  }
+  if (mascotBubbleTitle && currentBubbleKind === 'message') {
+    mascotBubbleTitle.textContent = displayName;
+  }
+
+  const limitTitleEl = document.querySelector('.limit-title');
+  const btnRefreshLimitEl = document.getElementById('btn-refresh-limit');
+  if (supportsUsageLimit) {
+    if (avatarNameEl) avatarNameEl.title = 'クリックで利用枠を最新化 / ドラッグで移動';
+    if (limitTitleEl) limitTitleEl.textContent = '利用枠 (Weekly)';
+    if (btnRefreshLimitEl) btnRefreshLimitEl.title = '利用枠を再取得';
+    if (healthR5) healthR5.title = 'R5: 利用枠セレクタ';
+  } else {
+    if (avatarNameEl) avatarNameEl.title = 'クリックでモデル・状態を最新化 / ドラッグで移動';
+    if (limitTitleEl) limitTitleEl.textContent = 'モデル / 状態';
+    if (btnRefreshLimitEl) btnRefreshLimitEl.title = 'モデル・状態を再取得';
+    if (healthR5) healthR5.title = 'R5: モデル表示セレクタ';
+  }
+}
 
 // ==========================================
 // TTS連動 PNGTuber 4段階リップシンク制御 (Issue #80)
@@ -1108,17 +1199,32 @@ function mapBubbleKindToTtsPriority(kind) {
 }
 
 function resolveTtsVoiceParams(ttsCfg) {
+  const fallbackVoice =
+    typeof activeProviderInfo?.default_tts_voice === 'string' && activeProviderInfo.default_tts_voice.trim() !== ''
+      ? activeProviderInfo.default_tts_voice.trim()
+      : null;
+  const fallbackCaption =
+    typeof activeProviderInfo?.default_tts_caption === 'string' && activeProviderInfo.default_tts_caption.trim() !== ''
+      ? activeProviderInfo.default_tts_caption.trim()
+      : null;
+  const fallbackSpeaker =
+    activeProviderInfo?.default_tts_speaker !== null &&
+    activeProviderInfo?.default_tts_speaker !== undefined &&
+    Number.isInteger(Number(activeProviderInfo.default_tts_speaker))
+      ? Number(activeProviderInfo.default_tts_speaker)
+      : null;
+
   const voice = typeof ttsCfg?.voice === 'string' && ttsCfg.voice.trim() !== ''
     ? ttsCfg.voice.trim()
-    : null;
+    : fallbackVoice;
   const caption = typeof ttsCfg?.caption === 'string' && ttsCfg.caption.trim() !== ''
     ? ttsCfg.caption.trim()
-    : null;
+    : fallbackCaption;
   const rawSp = ttsCfg?.speaker;
   const speaker =
     rawSp !== null && rawSp !== undefined && rawSp !== '' && Number.isInteger(Number(rawSp))
       ? Number(rawSp)
-      : null;
+      : fallbackSpeaker;
   const coordinationEnabled = ttsCfg?.coordination_enabled !== false;
   return { voice, caption, speaker, coordinationEnabled };
 }
@@ -1541,6 +1647,7 @@ async function handleSelectOption(optionText) {
       await restoreSessionUrlAfterWake();
     }
     await invoke('send_chat_message', { text: optionText });
+    startManualDeliveryMonitor();
   } catch (err) {
     console.error('Failed to send option:', err);
     playLupinTyping(`送信エラー: ${err?.message || err}`);
@@ -1595,6 +1702,63 @@ function startTypingLoop(text) {
   }, delay);
 }
 
+function normalizeChatTitleText(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * 吹き出しヘッダー（スナップショット固定）および入力バー上部（現在値リアルタイム追随）の
+ * チャット名ラベル表示を同期する (Issue #94)
+ */
+function syncMascotChatNameDisplays() {
+  if (mascotBubbleChatNameEl) {
+    const showBubbleChat =
+      currentBubbleKind === 'message' &&
+      !isSessionVisible &&
+      Boolean(bubbleSnapshotChatTitle);
+    if (showBubbleChat) {
+      mascotBubbleChatNameEl.textContent = bubbleSnapshotChatTitle;
+      mascotBubbleChatNameEl.title = bubbleSnapshotChatTitle;
+      mascotBubbleChatNameEl.classList.remove('hidden');
+    } else {
+      mascotBubbleChatNameEl.textContent = '';
+      mascotBubbleChatNameEl.removeAttribute('title');
+      mascotBubbleChatNameEl.classList.add('hidden');
+    }
+  }
+
+  if (mascotInputChatHeaderEl && mascotInputChatNameEl) {
+    const wasHidden = mascotInputChatHeaderEl.classList.contains('hidden');
+    const showInputChat = !isSessionVisible && Boolean(currentChatTitle);
+    if (showInputChat) {
+      mascotInputChatNameEl.textContent = currentChatTitle;
+      mascotInputChatNameEl.title = currentChatTitle;
+      mascotInputChatHeaderEl.classList.remove('hidden');
+    } else {
+      mascotInputChatNameEl.textContent = '';
+      mascotInputChatNameEl.removeAttribute('title');
+      mascotInputChatHeaderEl.classList.add('hidden');
+    }
+    const nowHidden = mascotInputChatHeaderEl.classList.contains('hidden');
+    if (wasHidden !== nowHidden && mascotInputBar && !mascotInputBar.classList.contains('hidden')) {
+      scheduleSyncMascotHitRects();
+    }
+  }
+}
+
+function updateCurrentChatTitle(rawTitle) {
+  const nextTitle = normalizeChatTitleText(rawTitle);
+  if (nextTitle === currentChatTitle) {
+    syncMascotChatNameDisplays();
+    return;
+  }
+  currentChatTitle = nextTitle;
+  // 吹き出し側のスナップショット (bubbleSnapshotChatTitle) は上書きせず、入力バー側のみリアルタイム追随させる
+  syncMascotChatNameDisplays();
+}
+
 function applyMascotBubbleAppearance(kind) {
   const resolvedKind = (kind === 'quote' || kind === 'update') ? kind : 'message';
   currentBubbleKind = resolvedKind;
@@ -1611,9 +1775,10 @@ function applyMascotBubbleAppearance(kind) {
     } else if (resolvedKind === 'quote') {
       mascotBubbleTitle.textContent = '💭 ひとりごと';
     } else {
-      mascotBubbleTitle.textContent = 'Muse';
+      mascotBubbleTitle.textContent = getProviderDisplayName();
     }
   }
+  syncMascotChatNameDisplays();
 }
 
 function playLupinTyping(text, options = [], meta = {}) {
@@ -1643,6 +1808,10 @@ function playLupinTyping(text, options = [], meta = {}) {
     (currentTypingTargetText && cleanedText.startsWith(currentTypingTargetText) && cleanedText.length >= currentTypingTargetText.length) ||
     (currentShown && cleanedText.startsWith(currentShown) && cleanedText.length >= currentShown.length)
   )) {
+    if (kind === 'message' && !bubbleSnapshotChatTitle && currentChatTitle) {
+      bubbleSnapshotChatTitle = currentChatTitle;
+      syncMascotChatNameDisplays();
+    }
     currentTypingTargetText = cleanedText;
     currentTypingOptions = Array.isArray(options) ? options : [];
 
@@ -1665,6 +1834,8 @@ function playLupinTyping(text, options = [], meta = {}) {
   }
 
   // まったく新しい別メッセージの場合は初期化して開始
+  bubbleSnapshotChatTitle = (kind === 'message') ? currentChatTitle : null;
+  syncMascotChatNameDisplays();
   if (typingTimer) {
     clearInterval(typingTimer);
     typingTimer = null;
@@ -1739,14 +1910,16 @@ function hideMascotBubble() {
   deferredAutoHidePending = false;
   currentBubbleKind = 'message';
   currentUpdateBubbleVersion = null;
+  bubbleSnapshotChatTitle = null;
   if (mascotBubble) {
     mascotBubble.classList.add('hidden');
     mascotBubble.classList.remove('is-quote', 'is-update');
     mascotBubble.title = 'クリックで通常画面を開く';
   }
   if (mascotBubbleTitle) {
-    mascotBubbleTitle.textContent = 'Muse';
+    mascotBubbleTitle.textContent = getProviderDisplayName();
   }
+  syncMascotChatNameDisplays();
   if (mascotBubbleOptions) {
     mascotBubbleOptions.classList.add('hidden');
     mascotBubbleOptions.innerHTML = '';
@@ -1842,36 +2015,82 @@ async function checkForAppUpdate(forceCheck = false) {
 }
 
 // ==========================================
-// マスコット クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68)
+// マスコット クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68, #102)
 // ==========================================
-const MASCOT_QUICK_SHORTCUTS = [
-  {
-    id: 'organize-memory',
-    label: '物忘れが多いから改善して',
-    tooltip: 'Museの覚えたことが古くなったり、思い違いが増えてきたと感じたら',
-    prompt: '私のメモリ（MEMORY.md）を棚卸しして。重複や古くなった情報があれば整理して、圧縮できそうな項目があれば提案して。',
-  },
-  {
-    id: 'reset-chat',
-    label: '会話を仕切り直して',
-    tooltip: '会話が長くなって重く感じたら。要約して新しいチャットへ引き継ぎます',
-    prompt: 'この会話が長くなってきたので、ここまでの内容を要約して引き継ぎメモを作って。新しいチャットでも続けられる形にして。',
-  },
-  {
-    id: 'how-to-use',
-    label: '便利な使い方を教えて',
-    tooltip: 'まだ知らない便利な使い方を教えてほしいときに',
-    prompt: 'Muse の便利な使い方を、初心者向けに3つだけ教えて。私の使い方に合いそうなものから。',
-  },
-  {
-    id: 'daily-summary',
-    label: '今日のことをまとめて',
-    tooltip: '一日の終わりに、今日のやりとりを振り返りたいときに',
-    prompt: '今日、私がやったこと・話したことを振り返って、短くまとめて。',
-  },
-];
+const MASCOT_QUICK_SHORTCUTS_BY_PROVIDER = {
+  muse: [
+    {
+      id: 'organize-memory',
+      label: '物忘れが多いから改善して',
+      tooltip: 'Museの覚えたことが古くなったり、思い違いが増えてきたと感じたら',
+      prompt: '私のメモリ（MEMORY.md）を棚卸しして。重複や古くなった情報があれば整理して、圧縮できそうな項目があれば提案して。',
+    },
+    {
+      id: 'reset-chat',
+      label: '会話を仕切り直して',
+      tooltip: '会話が長くなって重く感じたら。要約して新しいチャットへ引き継ぎます',
+      prompt: 'この会話が長くなってきたので、ここまでの内容を要約して引き継ぎメモを作って。新しいチャットでも続けられる形にして。',
+    },
+    {
+      id: 'how-to-use',
+      label: '便利な使い方を教えて',
+      tooltip: 'まだ知らない便利な使い方を教えてほしいときに',
+      prompt: 'Muse の便利な使い方を、初心者向けに3つだけ教えて。私の使い方に合いそうなものから。',
+    },
+    {
+      id: 'daily-summary',
+      label: '今日のことをまとめて',
+      tooltip: '一日の終わりに、今日のやりとりを振り返りたいときに',
+      prompt: '今日、私がやったこと・話したことを振り返って、短くまとめて。',
+    },
+  ],
+  gemini: [
+    {
+      id: 'organize-context',
+      label: 'ここまでの前提を整理して',
+      tooltip: '会話の前提や条件が散らかってきたと感じたら',
+      prompt: 'ここまでの会話で決まった前提・ルール・決定事項を箇条書きで整理して、抜け漏れがあれば教えて。',
+    },
+    {
+      id: 'reset-chat',
+      label: '会話を仕切り直して',
+      tooltip: '会話が長くなって重く感じたら。要約して新しいチャットへ引き継ぎます',
+      prompt: 'この会話が長くなってきたので、ここまでの内容を要約して引き継ぎメモを作って。新しいチャットでも続けられる形にして。',
+    },
+    {
+      id: 'how-to-use',
+      label: '便利な使い方を教えて',
+      tooltip: 'まだ知らない便利な使い方を教えてほしいときに',
+      prompt: 'Gemini の便利な使い方を、初心者向けに3つだけ教えて。私の使い方に合いそうなものから。',
+    },
+    {
+      id: 'thread-summary',
+      label: 'この会話をまとめて',
+      tooltip: 'ここまでのやりとりの要点を短く振り返りたいときに',
+      prompt: 'この会話で話したこと・決まったことを、要点だけ短くまとめて。',
+    },
+  ],
+};
 
-const DEFAULT_SHORTCUT_NOTE = '押すと入力欄に入ります（送信で1ターン消費）';
+function getActiveQuickShortcuts() {
+  const key = (activeProviderInfo && activeProviderInfo.key) || 'muse';
+  return MASCOT_QUICK_SHORTCUTS_BY_PROVIDER[key] || MASCOT_QUICK_SHORTCUTS_BY_PROVIDER.muse;
+}
+
+function getDefaultShortcutNote() {
+  if (activeProviderInfo?.capabilities?.supports_usage_limit === false) {
+    return '押すと入力欄に入ります（手動送信・Enter で送信）';
+  }
+  return '押すと入力欄に入ります（送信で1ターン消費）';
+}
+
+function getSelectedShortcutNote() {
+  if (activeProviderInfo?.capabilities?.supports_usage_limit === false) {
+    return '確認して Enter で送信できます（手動送信）';
+  }
+  return '確認して Enter で送信できます（1ターン消費）';
+}
+
 let activeShortcutPrompt = '';
 
 function resetMascotShortcutSelection() {
@@ -1882,7 +2101,7 @@ function resetMascotShortcutSelection() {
     });
   }
   if (mascotShortcutNote) {
-    mascotShortcutNote.textContent = DEFAULT_SHORTCUT_NOTE;
+    mascotShortcutNote.textContent = getDefaultShortcutNote();
     mascotShortcutNote.classList.remove('is-selected');
   }
 }
@@ -1896,7 +2115,7 @@ function applyMascotShortcut(item, chipEl) {
   }
   mascotInputField.value = item.prompt;
   if (mascotShortcutNote) {
-    mascotShortcutNote.textContent = '確認して Enter で送信できます（1ターン消費）';
+    mascotShortcutNote.textContent = getSelectedShortcutNote();
     mascotShortcutNote.classList.add('is-selected');
   }
   playTouchReactionSound();
@@ -1911,7 +2130,7 @@ function applyMascotShortcut(item, chipEl) {
 function renderMascotShortcuts() {
   if (!mascotShortcutChips) return;
   mascotShortcutChips.innerHTML = '';
-  MASCOT_QUICK_SHORTCUTS.forEach((item) => {
+  getActiveQuickShortcuts().forEach((item) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'mascot-shortcut-chip';
@@ -1925,6 +2144,9 @@ function renderMascotShortcuts() {
     });
     mascotShortcutChips.appendChild(btn);
   });
+  if (mascotShortcutNote && !activeShortcutPrompt) {
+    mascotShortcutNote.textContent = getDefaultShortcutNote();
+  }
 }
 
 function openMascotInput(options = {}) {
@@ -1939,6 +2161,7 @@ function openMascotInput(options = {}) {
   resetMascotShortcutSelection();
   clearMascotSttStatus();
   syncMascotSttMicVisibility();
+  syncMascotChatNameDisplays();
   mascotInputBar.classList.remove('hidden');
   mascotInputField.value = initialText;
   mascotInputField.focus();
@@ -2344,7 +2567,10 @@ async function sendMascotQuickMessage() {
       isWakingForLiveQuotes = false;
       await restoreSessionUrlAfterWake();
     }
+    // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
+    markEmptyChatBaselineIfUnset();
     await invoke('send_chat_message', { text });
+    startManualDeliveryMonitor();
   } catch (err) {
     console.error('sendMascotQuickMessage error:', err);
     playLupinTyping('送信エラー: ' + err);
@@ -2388,7 +2614,145 @@ function clearUnreadBadge() {
 // Muse のストリーミング返信がすべて完了した瞬間に確定表示するコミット関数
 let lastCommittedAssistantText = null;
 
+// ==========================================
+// 手動送信（クイック入力・選択肢返信）の配信滞留・未確認監視 (Issue #113)
+// ==========================================
+const MANUAL_DELIVERY_EARLY_WARN_MS = 18000;
+const MANUAL_DELIVERY_STALL_FAIL_MS = 60000;
+const MANUAL_DELIVERY_POLL_INTERVAL_MS = 5000;
+let manualDeliveryMonitorTimer = null;
+let manualDeliveryMonitorState = null;
+
+function isBusyAvatarStateValue(state) {
+  return state === 'working' || state === 'making_something' || state === 'thinking' || state === 'waking';
+}
+
+/**
+ * 手動送信後の配信滞留・未確認状態を判定する純粋関数 (Issue #113)
+ * @returns {{ action: 'continue'|'stop'|'warn'|'fail', code?: string, message?: string }}
+ */
+function evaluateManualDeliveryState(monitorState, snapshot, nowMs) {
+  if (!monitorState || !snapshot) return { action: 'continue' };
+
+  const elapsedMs = Math.max(0, nowMs - monitorState.sentAt);
+  const status = String(snapshot.delivery_status || 'ok').toLowerCase();
+  const lastUserIdx = Number(snapshot.last_user_index ?? -1);
+  const lastAsstIdx = Number(snapshot.last_assistant_index ?? -1);
+  const avatarState = String(snapshot.avatar_state || 'idle');
+
+  // 新着返信がすでに末尾へ到達した、またはベースライン本文が変化した -> 正常終了
+  if (snapshot.assistant_changed) {
+    return { action: 'stop' };
+  }
+
+  // 一度でも生成中を観測したら「生成未開始滞留」は発火させない（長考誤爆防止）
+  if (isBusyAvatarStateValue(avatarState)) {
+    monitorState.observedGenerating = true;
+    return { action: 'continue' };
+  }
+
+  // 末尾がユーザーメッセージのときのみ配信ステータス・滞留を評価
+  if (lastUserIdx > lastAsstIdx) {
+    if (status === 'unconfirmed' || status === 'failed') {
+      return {
+        action: 'fail',
+        code: 'DELIVERY_UNCONFIRMED',
+        message: '送信の配信が確認できませんでした。セッション画面を確認してください。'
+      };
+    }
+
+    if (!monitorState.observedGenerating) {
+      if (elapsedMs >= MANUAL_DELIVERY_STALL_FAIL_MS) {
+        return {
+          action: 'fail',
+          code: 'SEND_STALLED_IDLE',
+          message: '送信後 60 秒経過しても応答が開始されませんでした。セッション画面をクリック・確認してください。'
+        };
+      }
+      if (!monitorState.warned && elapsedMs >= MANUAL_DELIVERY_EARLY_WARN_MS) {
+        monitorState.warned = true;
+        return {
+          action: 'warn',
+          code: 'DELIVERY_STALL_WARNING',
+          message: '送信中のまま止まっています（セッション画面をクリックすると進む場合があります）。'
+        };
+      }
+    }
+  } else if (lastAsstIdx > lastUserIdx && elapsedMs >= MANUAL_DELIVERY_EARLY_WARN_MS) {
+    // すでにアシスタントが末尾にいるなら監視終了
+    return { action: 'stop' };
+  }
+
+  if (elapsedMs >= MANUAL_DELIVERY_STALL_FAIL_MS + 10000) {
+    return { action: 'stop' };
+  }
+  return { action: 'continue' };
+}
+
+function stopManualDeliveryMonitor() {
+  if (manualDeliveryMonitorTimer) {
+    clearInterval(manualDeliveryMonitorTimer);
+    manualDeliveryMonitorTimer = null;
+  }
+  manualDeliveryMonitorState = null;
+}
+
+function showDeliveryStallNoticeBubble(message) {
+  if (!message) return;
+  const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+  if (document.body.classList.contains('mode-mascot') && !isInputActive) {
+    playLupinTyping(`⚠️ ${message}`, [], { kind: 'notice', skipTts: true });
+  }
+}
+
+function startManualDeliveryMonitor() {
+  stopManualDeliveryMonitor();
+  manualDeliveryMonitorState = {
+    sentAt: Date.now(),
+    baselineAssistantText: lastSeenAssistantText,
+    warned: false,
+    observedGenerating: false
+  };
+
+  manualDeliveryMonitorTimer = setInterval(async () => {
+    const st = manualDeliveryMonitorState;
+    if (!st) {
+      stopManualDeliveryMonitor();
+      return;
+    }
+    try {
+      const meta = await invoke('get_delivery_status');
+      if (!manualDeliveryMonitorState || manualDeliveryMonitorState !== st) return;
+      const assistantChanged = Boolean(
+        pendingAssistantText ||
+        (lastSeenAssistantText !== null && lastSeenAssistantText !== st.baselineAssistantText)
+      );
+      const decision = evaluateManualDeliveryState(
+        st,
+        {
+          ...(meta || {}),
+          avatar_state: latestMuseSyncedState,
+          assistant_changed: assistantChanged
+        },
+        Date.now()
+      );
+      if (decision.action === 'stop') {
+        stopManualDeliveryMonitor();
+      } else if (decision.action === 'warn') {
+        showDeliveryStallNoticeBubble(decision.message);
+      } else if (decision.action === 'fail') {
+        showDeliveryStallNoticeBubble(decision.message);
+        setAvatarState('idle');
+        stopManualDeliveryMonitor();
+      }
+    } catch (_) {
+      // 未ログイン・一時的なブリッジ失敗時は次回ポーリングへ委ねる
+    }
+  }, MANUAL_DELIVERY_POLL_INTERVAL_MS);
+}
+
 function commitPendingAssistantMessage() {
+  stopManualDeliveryMonitor();
   if (assistantCommitTimer) {
     clearTimeout(assistantCommitTimer);
     assistantCommitTimer = null;
@@ -2457,6 +2821,9 @@ async function runHealthCheck() {
         avatarNameEl.textContent = h.avatar_name;
       }
     }
+    if ('chat_title' in h) {
+      updateCurrentChatTitle(h.chat_title);
+    }
 
     if (h.avatar_state) {
       if (h.avatar_state === 'working' || h.avatar_state === 'making_something') {
@@ -2487,7 +2854,7 @@ async function runHealthCheck() {
     } else {
       chatInput.disabled = false;
       btnSendMessage.disabled = false;
-      chatInput.placeholder = 'Muse にメッセージを入力... (Enterで送信)';
+      chatInput.placeholder = `${getProviderDisplayName()} にメッセージを入力... (Enterで送信)`;
     }
   } catch (err) {
     console.warn('runHealthCheck error:', err);
@@ -2760,6 +3127,8 @@ function buildLiveQuotesWakePrompt(batchCount, timeSlot) {
 }
 
 async function maybeTriggerLiveQuotesWake() {
+  // プロバイダ capability で無効化されている場合（Gemini 等）は裏タイマー・自動ウェイクを一切起動しない
+  if (activeProviderInfo?.capabilities?.supports_live_quotes === false) return;
   const lq = pluginSettings.live_quotes;
   // 1. 機能が有効である
   if (!lq || lq.enabled !== true) return;
@@ -3185,8 +3554,9 @@ async function loadAvatar(forceRefresh = false) {
     }
 
     let idleDataUrl = pack && pack.idle ? pack.idle : '';
-    // もし avatars/idle.mp4 が未配置（git clone 直後など）の場合は、セッションWebViewから自動取得してフォールバック
-    if (!idleDataUrl) {
+    // もし avatars/idle.mp4 が未配置（git clone 直後など）かつリモート動画取得対応プロバイダの場合のみセッションからフォールバック
+    const supportsRemoteVideo = activeProviderInfo?.capabilities?.supports_remote_avatar_video !== false;
+    if (!idleDataUrl && supportsRemoteVideo) {
       try {
         idleDataUrl = await invoke('get_avatar_data_url', { forceRefresh });
       } catch (_) {}
@@ -3468,12 +3838,17 @@ function claimMonologueAndShow(quote, durationMs) {
 function applyChallengeState(state) {
   activeChallengeState = state && typeof state === 'object' ? state : null;
   const blocked = Boolean(activeChallengeState && activeChallengeState.blocked);
-  const wasBlocked = isChallengeBlocked;
+  const isAutomationWarn = isAutomationChallengeWarning(activeChallengeState);
+  const wasAutomationWarn = isAutomationChallengeWarningActive;
   isChallengeBlocked = blocked;
+  isAutomationChallengeWarningActive = isAutomationWarn;
 
-  if (blocked) {
+  // Stage 3 (#97) / #98 整合:
+  // automation 由来の停止時のみ赤枠・要確認バッジ・停止警告吹き出しを最優先表示する。
+  // manual_login 由来の一時 2FA 中はユーザーが手動ログイン中のため警告を重ねず、通常の未ログイン表示（要ログイン赤枠）へ委ねる。
+  if (isAutomationWarn) {
     if (avatarContainer) {
-      avatarContainer.classList.remove('limit-safe', 'limit-warn');
+      avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-neutral');
       avatarContainer.classList.add('limit-danger');
     }
     if (avatarLimitBadgeEl) {
@@ -3481,7 +3856,7 @@ function applyChallengeState(state) {
       avatarLimitBadgeEl.className = 'avatar-limit-badge limit-danger';
       avatarLimitBadgeEl.title = `確認画面検知のため自動連携停止中（${activeChallengeState.reason || ''}）`;
     }
-    if (!wasBlocked && document.body.classList.contains('mode-mascot')) {
+    if (!wasAutomationWarn && document.body.classList.contains('mode-mascot')) {
       const reason = activeChallengeState.reason || '確認画面（CAPTCHA / 本人確認等）を検知しました';
       playLupinTyping(
         `⚠️ ${reason}。アカウント保護のため自動連携を停止しました。セッション画面で手動対応後、トレイメニューの「確認完了・連携を再開」を押してください。`,
@@ -3489,7 +3864,7 @@ function applyChallengeState(state) {
         { kind: 'notice', skipTts: true }
       );
     }
-  } else if (wasBlocked) {
+  } else if (wasAutomationWarn) {
     loadUsageLimit(false);
     if (document.body.classList.contains('mode-mascot')) {
       playLupinTyping('確認完了を確認しました。自動連携を再開します。', [], { kind: 'notice', skipTts: true });
@@ -3497,7 +3872,73 @@ function applyChallengeState(state) {
   }
 }
 
-// Muse 本体のリアルタイム動作状態同期 (Issue #35)
+function applyProviderModelStatusDisplay({ modelName = null, sessionState = 'ready' } = {}) {
+  const cleanModel = (typeof modelName === 'string' && modelName.trim()) ? modelName.trim() : null;
+  if (cleanModel) {
+    lastKnownModelName = cleanModel;
+  }
+  const effectiveModel = cleanModel || lastKnownModelName;
+  const displayModel = effectiveModel || '---';
+
+  const normalizedState =
+    sessionState === 'logged_out' ? 'logged_out'
+      : (sessionState === 'generating' ? 'generating' : 'ready');
+
+  // Issue #98: Gemini 平常時（待機・ログイン維持）は灰色（limit-neutral: 状態表示なしの明示）
+  // 生成中は黄（limit-warn）、未ログイン・automation 要確認は赤（limit-danger）
+  const levelClass =
+    normalizedState === 'logged_out' ? 'limit-danger'
+      : (normalizedState === 'generating' ? 'limit-warn' : 'limit-neutral');
+  const statusLabel =
+    normalizedState === 'logged_out' ? 'セッション切れ'
+      : (normalizedState === 'generating' ? '生成中...' : '待機中');
+  const barWidth =
+    normalizedState === 'logged_out' ? '0%'
+      : (normalizedState === 'generating' ? '60%' : '100%');
+  const statusColor =
+    normalizedState === 'logged_out' ? 'var(--color-danger)'
+      : (normalizedState === 'generating' ? 'var(--color-warn)' : 'var(--color-neutral)');
+
+  if (planBadge) {
+    planBadge.textContent = effectiveModel || activeProviderInfo.display_name || 'Gemini';
+  }
+  if (limitPercentText) {
+    limitPercentText.textContent = statusLabel;
+    limitPercentText.style.color = statusColor;
+  }
+  if (limitProgressBar) {
+    limitProgressBar.style.width = barWidth;
+    limitProgressBar.className = 'progress-bar';
+    if (normalizedState === 'generating') {
+      limitProgressBar.classList.add('warn');
+    } else if (normalizedState === 'logged_out') {
+      limitProgressBar.classList.add('danger');
+    } else {
+      limitProgressBar.classList.add('neutral');
+    }
+  }
+  if (limitResetText) {
+    limitResetText.textContent =
+      normalizedState === 'logged_out'
+        ? 'セッション画面でログインしてください（エラー時は通常ブラウザでアカウント状態を確認）'
+        : (effectiveModel ? `モデル: ${effectiveModel}` : 'モデル情報を取得中...');
+  }
+
+  // automation 由来チャレンジ停止中は「要確認」の赤枠表示を上書きしない
+  if (!isAutomationChallengeWarningActive) {
+    if (avatarContainer) {
+      avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger', 'limit-neutral');
+      avatarContainer.classList.add(levelClass);
+    }
+    if (avatarLimitBadgeEl) {
+      avatarLimitBadgeEl.textContent = normalizedState === 'logged_out' ? '要ログイン' : displayModel;
+      avatarLimitBadgeEl.className = `avatar-limit-badge ${levelClass}`;
+      avatarLimitBadgeEl.title = `モデル: ${displayModel} / 状態: ${statusLabel}`;
+    }
+  }
+}
+
+// セッション本体のリアルタイム動作状態同期 (Issue #35, Stage 3 capability 駆動)
 async function syncAvatarStateWithMuse() {
   if (isNavigatingForWake) return;
   try {
@@ -3505,6 +3946,18 @@ async function syncAvatarStateWithMuse() {
     if (res) {
       const state = res.state || 'idle';
       const statusText = (res.statusText || '').trim();
+      if ('chat_title' in res) {
+        updateCurrentChatTitle(res.chat_title);
+      }
+      if (activeProviderInfo?.capabilities?.supports_model_name_badge === true) {
+        const derivedSessionState =
+          res.session_state ||
+          ((state === 'working' || state === 'making_something' || state === 'waking') ? 'generating' : 'ready');
+        applyProviderModelStatusDisplay({
+          modelName: res.model_name || null,
+          sessionState: derivedSessionState
+        });
+      }
 
       // ステータスピル更新: 「リンク済み」「待機中」等の待機テキストやアバター名そのものは表示しない (Issue #35, #57)
       if (avatarStatusPillEl && avatarStatusTextEl) {
@@ -3580,46 +4033,68 @@ async function loadChatMessages() {
       renderMessages(messages);
     }
 
-    // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期
-    if (messages && messages.length > 0) {
-      const assistantMsgs = messages.filter(m => m.role === 'assistant');
-      const latestAssistantObj = assistantMsgs.length > 0 ? assistantMsgs[assistantMsgs.length - 1] : null;
-      const latestAssistant = latestAssistantObj ? latestAssistantObj.text : null;
-      const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
-      if (latestAssistant) {
+    // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期 (Issue #106)
+    if (Array.isArray(messages)) {
+      if (messages.length === 0) {
         if (lastSeenAssistantText === null) {
-          // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
-          lastSeenAssistantText = latestAssistant;
-        } else if (latestAssistant !== lastSeenAssistantText) {
-          // 新着、またはストリーミング途中のメッセージを受信！
-          cancelPendingTtsDebounce();
-          pendingAssistantText = latestAssistant;
-          const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(latestAssistant);
-          if (!isWakeMsg) recordInteraction();
-
-          // マスコットモード時は即座に吹き出しに最新返答テキストを表示（「考え中…」から最新回答へ即座に更新・シームレス追記）
-          // ただしセッション画面表示中やウェイク中はカタカタ音・吹き出し再生を抑止 (Issue #29, #46)
-          if (document.body.classList.contains('mode-mascot') && !isSessionVisible) {
-            if (!isWakeMsg) playLupinTyping(latestAssistant, latestOptions, { skipTts: true });
+          // SPA ロード直後の一瞬の空配列（Muse 起動時）で過去ログを誤爆させないため、
+          // 連続2回エラーなく空チャットを観測した時点で「初期履歴0件」と確定する（高速返信レース対策）
+          consecutiveEmptyChatPollCount += 1;
+          if (consecutiveEmptyChatPollCount >= 2) {
+            markEmptyChatBaselineIfUnset();
           }
+        }
+      } else {
+        consecutiveEmptyChatPollCount = 0;
+        const userMsgs = messages.filter(m => m.role === 'user');
+        const assistantMsgs = messages.filter(m => m.role === 'assistant');
+        const latestAssistantObj = assistantMsgs.length > 0 ? assistantMsgs[assistantMsgs.length - 1] : null;
+        const latestAssistant = latestAssistantObj ? latestAssistantObj.text : null;
+        const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
 
-          if (assistantCommitTimer) {
-            clearTimeout(assistantCommitTimer);
-            assistantCommitTimer = null;
-          }
+        // Issue #106 シグナル2: user 発話あり・assistant 0 件なら新規チャット1発目の応答待ちと確定
+        // （MCP 送信やセッション画面直接送信の1発目も取りこぼさない）
+        if (assistantMsgs.length === 0 && userMsgs.length > 0 && lastSeenAssistantText === null) {
+          markEmptyChatBaselineIfUnset();
+        }
 
-          // テキストの増加・更新が止まって 2.0 秒経過したら「生成完了」とみなして完了リアクションを実行
-          assistantCommitTimer = setTimeout(() => {
-            commitPendingAssistantMessage();
-          }, 2000);
-        } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
-          // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)
-          // 吹き出しが「このメッセージ自体」を表示しているときだけ反映する。
-          // （選択肢クリック後の「送信中…」表示中に、回答前メッセージの選択肢が再表示されるのを防ぐ）
-          const isShowingThisMessage = currentTypingTargetText === cleanMascotMessageText(latestAssistant);
-          if (isShowingThisMessage && !mascotBubble.classList.contains('hidden') && !typingTimer) {
-            currentTypingOptions = latestOptions;
-            renderMascotOptions(latestOptions);
+        if (latestAssistant) {
+          if (lastSeenAssistantText === null) {
+            // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
+            lastSeenAssistantText = latestAssistant;
+          } else if (latestAssistant !== lastSeenAssistantText) {
+            // 新着、またはストリーミング途中のメッセージを受信！
+            stopManualDeliveryMonitor();
+            cancelPendingTtsDebounce();
+            pendingAssistantText = latestAssistant;
+            const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(latestAssistant);
+            if (!isWakeMsg) recordInteraction();
+
+            // マスコットモード時は即座に吹き出しに最新返答テキストを表示（「考え中…」から最新回答へ即座に更新・シームレス追記）
+            // ただしセッション画面表示中・クイック入力バー展開中・ウェイク中は入力阻害を防ぐため吹き出し再生を抑止 (Issue #29, #46, #106)
+            const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+            if (document.body.classList.contains('mode-mascot') && !isSessionVisible && !isInputActive) {
+              if (!isWakeMsg) playLupinTyping(latestAssistant, latestOptions, { skipTts: true });
+            }
+
+            if (assistantCommitTimer) {
+              clearTimeout(assistantCommitTimer);
+              assistantCommitTimer = null;
+            }
+
+            // テキストの増加・更新が止まって 2.0 秒経過したら「生成完了」とみなして完了リアクションを実行
+            assistantCommitTimer = setTimeout(() => {
+              commitPendingAssistantMessage();
+            }, 2000);
+          } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
+            // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)
+            // 吹き出しが「このメッセージ自体」を表示しているときだけ反映する。
+            // （選択肢クリック後の「送信中…」表示中に、回答前メッセージの選択肢が再表示されるのを防ぐ）
+            const isShowingThisMessage = currentTypingTargetText === cleanMascotMessageText(latestAssistant);
+            if (isShowingThisMessage && !mascotBubble.classList.contains('hidden') && !typingTimer) {
+              currentTypingOptions = latestOptions;
+              renderMascotOptions(latestOptions);
+            }
           }
         }
       }
@@ -3630,9 +4105,10 @@ async function loadChatMessages() {
     statusDot.className = 'status-dot active';
   } catch (err) {
     console.warn('loadChatMessages error:', err);
+    consecutiveEmptyChatPollCount = 0;
     // メッセージがまだないか未ログイン
     if (chatMessagesContainer.children.length === 0 || chatMessagesContainer.querySelector('.chat-placeholder')) {
-      showEmptyPlaceholder('Muse のメッセージが見つかりません。セッション画面でログインしてください。');
+      showEmptyPlaceholder(`${getProviderDisplayName()} のメッセージが見つかりません。セッション画面でログインしてください。`);
       statusDot.className = 'status-dot warning';
     }
   } finally {
@@ -3709,7 +4185,10 @@ async function handleSendMessage() {
     chatInput.value = '';
     adjustTextareaHeight();
 
+    // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
+    markEmptyChatBaselineIfUnset();
     await invoke('send_chat_message', { text });
+    startManualDeliveryMonitor();
 
     // Muse の返信反映のため、1.5 秒後と 4 秒後に再取得
     setTimeout(loadChatMessages, 1500);
@@ -3863,6 +4342,26 @@ async function recoverSessionAndRefetchLimit(triggerReason, options = {}) {
 async function loadUsageLimit(forceRefresh = false, options = {}) {
   if (isReloadingSession && !options.allowDuringReload) return;
 
+  // 利用枠ゲージ非対応・モデル名バッジ対応プロバイダ（Gemini 等）はモデル名＆3状態枠表示へ委譲
+  if (activeProviderInfo?.capabilities?.supports_usage_limit === false) {
+    try {
+      const st = await invoke('get_avatar_state');
+      if (st && typeof st === 'object') {
+        const s = st.state || 'idle';
+        const sessionState =
+          st.session_state ||
+          ((s === 'working' || s === 'making_something' || s === 'waking') ? 'generating' : 'ready');
+        applyProviderModelStatusDisplay({
+          modelName: st.model_name || null,
+          sessionState
+        });
+      }
+    } catch (err) {
+      console.warn('loadUsageLimit(model badge mode) error:', err);
+    }
+    return;
+  }
+
   let fetchedValid = false;
   try {
     const limit = await invoke('get_usage_limit', { forceRefresh });
@@ -3891,10 +4390,10 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
         }
 
         // マスコットのアバター外枠色とグロー効果を連動 (Issue #19)
-        // チャレンジ検知停止中は「要確認」の赤枠表示を上書きしない (Issue #95)
-        if (!isChallengeBlocked) {
+        // automation 由来チャレンジ停止中は「要確認」の赤枠表示を上書きしない (Issue #95, #98)
+        if (!isAutomationChallengeWarningActive) {
           if (avatarContainer) {
-            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger', 'limit-neutral');
             avatarContainer.classList.add(`limit-${limitLevel}`);
           }
 
@@ -3914,10 +4413,10 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
         if (!curBadge || curBadge === '--%') {
           limitPercentText.textContent = '--%';
           limitProgressBar.style.width = '0%';
-          if (avatarContainer) {
-            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+          if (avatarContainer && !isAutomationChallengeWarningActive) {
+            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger', 'limit-neutral');
           }
-          if (avatarLimitBadgeEl) {
+          if (avatarLimitBadgeEl && !isAutomationChallengeWarningActive) {
             avatarLimitBadgeEl.textContent = '--%';
             avatarLimitBadgeEl.className = 'avatar-limit-badge';
           }
@@ -3991,6 +4490,7 @@ async function updateSessionStatus() {
   try {
     const status = await invoke('get_session_status');
     isSessionVisible = status.visible;
+    syncMascotChatNameDisplays();
     if (isSessionVisible) {
       clearUnreadBadge();
     }
@@ -4654,11 +5154,13 @@ window.addEventListener('DOMContentLoaded', async () => {
     window.__TAURI__.event.listen('session-visibility-changed', (event) => {
       isSessionVisible = !!event.payload;
       clearMascotHoverState();
+      syncMascotChatNameDisplays();
       if (isSessionVisible) {
         hideMascotBubble();
         clearUnreadBadge();
       } else {
-        // セッション画面からマスコット画面に戻った瞬間、最新の利用枠を自動取得 (Issue #33)
+        // セッション画面からマスコット画面に戻った瞬間、最新のチャット名・状態と利用枠を自動同期 (Issue #33, #94)
+        syncAvatarStateWithMuse();
         loadUsageLimit(true);
         flushPendingUpdateBubble(300);
       }
@@ -4706,6 +5208,32 @@ window.addEventListener('DOMContentLoaded', async () => {
         playLupinTyping(`⚠️ ${msg}`, [], { kind: 'notice', skipTts: true });
       }
     });
+    // 起動時縮退運転警告（MCP ポート競合・ホットキー登録失敗等）(Stage 3)
+    window.__TAURI__.event.listen('startup-warning', (event) => {
+      const msg = event?.payload?.message;
+      if (msg && document.body.classList.contains('mode-mascot')) {
+        playLupinTyping(`⚠️ ${msg}`, [], { kind: 'notice', skipTts: true });
+      }
+    });
+    // MCP 送信の「送信中」滞留・配信未確認通知 (Issue #113)
+    window.__TAURI__.event.listen('delivery-stall-notice', (event) => {
+      const msg = event?.payload?.message;
+      if (msg) {
+        showDeliveryStallNoticeBubble(msg);
+      }
+    });
+    // 手動アバター名変更イベント（Gemini 等）(Stage 3)
+    window.__TAURI__.event.listen('avatar-name-changed', (event) => {
+      const fallbackName = activeProviderInfo?.default_avatar_name || 'Gemini';
+      const nextName = (typeof event?.payload === 'string' && event.payload.trim())
+        ? event.payload.trim()
+        : fallbackName;
+      if (avatarNameTextEl) {
+        avatarNameTextEl.textContent = nextName;
+      } else if (avatarNameEl) {
+        avatarNameEl.textContent = nextName;
+      }
+    });
     // アップデート通知設定変更イベントを受信 (Issue #70)
     window.__TAURI__.event.listen('update-notify-config-changed', (event) => {
       const payload = event?.payload;
@@ -4746,11 +5274,23 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   chatInput.addEventListener('input', adjustTextareaHeight);
 
-  // Stage 2: プロバイダ情報とチャレンジ停止状態の初期同期
+  // Stage 2 / Stage 3: プロバイダ情報とチャレンジ停止状態の初期同期
   try {
     const pInfo = await invoke('get_provider_info');
     if (pInfo && pInfo.key) {
-      activeProviderInfo = pInfo;
+      activeProviderInfo = {
+        ...activeProviderInfo,
+        ...pInfo,
+        capabilities: {
+          ...activeProviderInfo.capabilities,
+          ...(pInfo.capabilities || {})
+        }
+      };
+      if (activeProviderInfo.window_title) {
+        document.title = activeProviderInfo.window_title;
+      }
+      applyProviderBrandingUI();
+      renderMascotShortcuts();
     }
   } catch (_) {}
   try {
@@ -4793,7 +5333,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   };
 
   // キャッシュ済みのアバターと利用枠を即時表示
-  loadLiveQuotesPool();
+  if (activeProviderInfo?.capabilities?.supports_live_quotes !== false) {
+    loadLiveQuotesPool();
+  }
   loadAvatar(false);
   loadLipsyncPack();
   loadUsageLimit(false);
@@ -4844,6 +5386,10 @@ window.addEventListener('DOMContentLoaded', async () => {
         event: 'sleep_resume_detected',
         detail: `elapsed_ms=${tickElapsedMs}`
       }).catch(() => {});
+      // OS 電源イベントを取りこぼした環境でも次回の入力バー／MCP 送信前に安全リカバリを回収する (Issue #93)
+      invoke('mark_pending_post_resume_recovery', {
+        reason: 'frontend_heartbeat_sleep_resume'
+      }).catch(() => {});
       if (!isChallengeBlocked) {
         await recoverSessionAndRefetchLimit('sleep_resume');
       }
@@ -4855,7 +5401,9 @@ window.addEventListener('DOMContentLoaded', async () => {
       await loadChatMessages();
       await syncAvatarStateWithMuse();
       checkIdleAction();
-      maybeTriggerLiveQuotesWake();
+      if (activeProviderInfo?.capabilities?.supports_live_quotes !== false) {
+        maybeTriggerLiveQuotesWake();
+      }
       loadUsageLimit(false);
       ensureActiveAvatarSlot(); // 定期自己修復チェック (Issue #31)
     }

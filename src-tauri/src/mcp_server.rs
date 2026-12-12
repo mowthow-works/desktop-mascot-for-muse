@@ -1,10 +1,12 @@
 use crate::{
-    ensure_session_window, evaluate_challenge_from_bridge_value, load_config_internal, provider,
-    run_bridge_action, safety, update_config_internal,
+    ensure_session_window, evaluate_challenge_from_bridge_value, load_config_internal,
+    prepare_session_before_bridge_send, provider, run_bridge_action, safety,
+    send_message_via_bridge, update_config_internal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -13,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+#[allow(dead_code)]
 pub const DEFAULT_MCP_PORT: u16 = 18765;
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -21,6 +24,10 @@ const MAX_STORED_JOBS: usize = 50;
 const JOB_MAX_AGE_SECS: u64 = 300;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
 const MAX_WAIT_SECONDS: u64 = 60;
+pub(crate) const DELIVERY_EARLY_WARN_SECS: u64 = 18;
+pub(crate) const SEND_STALLED_IDLE_FAIL_SECS: u64 = 60;
+pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRMED]";
+pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct McpServerStatus {
@@ -48,7 +55,12 @@ pub struct McpJob {
     pub seen_user_at_tail: bool,
     pub baseline_total_count: usize,
     pub baseline_assistant_count: usize,
+    pub baseline_user_count: usize,
+    pub baseline_last_user_index: isize,
     pub baseline_assistant_text: Option<String>,
+    pub sent_text_chars: usize,
+    pub early_stall_warned: bool,
+    pub observed_generating: bool,
     pub status: JobStatus,
     pub reply_text: Option<String>,
     pub error_message: Option<String>,
@@ -74,6 +86,10 @@ pub struct BridgeMessagesMeta {
     pub latest_assistant: Option<BridgeMessageItem>,
     #[serde(default)]
     pub messages: Vec<BridgeMessageItem>,
+    #[serde(default)]
+    pub delivery_status: Option<String>,
+    #[serde(default)]
+    pub delivery_detail: Option<String>,
 }
 
 #[derive(Default)]
@@ -111,11 +127,12 @@ impl JobStore {
         }
         for id in expired {
             if let Some(job) = self.jobs.get_mut(&id) {
+                let provider_name = crate::provider::current_provider().display_name;
                 job.status = JobStatus::Failed;
-                job.error_message = Some(
-                    "Muse からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。"
-                        .to_string(),
-                );
+                job.error_message = Some(format!(
+                    "{} からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。",
+                    provider_name
+                ));
             }
         }
         self.order
@@ -145,7 +162,7 @@ impl Default for ServerRuntime {
     fn default() -> Self {
         Self {
             running: false,
-            port: DEFAULT_MCP_PORT,
+            port: provider::current_provider().default_mcp_port,
             auth_token: String::new(),
             last_error: None,
             shutdown_tx: None,
@@ -173,6 +190,30 @@ pub fn should_skip_mcp_rebind(
 static SERVER_RUNTIME: OnceLock<Mutex<ServerRuntime>> = OnceLock::new();
 static JOB_STORE: OnceLock<Mutex<JobStore>> = OnceLock::new();
 static LIFECYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static MCP_SEND_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const MCP_SEND_IN_FLIGHT_ERROR: &str =
+    "[NOT_SENT:SEND_IN_FLIGHT] 別の MCP メッセージを送信処理中です。このメッセージは未送信のため、少し待ってから安全に再送できます。";
+
+/// MCP 送信（送信前リカバリ〜ブリッジ送信〜ジョブ登録）の並行実行を防ぐ RAII ガード (Issue #93)。
+/// 正常終了・早期 return・エラー伝播（`?`）いずれの経路でも Drop で確実に解放される。
+pub(crate) struct McpSendInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> McpSendInFlightGuard<'a> {
+    pub(crate) fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for McpSendInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
 
 fn runtime_mutex() -> &'static Mutex<ServerRuntime> {
     SERVER_RUNTIME.get_or_init(|| Mutex::new(ServerRuntime::default()))
@@ -240,7 +281,7 @@ pub fn endpoint_url_for_port(port: u16) -> String {
 pub fn init_from_config(app: AppHandle) {
     let mut cfg = load_config_internal(&app);
     if cfg.mcp_port < 1024 {
-        cfg.mcp_port = DEFAULT_MCP_PORT;
+        cfg.mcp_port = provider::current_provider().default_mcp_port;
     }
     if cfg.mcp_enabled
         && cfg
@@ -260,7 +301,29 @@ pub fn init_from_config(app: AppHandle) {
     let token = cfg.mcp_auth_token.clone().unwrap_or_default();
 
     tauri::async_runtime::spawn(async move {
-        let _ = apply_config(&app, enabled, port, Some(token)).await;
+        let status = apply_config(&app, enabled, port, Some(token)).await;
+        if enabled {
+            if let Some(ref err_msg) = status.last_error {
+                crate::append_recovery_log(
+                    &app,
+                    "mcp_bind_failed_degraded",
+                    &format!("port={}, err={}", port, err_msg),
+                );
+                let app_notify = app.clone();
+                let msg = format!(
+                    "MCP サーバーの起動に失敗しました（ポート {} / {}）。マスコット本体は通常どおり動作します。設定画面でポートを変更してください。",
+                    port, err_msg
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if let Some(main_win) = tauri::Manager::get_webview_window(&app_notify, "main") {
+                    let _ = tauri::Emitter::emit(
+                        &main_win,
+                        "startup-warning",
+                        serde_json::json!({ "kind": "mcp_bind", "message": msg }),
+                    );
+                }
+            }
+        }
     });
 }
 
@@ -740,7 +803,7 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
     let (expected_port, expected_token) = if let Ok(rt) = runtime_mutex().lock() {
         (rt.port, rt.auth_token.clone())
     } else {
-        (DEFAULT_MCP_PORT, String::new())
+        (provider::current_provider().default_mcp_port, String::new())
     };
 
     if let Err(rej) = validate_http_request(
@@ -963,21 +1026,136 @@ pub fn format_reply_plain_text(msg: &BridgeMessageItem) -> String {
 #[derive(Debug, PartialEq)]
 pub enum CompletionEval {
     Waiting,
+    EarlyStallWarning {
+        elapsed_secs: u64,
+        delivery_status: String,
+        detail: Option<String>,
+    },
+    DeliveryUnconfirmed {
+        delivery_status: String,
+        detail: Option<String>,
+    },
+    SendStalledIdle {
+        elapsed_secs: u64,
+        delivery_status: String,
+        detail: Option<String>,
+    },
     Completed(String),
 }
 
-/// 完了判定の純粋ステートマシン。
+pub fn format_delivery_unconfirmed_error(
+    provider_name: &str,
+    delivery_status: &str,
+    detail: Option<&str>,
+) -> String {
+    let detail_part = detail
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("（検知: {}）", d))
+        .unwrap_or_default();
+    format!(
+        "{} {} への送信で配信が確認できませんでした（status={}）{}。サーバー側へ到達済みの可能性を否定できないため自動再送は行いません。セッション画面を目視確認してください。",
+        DELIVERY_UNCONFIRMED_ERROR_PREFIX, provider_name, delivery_status, detail_part
+    )
+}
+
+pub fn format_send_stalled_idle_error(
+    provider_name: &str,
+    elapsed_secs: u64,
+    delivery_status: &str,
+    detail: Option<&str>,
+) -> String {
+    let detail_part = detail
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("（検知: {}）", d))
+        .unwrap_or_default();
+    format!(
+        "{} {} への送信後 {} 秒経過しても応答生成が開始されませんでした（delivery_status={}）{}。二重送信防止のため自動再送は行いません。セッション画面をクリック・確認してください。",
+        SEND_STALLED_IDLE_ERROR_PREFIX, provider_name, elapsed_secs, delivery_status, detail_part
+    )
+}
+
+fn emit_delivery_stall_notice(app: &AppHandle, severity: &str, code: &str, message: &str) {
+    use tauri::Manager;
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = tauri::Emitter::emit(
+            &main_win,
+            "delivery-stall-notice",
+            json!({
+                "severity": severity,
+                "code": code,
+                "message": message
+            }),
+        );
+    }
+}
+
+/// 完了判定の純粋ステートマシン（経過秒数を外部から注入可能、単体テスト・実運用共通）。
 /// 1) 送信後に末尾 user 状態を観測後の末尾 assistant 反転、またはアンカー位置・件数・本文変化による新規返信出現
-/// 2) avatar_state が非ビジーであること
-/// 3) 直近 2 回連続のポーリングで latest_assistant.text が一致していること
-pub fn evaluate_reply_completion(
+/// 2) 末尾 user 滞留時の配信未確認（即失敗）・18秒早期警告・60秒 idle 滞留フェイルセーフ (Issue #113)
+/// 3) avatar_state が非ビジーであること
+/// 4) 直近 2 回連続のポーリングで latest_assistant.text が一致していること
+pub fn evaluate_reply_completion_at(
     job: &mut McpJob,
     meta: &BridgeMessagesMeta,
     avatar_state: &str,
+    elapsed_secs: u64,
 ) -> CompletionEval {
-    // 送信メッセージが末尾に表示中（まだ assistant がその後に来ていない）ならフラグを立てて待機
+    let is_busy = is_busy_avatar_state(avatar_state);
+    if is_busy {
+        job.observed_generating = true;
+    }
+
+    let delivery_status = meta
+        .delivery_status
+        .as_deref()
+        .unwrap_or("ok")
+        .trim()
+        .to_ascii_lowercase();
+    let detail = meta.delivery_detail.clone();
+
+    // 送信メッセージが末尾に表示中（まだ assistant がその後に来ていない）なら配信状態と滞留を評価
     if meta.last_user_index > meta.last_assistant_index {
-        job.seen_user_at_tail = true;
+        // ジョブ開始時のベースラインと突合し、今回の送信が末尾にあるかを判定 (Issue #113)
+        // （仮想スクロールで件数頭打ちの場合も、末尾反転や last_user_index 変化で観測する）
+        let belongs_to_this_job = job.seen_user_at_tail
+            || meta.last_user_index > job.baseline_last_user_index
+            || meta.user_count > job.baseline_user_count
+            || meta.total_count > job.baseline_total_count
+            || (job.baseline_last_user_index >= 0
+                && meta.last_user_index >= job.anchor_user_index);
+
+        if belongs_to_this_job {
+            job.seen_user_at_tail = true;
+
+            // DOM 上で配信未確認・送信失敗を明確に検知した場合は即座に失敗終了
+            if delivery_status == "unconfirmed" || delivery_status == "failed" {
+                return CompletionEval::DeliveryUnconfirmed {
+                    delivery_status,
+                    detail,
+                };
+            }
+
+            // 一度も生成状態（working / making_something / thinking 等）に入らず idle 滞留している場合のみ評価
+            if !is_busy && !job.observed_generating {
+                if elapsed_secs >= SEND_STALLED_IDLE_FAIL_SECS {
+                    return CompletionEval::SendStalledIdle {
+                        elapsed_secs,
+                        delivery_status,
+                        detail,
+                    };
+                }
+                if !job.early_stall_warned && elapsed_secs >= DELIVERY_EARLY_WARN_SECS {
+                    job.early_stall_warned = true;
+                    return CompletionEval::EarlyStallWarning {
+                        elapsed_secs,
+                        delivery_status,
+                        detail,
+                    };
+                }
+            }
+        }
         return CompletionEval::Waiting;
     }
 
@@ -1005,7 +1183,7 @@ pub fn evaluate_reply_completion(
     }
 
     // 条件2: アバターが非ビジー状態
-    if is_busy_avatar_state(avatar_state) {
+    if is_busy {
         job.last_observed_assistant_text = Some(latest_trimmed.to_string());
         job.stable_poll_count = 0;
         return CompletionEval::Waiting;
@@ -1025,6 +1203,16 @@ pub fn evaluate_reply_completion(
     }
 
     CompletionEval::Waiting
+}
+
+#[cfg(test)]
+pub fn evaluate_reply_completion(
+    job: &mut McpJob,
+    meta: &BridgeMessagesMeta,
+    avatar_state: &str,
+) -> CompletionEval {
+    let elapsed_secs = job.sent_at.elapsed().as_secs();
+    evaluate_reply_completion_at(job, meta, avatar_state, elapsed_secs)
 }
 
 async fn handle_tools_call(app: &AppHandle, id: Value, params: &Value) -> Value {
@@ -1066,13 +1254,22 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         );
     }
 
+    let spec = crate::provider::current_provider();
+    let provider_name = spec.display_name;
+    let get_reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
+
+    // 並行 MCP 送信を入口で非ブロッキング排他し、ジョブ登録前の二重送信レースを防ぐ (Issue #93)
+    let Some(_in_flight_guard) = McpSendInFlightGuard::try_acquire(&MCP_SEND_IN_FLIGHT) else {
+        return jsonrpc_tool_text(id, MCP_SEND_IN_FLIGHT_ERROR.to_string(), true);
+    };
+
     if let Ok(mut store) = job_store_mutex().lock() {
         if let Some(pending_id) = store.active_pending_job_id() {
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "現在別のメッセージに対する Muse の返信を待機中です（job_id: {}）。先に muse_get_reply で完了を確認してください。",
-                    pending_id
+                    "現在別のメッセージに対する {} の返信を待機中です（job_id: {}）。先に {} で完了を確認してください。",
+                    provider_name, pending_id, get_reply_tool
                 ),
                 true,
             );
@@ -1084,11 +1281,18 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         Err(e) => {
             return jsonrpc_tool_text(
                 id,
-                format!("Muse セッション画面を取得できませんでした: {}", e),
+                format!("{} セッション画面を取得できませんでした: {}", provider_name, e),
                 true,
             );
         }
     };
+
+    // 0.5. 送信前リカバリ（進行中リロード完了待ち・スリープ復帰保留リカバリ回収）を入力バー送信と統一 (Issue #93)
+    // check_health・レート制限消費・ベースライン取得の前に実行し、待機上限超過時は未送信エラーで安全に打ち切る。
+    let pre_send = prepare_session_before_bridge_send(app, &session, "mcp_send_message").await;
+    if let Some(err_msg) = pre_send.not_sent_retryable_error() {
+        return jsonrpc_tool_text(id, err_msg.to_string(), true);
+    }
 
     // 1. 入力欄・ログイン・チャレンジ確認
     match run_bridge_action(&session, "check_health", &json!({}), 5000).await {
@@ -1110,8 +1314,10 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             if !input_ok {
                 return jsonrpc_tool_text(
                     id,
-                    "Muse チャットの入力欄が見つかりません。セッション画面でログインおよびチャット画面が開かれているか確認してください。"
-                        .to_string(),
+                    format!(
+                        "{} チャットの入力欄が見つかりません。セッション画面でログインおよびチャット画面が開かれているか確認してください。",
+                        provider_name
+                    ),
                     true,
                 );
             }
@@ -1120,8 +1326,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "Muse セッション画面の状態確認に失敗しました（未ログインまたは読み込み中の可能性があります）: {}",
-                    e
+                    "{} セッション画面の状態確認に失敗しました（未ログインまたは読み込み中の可能性があります）: {}",
+                    provider_name, e
                 ),
                 true,
             );
@@ -1138,7 +1344,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         return jsonrpc_tool_text(id, rej.reason, true);
     }
 
-    // 2. Muse 応答生成中ビジーチェック
+    // 2. プロバイダ応答生成中ビジーチェック
     if let Ok(state_val) = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await {
         let state = state_val
             .get("state")
@@ -1148,8 +1354,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "Muse は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
-                    state
+                    "{} は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
+                    provider_name, state
                 ),
                 true,
             );
@@ -1165,7 +1371,10 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         {
             return jsonrpc_tool_text(
                 id,
-                "Muse は現在回答を生成中です。完了後に再度送信してください。".to_string(),
+                format!(
+                    "{} は現在回答を生成中です。完了後に再度送信してください。",
+                    provider_name
+                ),
                 true,
             );
         }
@@ -1188,6 +1397,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             last_assistant_index: -1,
             latest_assistant: None,
             messages: vec![],
+            delivery_status: None,
+            delivery_detail: None,
         }),
         Err(e) => {
             return jsonrpc_tool_text(
@@ -1198,11 +1409,13 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     };
 
-    // 4. メッセージ送信
-    if let Err(e) =
-        run_bridge_action(&session, "send_message", &json!({ "text": text }), 8000).await
-    {
-        return jsonrpc_tool_text(id, format!("Muse へのメッセージ送信に失敗しました: {}", e), true);
+    // 4. メッセージ送信（入力バー送信と共通のブリッジ送信ヘルパーを経由, Issue #93）
+    if let Err(e) = send_message_via_bridge(app, &session, text, "mcp_send_message").await {
+        return jsonrpc_tool_text(
+            id,
+            format!("{} へのメッセージ送信に失敗しました: {}", provider_name, e),
+            true,
+        );
     }
 
     // 5. 送信反映を短時間待ち、末尾 user メッセージのインデックスと観測フラグを確定する
@@ -1236,6 +1449,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     }
 
+    let sent_text_chars = text.chars().count();
     let job_id = Uuid::new_v4().to_string();
     let job = McpJob {
         job_id: job_id.clone(),
@@ -1244,13 +1458,28 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         seen_user_at_tail,
         baseline_total_count: pre_meta.total_count,
         baseline_assistant_count: pre_meta.assistant_count,
+        baseline_user_count: pre_meta.user_count,
+        baseline_last_user_index: pre_meta.last_user_index,
         baseline_assistant_text: pre_meta.latest_assistant.map(|m| m.text),
+        sent_text_chars,
+        early_stall_warned: false,
+        observed_generating: false,
         status: JobStatus::Pending,
         reply_text: None,
         error_message: None,
         last_observed_assistant_text: None,
         stable_poll_count: 0,
     };
+
+    let is_focused = session.is_focused().unwrap_or(false);
+    crate::append_recovery_log(
+        app,
+        "mcp_send_registered",
+        &format!(
+            "job_id={}, chars={}, seen_user_at_tail={}, anchor_user_index={}, focused={}",
+            job_id, sent_text_chars, seen_user_at_tail, anchor_user_index, is_focused
+        ),
+    );
 
     if let Ok(mut store) = job_store_mutex().lock() {
         store.insert(job);
@@ -1259,35 +1488,49 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     jsonrpc_tool_text(
         id,
         format!(
-            "Muse にメッセージを送信しました（job_id: {}）。続けて muse_get_reply を呼び出して返信を取得してください。",
-            job_id
+            "{} にメッセージを送信しました（job_id: {}）。続けて {} を呼び出して返信を取得してください。",
+            provider_name, job_id, get_reply_tool
         ),
         false,
     )
+}
+
+fn resolve_job_id_in_store_for_spec(
+    store: &JobStore,
+    requested_job_id: Option<&str>,
+    spec: &crate::provider::ProviderSpec,
+) -> Result<String, String> {
+    let send_tool = format!("{}_send_message", spec.mcp_tool_prefix);
+    match requested_job_id {
+        Some(jid) => {
+            if !store.jobs.contains_key(jid) {
+                return Err(format!(
+                    "指定された job_id ({}) が見つかりません（マスコット再起動による消失、または無効な ID の可能性があります）。必要に応じて {} からやり直してください。",
+                    jid, send_tool
+                ));
+            }
+            Ok(jid.to_string())
+        }
+        None => store.latest_job_id().ok_or_else(|| {
+            format!(
+                "対象となるジョブが見つかりません。先に {} でメッセージを送信してください。",
+                send_tool
+            )
+        }),
+    }
 }
 
 fn resolve_job_id_in_store(
     store: &JobStore,
     requested_job_id: Option<&str>,
 ) -> Result<String, String> {
-    match requested_job_id {
-        Some(jid) => {
-            if !store.jobs.contains_key(jid) {
-                return Err(format!(
-                    "指定された job_id ({}) が見つかりません（マスコット再起動による消失、または無効な ID の可能性があります）。必要に応じて muse_send_message からやり直してください。",
-                    jid
-                ));
-            }
-            Ok(jid.to_string())
-        }
-        None => store.latest_job_id().ok_or_else(|| {
-            "対象となるジョブが見つかりません。先に muse_send_message でメッセージを送信してください。"
-                .to_string()
-        }),
-    }
+    resolve_job_id_in_store_for_spec(store, requested_job_id, crate::provider::current_provider())
 }
 
 async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Value {
+    let spec = crate::provider::current_provider();
+    let provider_name = spec.display_name;
+    let get_reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
     let requested_job_id = args
         .get("job_id")
         .and_then(|v| v.as_str())
@@ -1326,7 +1569,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                         id,
                         job.error_message
                             .clone()
-                            .unwrap_or_else(|| "Muse の返信取得に失敗しました。".to_string()),
+                            .unwrap_or_else(|| format!("{} の返信取得に失敗しました。", provider_name)),
                         true,
                     );
                 }
@@ -1340,7 +1583,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         Err(e) => {
             return jsonrpc_tool_text(
                 id,
-                format!("Muse セッション画面を取得できませんでした: {}", e),
+                format!("{} セッション画面を取得できませんでした: {}", provider_name, e),
                 true,
             );
         }
@@ -1360,10 +1603,20 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         if let Ok(mut store) = job_store_mutex().lock() {
             if let Some(job) = store.jobs.get_mut(&target_job_id) {
                 if job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS) {
-                    let msg = "Muse からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。"
-                        .to_string();
+                    let msg = format!(
+                        "{} からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。",
+                        provider_name
+                    );
                     job.status = JobStatus::Failed;
                     job.error_message = Some(msg.clone());
+                    crate::append_recovery_log(
+                        app,
+                        "mcp_job_timeout",
+                        &format!(
+                            "job_id={}, chars={}, last_state={}, observed_generating={}",
+                            target_job_id, job.sent_text_chars, last_state, job.observed_generating
+                        ),
+                    );
                     return jsonrpc_tool_text(id, msg, true);
                 }
             }
@@ -1392,15 +1645,165 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         .await
         {
             if let Ok(meta) = serde_json::from_value::<BridgeMessagesMeta>(meta_val) {
-                if let Ok(mut store) = job_store_mutex().lock() {
-                    if let Some(job) = store.jobs.get_mut(&target_job_id) {
-                        if let CompletionEval::Completed(reply_text) =
-                            evaluate_reply_completion(job, &meta, &last_state)
-                        {
-                            job.status = JobStatus::Completed;
-                            job.reply_text = Some(reply_text.clone());
+                let eval_outcome: Option<(CompletionEval, usize, u64)> =
+                    if let Ok(mut store) = job_store_mutex().lock() {
+                        if let Some(job) = store.jobs.get_mut(&target_job_id) {
+                            let elapsed = job.sent_at.elapsed().as_secs();
+                            let sent_chars = job.sent_text_chars;
+                            let ev = evaluate_reply_completion_at(job, &meta, &last_state, elapsed);
+                            match &ev {
+                                CompletionEval::Completed(reply_text) => {
+                                    job.status = JobStatus::Completed;
+                                    job.reply_text = Some(reply_text.clone());
+                                }
+                                CompletionEval::DeliveryUnconfirmed {
+                                    delivery_status,
+                                    detail,
+                                } => {
+                                    let err_msg = format_delivery_unconfirmed_error(
+                                        provider_name,
+                                        delivery_status,
+                                        detail.as_deref(),
+                                    );
+                                    job.status = JobStatus::Failed;
+                                    job.error_message = Some(err_msg);
+                                }
+                                CompletionEval::SendStalledIdle {
+                                    elapsed_secs,
+                                    delivery_status,
+                                    detail,
+                                } => {
+                                    let err_msg = format_send_stalled_idle_error(
+                                        provider_name,
+                                        *elapsed_secs,
+                                        delivery_status,
+                                        detail.as_deref(),
+                                    );
+                                    job.status = JobStatus::Failed;
+                                    job.error_message = Some(err_msg);
+                                }
+                                CompletionEval::EarlyStallWarning { .. }
+                                | CompletionEval::Waiting => {}
+                            }
+                            Some((ev, sent_chars, elapsed))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some((ev, sent_chars, elapsed)) = eval_outcome {
+                    let is_focused = session.is_focused().unwrap_or(false);
+                    match ev {
+                        CompletionEval::Completed(reply_text) => {
+                            crate::append_recovery_log(
+                                app,
+                                "mcp_job_completed",
+                                &format!(
+                                    "job_id={}, chars={}, reply_chars={}, elapsed_secs={}, focused={}",
+                                    target_job_id,
+                                    sent_chars,
+                                    reply_text.chars().count(),
+                                    elapsed,
+                                    is_focused
+                                ),
+                            );
                             return jsonrpc_tool_text(id, reply_text, false);
                         }
+                        CompletionEval::DeliveryUnconfirmed {
+                            delivery_status,
+                            detail,
+                        } => {
+                            let err_msg = format_delivery_unconfirmed_error(
+                                provider_name,
+                                &delivery_status,
+                                detail.as_deref(),
+                            );
+                            crate::append_recovery_log(
+                                app,
+                                "mcp_delivery_unconfirmed",
+                                &format!(
+                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, focused={}",
+                                    target_job_id,
+                                    sent_chars,
+                                    elapsed,
+                                    delivery_status,
+                                    detail,
+                                    is_focused
+                                ),
+                            );
+                            emit_delivery_stall_notice(
+                                app,
+                                "error",
+                                "DELIVERY_UNCONFIRMED",
+                                "送信の配信が確認できませんでした。セッション画面を確認してください。",
+                            );
+                            return jsonrpc_tool_text(id, err_msg, true);
+                        }
+                        CompletionEval::SendStalledIdle {
+                            elapsed_secs,
+                            delivery_status,
+                            detail,
+                        } => {
+                            let err_msg = format_send_stalled_idle_error(
+                                provider_name,
+                                elapsed_secs,
+                                &delivery_status,
+                                detail.as_deref(),
+                            );
+                            crate::append_recovery_log(
+                                app,
+                                "mcp_send_stalled_idle",
+                                &format!(
+                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, last_state={}, focused={}",
+                                    target_job_id,
+                                    sent_chars,
+                                    elapsed_secs,
+                                    delivery_status,
+                                    detail,
+                                    last_state,
+                                    is_focused
+                                ),
+                            );
+                            emit_delivery_stall_notice(
+                                app,
+                                "error",
+                                "SEND_STALLED_IDLE",
+                                &format!(
+                                    "送信後 {} 秒経過しても応答が開始されませんでした。セッション画面をクリック・確認してください。",
+                                    elapsed_secs
+                                ),
+                            );
+                            return jsonrpc_tool_text(id, err_msg, true);
+                        }
+                        CompletionEval::EarlyStallWarning {
+                            elapsed_secs,
+                            delivery_status,
+                            detail,
+                        } => {
+                            crate::append_recovery_log(
+                                app,
+                                "mcp_delivery_stall_warning",
+                                &format!(
+                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, last_state={}, focused={}",
+                                    target_job_id,
+                                    sent_chars,
+                                    elapsed_secs,
+                                    delivery_status,
+                                    detail,
+                                    last_state,
+                                    is_focused
+                                ),
+                            );
+                            emit_delivery_stall_notice(
+                                app,
+                                "warning",
+                                "DELIVERY_STALL_WARNING",
+                                "送信中のまま止まっています（セッション画面をクリックすると進む場合があります）。",
+                            );
+                        }
+                        CompletionEval::Waiting => {}
                     }
                 }
             }
@@ -1412,11 +1815,22 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
 
+    let warned_note = job_store_mutex()
+        .lock()
+        .ok()
+        .and_then(|s| s.jobs.get(&target_job_id).map(|j| j.early_stall_warned))
+        .unwrap_or(false);
+    let stall_hint = if warned_note {
+        "\n※送信中のまま滞留している可能性があります。セッション画面をクリックすると送信が進む場合があります。"
+    } else {
+        ""
+    };
+
     jsonrpc_tool_text(
         id,
         format!(
-            "status: pending\nMuse はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 muse_get_reply を呼び出してください。",
-            target_job_id, last_state
+            "status: pending\n{} はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 {} を呼び出してください。{}",
+            provider_name, target_job_id, last_state, get_reply_tool, stall_hint
         ),
         false,
     )
@@ -1439,6 +1853,7 @@ mod tests {
     }
 
     fn make_job(anchor_user_index: isize, base_total: usize, base_asst: usize) -> McpJob {
+        let base_user = base_total.saturating_sub(base_asst);
         McpJob {
             job_id: "job-1".to_string(),
             sent_at: Instant::now(),
@@ -1446,7 +1861,16 @@ mod tests {
             seen_user_at_tail: false,
             baseline_total_count: base_total,
             baseline_assistant_count: base_asst,
+            baseline_user_count: base_user,
+            baseline_last_user_index: if base_total > 0 {
+                (base_total as isize) - 2
+            } else {
+                -1
+            },
             baseline_assistant_text: Some("うん".to_string()),
+            sent_text_chars: 120,
+            early_stall_warned: false,
+            observed_generating: false,
             status: JobStatus::Pending,
             reply_text: None,
             error_message: None,
@@ -1582,6 +2006,8 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            delivery_status: None,
+            delivery_detail: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_before_reply, "idle"),
@@ -1601,6 +2027,8 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            delivery_status: None,
+            delivery_detail: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_streaming, "thinking"),
@@ -1635,6 +2063,8 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            delivery_status: None,
+            delivery_detail: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta1, "idle"),
@@ -1680,6 +2110,23 @@ mod tests {
             resolve_job_id_in_store(&store, Some("job-1")).unwrap(),
             "job-1"
         );
+
+        // Issue #102: Gemini プロバイダ指定時は gemini_send_message が案内され muse_send_message が出ないこと
+        let empty_store = JobStore::default();
+        let gem_empty =
+            resolve_job_id_in_store_for_spec(&empty_store, None, &crate::provider::GEMINI_PROVIDER)
+                .unwrap_err();
+        assert!(gem_empty.contains("gemini_send_message"));
+        assert!(!gem_empty.contains("muse_send_message"));
+
+        let gem_unknown = resolve_job_id_in_store_for_spec(
+            &empty_store,
+            Some("missing-gem-1"),
+            &crate::provider::GEMINI_PROVIDER,
+        )
+        .unwrap_err();
+        assert!(gem_unknown.contains("gemini_send_message"));
+        assert!(!gem_unknown.contains("muse_send_message"));
     }
 
     #[test]
@@ -1701,6 +2148,8 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            delivery_status: None,
+            delivery_detail: None,
         };
         // 送信直後の状態観測で seen_user_at_tail = true になる
         assert_eq!(
@@ -1723,6 +2172,8 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            delivery_status: None,
+            delivery_detail: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
@@ -1843,5 +2294,195 @@ mod tests {
             let rebind = TcpListener::bind(format!("127.0.0.1:{}", bound_port)).await;
             assert!(rebind.is_ok(), "rebind after stop failed: {:?}", rebind.err());
         });
+    }
+
+    #[test]
+    fn test_mcp_send_in_flight_guard_raii_drop_paths() {
+        assert!(MCP_SEND_IN_FLIGHT_ERROR.contains("[NOT_SENT:SEND_IN_FLIGHT]"));
+        assert!(MCP_SEND_IN_FLIGHT_ERROR.contains("未送信"));
+
+        let flag = AtomicBool::new(false);
+
+        // 1. 取得中は並行リクエストを非ブロッキングで拒否し、スコープ抜出（正常終了）で解放される
+        {
+            let guard = McpSendInFlightGuard::try_acquire(&flag);
+            assert!(guard.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            assert!(McpSendInFlightGuard::try_acquire(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 2. 早期 return 経路でも Drop により必ず解放される
+        fn early_return_path(f: &AtomicBool) -> bool {
+            let Some(_guard) = McpSendInFlightGuard::try_acquire(f) else {
+                return false;
+            };
+            assert!(f.load(Ordering::Acquire));
+            if true {
+                return true;
+            }
+            false
+        }
+        assert!(early_return_path(&flag));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 3. `?` 演算子によるエラー伝播経路でも Drop により必ず解放される
+        fn question_mark_err_path(f: &AtomicBool) -> Result<(), &'static str> {
+            let _guard = McpSendInFlightGuard::try_acquire(f).ok_or("already_in_flight")?;
+            assert!(f.load(Ordering::Acquire));
+            let failing: Result<(), &'static str> = Err("bridge_failed");
+            failing?;
+            Ok(())
+        }
+        assert_eq!(question_mark_err_path(&flag), Err("bridge_failed"));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 解放後に再取得できること
+        let reacquired = McpSendInFlightGuard::try_acquire(&flag);
+        assert!(reacquired.is_some());
+        drop(reacquired);
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_muse_and_gemini_mcp_send_share_unified_pre_send_recovery_path() {
+        // Muse (18765) / Gemini (18766) 双方のプロバイダ定義を確認
+        assert_eq!(crate::provider::MUSE_PROVIDER.default_mcp_port, 18765);
+        assert_eq!(crate::provider::MUSE_PROVIDER.mcp_tool_prefix, "muse");
+        assert_eq!(crate::provider::GEMINI_PROVIDER.default_mcp_port, 18766);
+        assert_eq!(crate::provider::GEMINI_PROVIDER.mcp_tool_prefix, "gemini");
+
+        // handle_send_message_tool が共通の送信前リカバリと統一ブリッジ送信ヘルパーを経由し、
+        // 生の run_bridge_action(&session, "send_message", ...) 直叩きが残っていないことを検証 (Issue #93)
+        let src = include_str!("mcp_server.rs");
+        let fn_start = src
+            .find("async fn handle_send_message_tool(")
+            .expect("handle_send_message_tool must exist");
+        let fn_end = src[fn_start..]
+            .find("\nfn resolve_job_id_in_store_for_spec(")
+            .map(|offset| fn_start + offset)
+            .expect("end of handle_send_message_tool");
+        let send_fn_body = &src[fn_start..fn_end];
+
+        assert!(send_fn_body.contains("McpSendInFlightGuard::try_acquire(&MCP_SEND_IN_FLIGHT)"));
+        assert!(send_fn_body.contains("prepare_session_before_bridge_send(app, &session, \"mcp_send_message\")"));
+        assert!(send_fn_body.contains("send_message_via_bridge(app, &session, text, \"mcp_send_message\")"));
+        assert!(
+            !send_fn_body.contains("run_bridge_action(&session, \"send_message\""),
+            "handle_send_message_tool must not bypass send_message_via_bridge"
+        );
+
+        // prepare_session_before_bridge_send が check_health・レート制限消費・ベースライン取得より前にあること
+        let prep_pos = send_fn_body
+            .find("prepare_session_before_bridge_send(")
+            .unwrap();
+        let health_pos = send_fn_body.find("\"check_health\"").unwrap();
+        let rate_pos = send_fn_body.find("check_and_record_send").unwrap();
+        let meta_pos = send_fn_body.find("\"get_messages_meta\"").unwrap();
+        assert!(prep_pos < health_pos, "pre-send recovery must run before check_health");
+        assert!(prep_pos < rate_pos, "pre-send recovery must run before rate limit check");
+        assert!(prep_pos < meta_pos, "pre-send recovery must run before pre_meta baseline");
+    }
+
+    #[test]
+    fn test_evaluate_reply_completion_delivery_unconfirmed_and_stall_lifecycle() {
+        // 1. DOM で「配信が確認されていません」を検知 -> 経過秒数に関わらず即 DeliveryUnconfirmed
+        let mut job_unconfirmed = make_job(10, 10, 5);
+        let meta_unconfirmed = BridgeMessagesMeta {
+            total_count: 11,
+            assistant_count: 5,
+            user_count: 6,
+            last_user_index: 10,
+            last_assistant_index: 9,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "うん".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+            delivery_status: Some("unconfirmed".to_string()),
+            delivery_detail: Some("配信が確認されていません".to_string()),
+        };
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_unconfirmed, &meta_unconfirmed, "idle", 3),
+            CompletionEval::DeliveryUnconfirmed {
+                delivery_status: "unconfirmed".to_string(),
+                detail: Some("配信が確認されていません".to_string()),
+            }
+        );
+
+        let err_unconfirmed = format_delivery_unconfirmed_error(
+            "Muse",
+            "unconfirmed",
+            Some("配信が確認されていません"),
+        );
+        assert!(err_unconfirmed.starts_with(DELIVERY_UNCONFIRMED_ERROR_PREFIX));
+        assert!(!err_unconfirmed.contains("[NOT_SENT:"));
+        assert!(err_unconfirmed.contains("自動再送は行いません"));
+
+        // 2. 送信中 (sending) + idle 滞留 -> 17秒は Waiting、18秒で 1回だけ EarlyStallWarning、25秒は Waiting、60秒で SendStalledIdle
+        let mut job_stalled = make_job(10, 10, 5);
+        let meta_sending = BridgeMessagesMeta {
+            delivery_status: Some("sending".to_string()),
+            delivery_detail: Some("送信中".to_string()),
+            ..meta_unconfirmed.clone()
+        };
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 17),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 18),
+            CompletionEval::EarlyStallWarning {
+                elapsed_secs: 18,
+                delivery_status: "sending".to_string(),
+                detail: Some("送信中".to_string()),
+            }
+        );
+        // 早期警告は重複発火しない
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 25),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 60),
+            CompletionEval::SendStalledIdle {
+                elapsed_secs: 60,
+                delivery_status: "sending".to_string(),
+                detail: Some("送信中".to_string()),
+            }
+        );
+
+        let err_stalled =
+            format_send_stalled_idle_error("Gemini", 60, "ok", None);
+        assert!(err_stalled.starts_with(SEND_STALLED_IDLE_ERROR_PREFIX));
+        assert!(!err_stalled.contains("[NOT_SENT:"));
+        assert!(err_stalled.contains("自動再送は行いません"));
+
+        // 3. 一度でも生成中 (working) を観測した後の長考では SendStalledIdle を誤爆しない
+        let mut job_long_think = make_job(10, 10, 5);
+        let meta_ok_tail = BridgeMessagesMeta {
+            delivery_status: Some("ok".to_string()),
+            delivery_detail: None,
+            ..meta_unconfirmed.clone()
+        };
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_long_think, &meta_ok_tail, "working", 5),
+            CompletionEval::Waiting
+        );
+        assert!(job_long_think.observed_generating);
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_long_think, &meta_ok_tail, "idle", 75),
+            CompletionEval::Waiting
+        );
+
+        // 4. ベースライン突合: 送信前の古い末尾 user のまま変化なしなら滞留失敗を誤爆しない
+        let mut job_stale_user = make_job(11, 11, 5);
+        job_stale_user.baseline_user_count = 6;
+        job_stale_user.baseline_last_user_index = 10;
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stale_user, &meta_ok_tail, "idle", 70),
+            CompletionEval::Waiting
+        );
     }
 }

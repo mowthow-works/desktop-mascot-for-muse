@@ -111,8 +111,22 @@
     }, 100);
   }
 
+  function isAccountManagementHost() {
+    const h = (
+      (typeof window !== 'undefined' && window.location && window.location.hostname) ||
+      ''
+    ).toLowerCase();
+    return (
+      h === 'myaccount.google.com' ||
+      h === 'consent.google.com' ||
+      h === 'accounts.youtube.com'
+    );
+  }
+
   function installExternalLinkInterceptor() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    // Google アカウント管理・同意ページ上では DOM フック・操作系を一切差し込まない（遷移制御は Rust 側で担保）
+    if (isAccountManagementHost()) return;
     if (window.__MASCOT_EXTERNAL_LINK_HOOKED__) return;
     window.__MASCOT_EXTERNAL_LINK_HOOKED__ = true;
 
@@ -164,6 +178,13 @@
       const adapter = getAdapter();
       return adapter && typeof adapter.extractAvatarName === 'function'
         ? adapter.extractAvatarName()
+        : null;
+    },
+
+    extractChatTitle() {
+      const adapter = getAdapter();
+      return adapter && typeof adapter.extractChatTitle === 'function'
+        ? adapter.extractChatTitle()
         : null;
     },
 

@@ -13,7 +13,7 @@
       <div class="header-title-box">
         <div class="header-icon">⚙️</div>
         <div>
-          <h1>Desktop Mascot for Muse 設定</h1>
+          <h1 id="settings-header-title">Desktop Mascot for Muse 設定</h1>
           <p class="header-sub">マスコット動作タイマー・セリフ・動画プラグインの管理</p>
         </div>
       </div>
@@ -41,6 +41,41 @@
               <span class="badge-synced">Muse本体と自動同期</span>
             </div>
             <p class="form-hint">※アバター名は Muse 本体のセッションから自動取得・同期されるため、本設定画面では変更できません。</p>
+          </div>
+        </div>
+
+        <!-- 手動アバター名設定（Gemini 向け: syncs_avatar_name_from_session = false） -->
+        <div class="card" data-capability-not="syncs_avatar_name_from_session" style="display: none;">
+          <div class="card-header">
+            <h3>アバター情報</h3>
+          </div>
+          <div class="form-group">
+            <label for="input-avatar-name-manual">マスコット表示名（最大 24 文字）</label>
+            <input type="text" id="input-avatar-name-manual" maxlength="24" value="Gemini" placeholder="例: Gemini">
+            <p class="form-hint">※マスコットのネームプレートに表示する名前を自由に設定できます（空欄の場合は既定名）。</p>
+          </div>
+        </div>
+
+        <!-- デフォルト起動先 URL 設定（Gemini 専用 Gem 等: supports_custom_session_url = true） -->
+        <div class="card" data-capability="supports_custom_session_url" style="display: none;">
+          <div class="card-header">
+            <h3>🌐 セッション起動先 URL（通常チャット / 専用 Gem）</h3>
+          </div>
+          <p class="card-desc">
+            セッション画面を起動する際の初期 URL を指定できます。空欄の場合は通常の Gemini チャット（<code>https://gemini.google.com/app</code>）が開きます。専用 Gem（<code>https://gemini.google.com/gem/...</code>）を設定すると起動時から専用 Gem で作業できます。
+          </p>
+          <div class="form-group">
+            <label for="input-default-session-url">
+              デフォルト起動先 URL
+              <span class="unit">https://gemini.google.com/...</span>
+            </label>
+            <div class="mcp-token-row">
+              <input type="text" id="input-default-session-url" placeholder="https://gemini.google.com/app（空欄で既定）">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-fill-current-session-url">📍 今開いているページを登録</button>
+            </div>
+            <p class="form-hint" data-capability="supports_model_name_badge" style="display: none;">
+              ※モデル選択はセッション画面で手動切替してください。ネームプレートには現在の選択モデルを表示します（MCP からの自動モデル切替は行いません）。
+            </p>
           </div>
         </div>
 
@@ -222,7 +257,7 @@
             <div class="sound-toggle-row">
               <div class="sound-label-area">
                 <span class="sound-title">吹き出しの音声読み上げを有効にする</span>
-                <span class="form-hint">ひとりごと・タッチ反応・Muse返信を文単位で読み上げます（コード・URL・1000文字超は除外）</span>
+                <span class="form-hint" id="tts-reading-hint">ひとりごと・タッチ反応・Muse返信を文単位で読み上げます（コード・URL・1000文字超は除外）</span>
               </div>
               <label class="toggle-switch">
                 <input type="checkbox" id="toggle-tts-enabled">
@@ -502,7 +537,7 @@
           <div class="card-header">
             <h3>🔌 MCP サーバー連携</h3>
           </div>
-          <p class="card-desc">Antigravity などの外部 MCP クライアントから、ログイン済み Muse チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。アカウント安全のため、MCP 送信には共通レート上限（最小 10 秒間隔 / 最大 3 件/分 / 最大 30 件/時）が自動適用されます。</p>
+          <p class="card-desc" id="mcp-card-desc">Antigravity などの外部 MCP クライアントから、ログイン済み Muse チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。アカウント安全のため、MCP 送信には共通レート上限（最小 10 秒間隔 / 最大 3 件/分 / 最大 30 件/時）が自動適用されます。</p>
 
           <div class="sound-setting-group">
             <div class="sound-toggle-row">
@@ -529,7 +564,7 @@
                   <span class="unit">1024〜65535</span>
                 </label>
                 <input type="number" id="input-mcp-port" min="1024" max="65535" step="1" value="18765">
-                <p class="form-hint">既定は 18765 です。他アプリと競合する場合は変更してください。</p>
+                <p class="form-hint" id="mcp-port-hint">既定は 18765 です。他アプリと競合する場合は変更してください。</p>
               </div>
 
               <div class="form-group">
@@ -567,7 +602,7 @@
       <!-- タブ2: 放置アクション ＆ セリフ -->
       <section class="tab-pane" id="tab-quotes">
         <!-- Muse本体によるライブつぶやき生成（ウェイク方式） (Issue #37) -->
-        <div class="card">
+        <div class="card" data-capability="supports_live_quotes">
           <div class="card-header">
             <h3>✨ Muse本体によるライブつぶやき生成（ウェイク方式）</h3>
           </div>
@@ -757,9 +792,10 @@
         <div class="card">
           <div class="card-header">
             <h3>アバター動画フォルダ</h3>
+            <span class="folder-profile-badge" id="avatar-folders-profile-badge">Muse プロファイル</span>
           </div>
           <p class="card-desc">
-            マスコットにオリジナルの動画（<code>.mp4</code>）を設定する場合は、以下の各フォルダに配置してください。
+            マスコットにオリジナルの動画（<code>.mp4</code>）を設定する場合は、このプロファイル専用の以下フォルダに配置してください（他プロバイダとは独立して管理されます）。
           </p>
 
           <div class="folder-actions">
@@ -767,6 +803,7 @@
               <div class="folder-info">
                 <h4>基本アバター動画フォルダ</h4>
                 <p><code>idle.mp4</code>, <code>waking.mp4</code>, <code>working.mp4</code>, <code>making_something.mp4</code>, <code>milestone_level_up.mp4</code></p>
+                <p class="folder-path-text" id="avatars-dir-path" title="">読み込み中...</p>
               </div>
               <button class="btn btn-primary" id="btn-open-avatars-dir">📂 フォルダを開く</button>
             </div>
@@ -775,9 +812,17 @@
               <div class="folder-info">
                 <h4>プラグイン動画フォルダ</h4>
                 <p>放置時に気まぐれ再生する動画（<code>meal.mp4</code>, <code>makeup.mp4</code>, <code>smartphone.mp4</code>, <code>sleeping.mp4</code> 等）</p>
+                <p class="folder-path-text" id="plugin-dir-path" title="">読み込み中...</p>
               </div>
               <button class="btn btn-primary" id="btn-open-plugin-dir">📂 フォルダを開く</button>
             </div>
+          </div>
+
+          <div class="folder-fallback-notice" id="legacy-fallback-dir-notice" style="display: none;">
+            <strong>旧フォルダ互換参照中:</strong>
+            このプロファイルに未配置の動画がある場合、実行ファイル隣の旧フォルダ
+            <code id="legacy-fallback-dir-path"></code>
+            内の動画も読み取り専用でフォールバック再生されます。動画を完全に削除・差し替えたい場合は、両方のフォルダを確認してください。
           </div>
         </div>
 
@@ -846,7 +891,7 @@
             <h3>✂️ STEP 2：目・口パーツの作成＆切り出し（高精度・ブレゼロ方式）</h3>
           </div>
           <p class="card-desc">
-            STEP 1 の <code>close.png</code> をベースに、AI 等で作成した画像から「目だけ」「口だけ」の透過パーツを切り出して保存します。背景・髪・輪郭が完全一致し、TTS 読み上げ中に自然な口パクと 3 段階まばたきが同時に動きます。
+            STEP 1 の <code>close.png</code> をベースに、Nanobanana 3（Gemini の画像生成等）対応の専用プロンプトで作成した画像から「目だけ」「口だけ」の透過パーツを切り出して保存します（PNG / JPEG / WebP をそのまま読み込み、透過 PNG として自動保存）。背景・髪・輪郭が完全一致し、TTS 読み上げ中に自然な口パクと 3 段階まばたきが同時に動きます。
           </p>
 
           <div class="part-cutout-layout">

@@ -373,6 +373,11 @@ describe('main.js UI Logic & Regression Suite', () => {
 
     expect(invokeMock).not.toHaveBeenCalledWith('reload_session', expect.anything());
     expect(logs.some((l) => l.event === 'reload_skipped' && l.detail.includes('guard=session_visible'))).toBe(true);
+    // Issue #93: セッション表示中で自動リロードがスキップされても、Rust 側の保留リカバリフラグは立てておき
+    // 後続の背面/非表示時の入力バー・MCP 送信前で安全に回収できるようにする
+    expect(invokeMock).toHaveBeenCalledWith('mark_pending_post_resume_recovery', {
+      reason: 'frontend_heartbeat_sleep_resume',
+    });
 
     // ケース5: メインチャット入力欄 (#chat-input) に未送信の下書きがある場合
     eventListeners['session-visibility-changed']({ payload: false });
@@ -2319,5 +2324,642 @@ describe('main.js UI Logic & Regression Suite', () => {
     } finally {
       global.Audio = origAudio;
     }
+  });
+
+  it('Stage 3 (Issue #97): Gemini capability 時はモデル名3状態枠表示・ライブつぶやき完全無効・リモート動画非取得・client_id="gemini" クロスプロバイダ調停が動作すること', async () => {
+    const avatarContainer = document.getElementById('avatar-container');
+    const limitBadge = document.getElementById('avatar-limit-badge');
+    const avatarNameText = document.getElementById('avatar-name-text');
+    const calledCmds = [];
+    const ttsCalls = [];
+    const releasedLeases = [];
+    const playedAudios = [];
+
+    const origAudio = global.Audio;
+    global.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this._listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(ev, fn) {
+        this._listeners[ev] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    const triggerAvatarTouch = () => {
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    };
+
+    try {
+      let currentModelState = { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        calledCmds.push({ cmd, args });
+        if (cmd === 'get_provider_info') {
+          return {
+            id: 'gemini',
+            key: 'gemini',
+            display_name: 'Gemini',
+            default_avatar_name: 'Gemini',
+            default_mcp_port: 18766,
+            capabilities: {
+              supports_usage_limit: false,
+              supports_model_name_badge: true,
+              syncs_avatar_name_from_session: false,
+              supports_remote_avatar_video: false,
+              supports_custom_session_url: true,
+              supports_live_quotes: false,
+            },
+          };
+        }
+        if (cmd === 'get_avatar_state') {
+          return currentModelState;
+        }
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              idle_threshold_sec: 1,
+              action_interval_sec: 1,
+              live_quotes: { enabled: true, target_mode: 'main', min_interval_min: 1, daily_limit: 6 },
+              tts: {
+                enabled: true,
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['Gemini の独り言だよ'] },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          ttsCalls.push(args);
+          return 'data:audio/mpeg;base64,SUQz';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'lease-gemini-mono-1', preempted: false, fallback_play: false };
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          // 他プロバイダ (Muse) の reply 割り込みによるバージインを模擬
+          return { ok: true, preempted: true };
+        }
+        if (cmd === 'release_tts_playback_turn') {
+          releasedLeases.push(args.leaseId);
+          return true;
+        }
+        if (cmd === 'sync_mascot_bubble_direction') return true;
+        return {};
+      });
+
+      // window の DOMContentLoaded を再発火して Gemini プロバイダ情報で初期化し直す
+      calledCmds.length = 0;
+      window.dispatchEvent(new Event('DOMContentLoaded'));
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(100);
+
+      // 1) Issue #98: モデル名バッジ & 平常時は灰色枠 (limit-neutral: 状態表示なしの明示)
+      expect(limitBadge.textContent).toBe('Pro');
+      expect(avatarContainer.classList.contains('limit-neutral')).toBe(true);
+      expect(avatarContainer.classList.contains('limit-safe')).toBe(false);
+
+      // 1.5) 生成中は黄枠 (limit-warn)
+      currentModelState = { state: 'working', statusText: '回答を生成中...', session_state: 'generating', model_name: 'Pro' };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(avatarContainer.classList.contains('limit-warn')).toBe(true);
+      expect(avatarContainer.classList.contains('limit-neutral')).toBe(false);
+
+      // 2) 未ログイン時は「要ログイン」＋赤枠 (limit-danger)
+      currentModelState = { state: 'idle', statusText: '未ログイン', session_state: 'logged_out', model_name: null };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(limitBadge.textContent).toBe('要ログイン');
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+
+      // 2.5) Issue #98: manual_login 由来チャレンジでは要確認警告を重ねず「要ログイン」を維持し、
+      //      automation 由来チャレンジのみ赤枠＋「要確認」＋警告吹き出しを最優先表示する
+      document.body.classList.add('mode-mascot');
+      const mascotBubble = document.getElementById('mascot-bubble');
+      mascotBubble.classList.add('hidden');
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: true, origin: 'manual_login', kind: 'mfa', reason: '2段階認証' },
+      });
+      expect(limitBadge.textContent).toBe('要ログイン');
+      expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: true, origin: 'automation', kind: 'captcha', reason: 'CAPTCHA検知' },
+      });
+      expect(limitBadge.textContent).toBe('要確認');
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      expect(mascotBubble.classList.contains('hidden')).toBe(false);
+      // automation 停止中に通常状態同期が来ても赤枠・要確認を上書きしない
+      currentModelState = { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(limitBadge.textContent).toBe('要確認');
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      // 解除後は平常時（灰色枠）へ戻る
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: false, origin: '', kind: 'none', reason: '' },
+      });
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(limitBadge.textContent).toBe('Pro');
+      expect(avatarContainer.classList.contains('limit-neutral')).toBe(true);
+
+      // 2.8) Issue #102: Gemini 時の便利メッセージ（おまかせショートカット）＆UI文言に Muse 専用文言が混入しないこと
+      const shortcutChips = Array.from(document.querySelectorAll('#mascot-shortcut-chips .mascot-shortcut-chip'));
+      expect(shortcutChips.length).toBe(4);
+      const chipLabels = shortcutChips.map((el) => el.textContent);
+      expect(chipLabels).toEqual([
+        'ここまでの前提を整理して',
+        '会話を仕切り直して',
+        '便利な使い方を教えて',
+        'この会話をまとめて',
+      ]);
+      for (const chip of shortcutChips) {
+        expect(chip.title).not.toContain('Muse');
+        expect(chip.title).not.toContain('MEMORY.md');
+      }
+      // 「便利な使い方を教えて」押下で Gemini 向けプロンプトと手動送信注記が入ること
+      const inputField = document.getElementById('mascot-input-field');
+      const shortcutNote = document.getElementById('mascot-shortcut-note');
+      shortcutChips[2].click();
+      expect(inputField.value).toContain('Gemini の便利な使い方');
+      expect(inputField.value).not.toContain('Muse');
+      expect(shortcutNote.textContent).not.toContain('1ターン消費');
+      expect(inputField.placeholder).toContain('Gemini');
+      expect(inputField.placeholder).not.toContain('Muse');
+      expect(document.getElementById('chat-input').placeholder).toContain('Gemini');
+      expect(document.querySelector('.mascot-bubble-title').textContent).toBe('Gemini');
+
+      // 3) supports_live_quotes = false なので設定が enabled: true でも send_live_quotes_wake は一切呼ばれない
+      expect(calledCmds.some((c) => c.cmd === 'send_live_quotes_wake')).toBe(false);
+      // 4) supports_remote_avatar_video = false なので get_avatar_data_url は呼ばれない
+      expect(calledCmds.some((c) => c.cmd === 'get_avatar_data_url')).toBe(false);
+
+      // 5) 手動アバター名変更イベントと縮退運転通知イベントが反映されること
+      eventListeners['avatar-name-changed']({ payload: 'ジェミニちゃん' });
+      expect(avatarNameText.textContent).toBe('ジェミニちゃん');
+
+      eventListeners['startup-warning']({ payload: { kind: 'mcp_bind', message: 'ポート 18766 競合テスト' } });
+      expect(document.getElementById('mascot-bubble').classList.contains('hidden')).toBe(false);
+
+      // 6) client_id="gemini" で TTS 送信され、他プロバイダ reply バージインで即停止＋リース解放されること
+      ttsCalls.length = 0;
+      playedAudios.length = 0;
+      triggerAvatarTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(ttsCalls.length).toBeGreaterThanOrEqual(1);
+      expect(ttsCalls[ttsCalls.length - 1].clientId).toBe('gemini');
+      expect(ttsCalls[ttsCalls.length - 1].priority).toBe('monologue');
+      expect(playedAudios.length).toBeGreaterThanOrEqual(1);
+      const latestAudio = playedAudios[playedAudios.length - 1];
+      expect(latestAudio.paused).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(latestAudio.paused).toBe(true);
+      expect(releasedLeases).toContain('lease-gemini-mono-1');
+    } finally {
+      global.Audio = origAudio;
+    }
+  });
+});
+
+describe('Issue #106: 新規チャット1発目返信の吹き出し表示＆Muse起動時過去ログ非誤爆', () => {
+  let registeredDomListeners = [];
+  let origWindowAddEventListener;
+
+  function bootFreshMascot(getMessagesImpl) {
+    vi.useFakeTimers();
+    registeredDomListeners = [];
+    origWindowAddEventListener = window.addEventListener.bind(window);
+    window.addEventListener = (type, fn, opts) => {
+      registeredDomListeners.push({ type, fn, opts });
+      return origWindowAddEventListener(type, fn, opts);
+    };
+
+    const invokeMock = vi.fn(async (cmd) => {
+      if (cmd === 'get_provider_info') {
+        return {
+          id: 'gemini',
+          key: 'gemini',
+          display_name: 'Gemini',
+          default_avatar_name: 'ハッピー',
+          capabilities: {
+            supports_usage_limit: false,
+            supports_model_name_badge: true,
+            syncs_avatar_name_from_session: false,
+            supports_remote_avatar_video: false,
+            supports_custom_session_url: true,
+            supports_live_quotes: false,
+          },
+        };
+      }
+      if (cmd === 'get_gadget_config') {
+        return { size_mode: 'mascot', mascot_scale: 'standard', message_limit: 5, avatar_name: 'ハッピー' };
+      }
+      if (cmd === 'get_session_status') return { exists: true, visible: false };
+      if (cmd === 'get_plugin_configs') {
+        return { setting: { sound_enabled: false, stt: { enabled: false }, tts: { enabled: false } }, quotes: {} };
+      }
+      if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [] };
+      if (cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+      if (cmd === 'get_chat_messages') return getMessagesImpl();
+      if (cmd === 'get_avatar_state') return { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+      if (cmd === 'get_usage_limit') return { plan_name: 'Pro', model_name: 'Pro', session_state: 'ready', used_percent: null, remaining_percent: null, reset_text: '' };
+      if (cmd === 'check_bridge_health') return { r1_avatar: { ok: false }, r2_messages: { ok: true }, r3_input: { ok: true }, r5_limit: { ok: true } };
+      if (cmd === 'send_chat_message') return { success: true };
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      return {};
+    });
+
+    window.__TAURI__ = {
+      core: { invoke: invokeMock },
+      event: { listen: vi.fn(() => Promise.resolve(() => {})) },
+    };
+    window.HTMLMediaElement.prototype.play = vi.fn(() => Promise.resolve());
+    window.URL.createObjectURL = vi.fn(() => 'blob:mock-video-url');
+    window.focus = vi.fn();
+
+    const bodyMatch = indexHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    document.body.className = 'mode-mascot';
+    document.body.innerHTML = bodyMatch ? bodyMatch[1].replace(/<script[\s\S]*?<\/script>/gi, '') : '';
+
+    new Function(sttAudioJs)();
+    new Function(mainJs)();
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+    return { invokeMock };
+  }
+
+  afterEach(() => {
+    for (const { type, fn, opts } of registeredDomListeners) {
+      window.removeEventListener(type, fn, opts);
+    }
+    if (origWindowAddEventListener) {
+      window.addEventListener = origWindowAddEventListener;
+    }
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it('シグナル1: 新規チャット（履歴0件）からクイック入力送信後、1発目の返信が吹き出しに表示され未読バッジも増えること', async () => {
+    let messages = [];
+    bootFreshMascot(() => messages);
+
+    // 起動直後（まだ初回ポーリング完了前）でも送信で履歴ゼロ確定
+    await vi.advanceTimersByTimeAsync(100);
+    const inputField = document.getElementById('mascot-input-field');
+    const bubble = document.getElementById('mascot-bubble');
+    const unread = document.getElementById('unread-badge');
+
+    inputField.value = 'ここまでの前提を整理して';
+    inputField.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.advanceTimersByTimeAsync(200);
+
+    // Gemini から1発目の返信が到着
+    messages = [
+      { role: 'user', text: 'ここまでの前提を整理して' },
+      { role: 'assistant', text: 'この会話はまだ始まったばかりです。' },
+    ];
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+
+    // 確定待機 (2.0s) で未読バッジも加算されること
+    await vi.advanceTimersByTimeAsync(2200);
+    expect(unread.textContent).toBe('1');
+  });
+
+  it('シグナル2: MCP/直接送信で user のみ観測された後、1発目の assistant 返信が吹き出しに表示されること', async () => {
+    let messages = [];
+    bootFreshMascot(() => messages);
+
+    // 初回 syncAllSequential -> loadChatMessages は 1800ms 後に実行される
+    messages = [{ role: 'user', text: 'MCPからの最初の質問' }];
+    await vi.advanceTimersByTimeAsync(2000);
+
+    const bubble = document.getElementById('mascot-bubble');
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // 次の 3s ポーリングで1発目の返信が到着
+    messages = [
+      { role: 'user', text: 'MCPからの最初の質問' },
+      { role: 'assistant', text: 'MCP 1発目の返信です！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+  });
+
+  it('高速返信レース対策: 空チャット連続2回観測後に user+assistant が同時到着しても1発目の吹き出しが表示されること', async () => {
+    let messages = [];
+    bootFreshMascot(() => messages);
+
+    // 1回目 (1500ms) + 2回目 (3000ms) の2回連続で空配列 [] を観測 -> 履歴ゼロ確定
+    await vi.advanceTimersByTimeAsync(4600);
+    const bubble = document.getElementById('mascot-bubble');
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // ポーリング間隔内に user + assistant が同時に揃う高速返信
+    messages = [
+      { role: 'user', text: '高速質問' },
+      { role: 'assistant', text: '即答しました！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+  });
+
+  it('Muse 起動時保護: 起動直後に一瞬だけ空配列 [] が1回返り直後に過去ログが現れても吹き出しが誤爆しないこと', async () => {
+    let pollCount = 0;
+    bootFreshMascot(() => {
+      pollCount += 1;
+      if (pollCount === 1) return [];
+      return [{ role: 'assistant', text: '昨日までの過去ログです' }];
+    });
+
+    // 1回目 (1500ms): [] のみ（まだ1回なので確定しない）
+    // 2回目 (3000ms): 過去ログが出現 -> lastSeenAssistantText へ記録のみで吹き出しは出さない
+    await vi.advanceTimersByTimeAsync(4600);
+    const bubble = document.getElementById('mascot-bubble');
+    const unread = document.getElementById('unread-badge');
+    expect(pollCount).toBeGreaterThanOrEqual(2);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+    expect(unread.textContent).toBe('');
+  });
+});
+
+describe('Issue #94: マスコット状態でのチャット名表示（吹き出しヘッダー＋入力バー上部）', () => {
+  let registeredDomListeners = [];
+  let origWindowAddEventListener;
+
+  function bootMascotForChatTitle({ initialChatTitle = 'メインチャット' } = {}) {
+    vi.useFakeTimers();
+    registeredDomListeners = [];
+    origWindowAddEventListener = window.addEventListener.bind(window);
+    window.addEventListener = (type, fn, opts) => {
+      registeredDomListeners.push({ type, fn, opts });
+      return origWindowAddEventListener(type, fn, opts);
+    };
+
+    const eventListeners = {};
+    const state = {
+      chatTitle: initialChatTitle,
+      messages: [{ role: 'assistant', text: '初期メッセージ' }],
+      sessionVisible: false,
+    };
+
+    const invokeMock = vi.fn(async (cmd) => {
+      if (cmd === 'get_provider_info') {
+        return {
+          id: 'muse',
+          key: 'muse',
+          display_name: 'Muse',
+          default_avatar_name: 'ラッキー',
+          capabilities: {
+            supports_usage_limit: true,
+            supports_model_name_badge: false,
+            syncs_avatar_name_from_session: true,
+            supports_remote_avatar_video: true,
+            supports_custom_session_url: false,
+            supports_live_quotes: true,
+          },
+        };
+      }
+      if (cmd === 'get_gadget_config') {
+        return { size_mode: 'mascot', mascot_scale: 'standard', message_limit: 5, avatar_name: 'ラッキー' };
+      }
+      if (cmd === 'get_session_status') {
+        return { exists: true, visible: state.sessionVisible, url: 'https://muse.ai/?__pwa=1' };
+      }
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: { sound_enabled: false, stt: { enabled: false }, tts: { enabled: false } },
+          quotes: { touch_reactions: ['はーい！'] },
+        };
+      }
+      if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [] };
+      if (cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+      if (cmd === 'get_chat_messages') return state.messages;
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', statusText: 'リンク済み', chat_title: state.chatTitle };
+      }
+      if (cmd === 'get_usage_limit') {
+        return { plan_name: 'Pro', used_percent: 20, remaining_percent: 80, reset_text: '' };
+      }
+      if (cmd === 'check_bridge_health') {
+        return {
+          avatar_name: 'ラッキー',
+          avatar_state: 'idle',
+          chat_title: state.chatTitle,
+          r1_avatar: { ok: true },
+          r2_messages: { ok: true },
+          r3_input: { ok: true },
+          r5_limit: { ok: true },
+        };
+      }
+      if (cmd === 'sync_mascot_bubble_direction') return true;
+      return {};
+    });
+
+    window.__TAURI__ = {
+      core: { invoke: invokeMock },
+      event: {
+        listen: vi.fn((name, cb) => {
+          eventListeners[name] = cb;
+          return Promise.resolve(() => {});
+        }),
+      },
+    };
+    window.HTMLMediaElement.prototype.play = vi.fn(() => Promise.resolve());
+    window.URL.createObjectURL = vi.fn(() => 'blob:mock-video-url');
+    window.focus = vi.fn();
+
+    const bodyMatch = indexHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    document.body.className = 'mode-mascot';
+    document.body.innerHTML = bodyMatch ? bodyMatch[1].replace(/<script[\s\S]*?<\/script>/gi, '') : '';
+
+    new Function(sttAudioJs)();
+    new Function(mainJs)();
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+    return { invokeMock, eventListeners, state };
+  }
+
+  afterEach(() => {
+    for (const { type, fn, opts } of registeredDomListeners) {
+      window.removeEventListener(type, fn, opts);
+    }
+    if (origWindowAddEventListener) {
+      window.addEventListener = origWindowAddEventListener;
+    }
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it('吹き出しは表示開始時スナップショットを保持し、入力バーはチャット切替にリアルタイム追随すること', async () => {
+    const { state } = bootMascotForChatTitle({ initialChatTitle: 'メインチャット' });
+
+    // 初回ベースライン同期
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleTitle = bubble.querySelector('.mascot-bubble-title');
+    const bubbleChatName = document.getElementById('mascot-bubble-chat-name');
+    const inputHeader = document.getElementById('mascot-input-chat-header');
+    const inputChatName = document.getElementById('mascot-input-chat-name');
+
+    // 1. 新着メッセージ受信 -> 吹き出しヘッダーに「メインチャット」、既存タイトルは「Muse」のまま
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'assistant', text: 'メインチャットからの返信です' },
+    ];
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleTitle.textContent).toBe('Muse');
+    expect(bubbleChatName.classList.contains('hidden')).toBe(false);
+    expect(bubbleChatName.textContent).toBe('メインチャット');
+    expect(bubbleChatName.title).toBe('メインチャット');
+
+    // 2. 吹き出し表示中にチャットがサイドチャットへ切り替わっても、表示中吹き出しのスナップショットは上書きされない
+    state.chatTitle = '撮影用 デモ の サイドチャット';
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(bubbleChatName.textContent).toBe('メインチャット');
+
+    // 3. クイック入力バーを開くと、切り替え後の最新チャット名が表示される
+    document.getElementById('btn-mascot-quick-input').click();
+    expect(inputHeader.classList.contains('hidden')).toBe(false);
+    expect(inputChatName.textContent).toBe('撮影用 デモ の サイドチャット');
+    expect(inputChatName.title).toBe('撮影用 デモ の サイドチャット');
+
+    // 4. 入力バーを開いたまま別チャットへ切り替えるとライブ追随する
+    state.chatTitle = 'リリース準備スレッド';
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(inputChatName.textContent).toBe('リリース準備スレッド');
+
+    // 5. chat_title が null（取得不可）になったら非表示にフォールバックする
+    state.chatTitle = null;
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(inputHeader.classList.contains('hidden')).toBe(true);
+    expect(inputChatName.textContent).toBe('');
+  });
+
+  it('ひとりごと吹き出し・セッション画面表示中はチャット名を非表示にし、セッションから戻ると即時同期すること', async () => {
+    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
+      initialChatTitle: '撮影用 デモ の サイドチャット',
+    });
+
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const avatarContainer = document.getElementById('avatar-container');
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleChatName = document.getElementById('mascot-bubble-chat-name');
+    const inputHeader = document.getElementById('mascot-input-chat-header');
+
+    // 1. ひとりごと（quote）ではチャット名を非表示
+    avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubble.classList.contains('is-quote')).toBe(true);
+    expect(bubbleChatName.classList.contains('hidden')).toBe(true);
+
+    // 2. セッション画面表示中 (session-visibility-changed: true) は入力バー上のチャット名も非表示
+    document.getElementById('btn-mascot-quick-input').click();
+    expect(inputHeader.classList.contains('hidden')).toBe(false);
+    state.sessionVisible = true;
+    eventListeners['session-visibility-changed']?.({ payload: true });
+    expect(inputHeader.classList.contains('hidden')).toBe(true);
+
+    // 3. セッション画面でチャットを切り替えてマスコットモードに戻ると即時同期される
+    state.sessionVisible = false;
+    state.chatTitle = '切り替え後の新サイドチャット';
+    invokeMock.mockClear();
+    eventListeners['session-visibility-changed']?.({ payload: false });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
+    expect(document.getElementById('mascot-input-chat-name').textContent).toBe('切り替え後の新サイドチャット');
+  });
+
+  it('Issue #113: MCP delivery-stall-notice 受信とクイック入力送信後の滞留警告・配信未確認検知・遅延返信表示が正しく動作すること', async () => {
+    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
+      initialChatTitle: 'メインチャット',
+    });
+
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleText = document.getElementById('mascot-bubble-text');
+
+    // 1. MCP 側からの delivery-stall-notice イベントを受信すると吹き出しに警告が出る
+    expect(typeof eventListeners['delivery-stall-notice']).toBe('function');
+    eventListeners['delivery-stall-notice']({
+      payload: {
+        severity: 'warning',
+        code: 'DELIVERY_STALL_WARNING',
+        message: '送信中のまま止まっています（セッション画面をクリックすると進む場合があります）。',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('送信中のまま止まっています');
+
+    // 2. クイック入力バー送信後、18秒間 sending + idle が続くと早期警告、unconfirmed 検知で即失敗警告が出る
+    let deliverySnapshot = {
+      total_count: 2,
+      assistant_count: 1,
+      user_count: 1,
+      last_user_index: 1,
+      last_assistant_index: 0,
+      delivery_status: 'sending',
+      delivery_detail: '送信中',
+      session_focused: false,
+    };
+
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_delivery_status') return deliverySnapshot;
+      if (cmd === 'send_chat_message') return { success: true, verified: true };
+      return origImpl(cmd, args);
+    });
+
+    document.getElementById('btn-mascot-quick-input').click();
+    const field = document.getElementById('mascot-input-field');
+    field.value = '長文テスト送信';
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(invokeMock).toHaveBeenCalledWith('send_chat_message', { text: '長文テスト送信' });
+
+    // 20秒経過（5秒間隔の4回目）で早期警告が吹き出しに表示される
+    await vi.advanceTimersByTimeAsync(20500);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('セッション画面をクリック');
+
+    // 配信未確認へ遷移すると即失敗通知が出る
+    deliverySnapshot = {
+      ...deliverySnapshot,
+      delivery_status: 'unconfirmed',
+      delivery_detail: '配信が確認されていません',
+    };
+    await vi.advanceTimersByTimeAsync(5200);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(bubbleText.textContent).toContain('配信が確認できませんでした');
+
+    // 3. その後遅れて新着返信が到着した場合は、通常どおり新着吹き出しとして表示される
+    state.messages = [
+      ...state.messages,
+      { role: 'user', text: '長文テスト送信' },
+      { role: 'assistant', text: '遅れて届いた正常返信だよ！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(bubbleText.textContent).toContain('遅れて届いた正常返信だよ！');
   });
 });

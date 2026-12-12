@@ -13,6 +13,7 @@
   --color-safe: #10b981;
   --color-warn: #f59e0b;
   --color-danger: #ef4444;
+  --color-neutral: #94a3b8;
 
   --card-bg: rgba(24, 32, 47, 0.65);
   --bubble-assistant: rgba(30, 41, 59, 0.85);
@@ -449,6 +450,10 @@ body {
 
 .progress-bar.danger {
   background: linear-gradient(90deg, #ef4444, #f87171);
+}
+
+.progress-bar.neutral {
+  background: linear-gradient(90deg, #64748b, #94a3b8);
 }
 
 .limit-footer {
@@ -966,6 +971,15 @@ body.mode-mascot .avatar-wrapper.limit-danger.is-hovered {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65), 0 0 24px rgba(239, 68, 68, 0.85);
 }
 
+/* Gemini 平常時（状態表示なしの明示: Issue #98） */
+body.mode-mascot .avatar-wrapper.limit-neutral {
+  border-color: rgba(148, 163, 184, 0.78);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 12px rgba(148, 163, 184, 0.25);
+}
+body.mode-mascot .avatar-wrapper.limit-neutral.is-hovered {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65), 0 0 18px rgba(148, 163, 184, 0.45);
+}
+
 body.mode-mascot .avatar-wrapper.is-hovered {
   transform: scale(1.05);
 }
@@ -1110,6 +1124,11 @@ body.mode-mascot .avatar-name.refreshing {
 .avatar-limit-badge.limit-danger {
   color: var(--color-danger);
   background: rgba(239, 68, 68, 0.22);
+}
+
+.avatar-limit-badge.limit-neutral {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.16);
 }
 
 /* アップデート通知バッジ (Issue #70: 通常・マスコット両モード共通表示) */
@@ -1294,13 +1313,36 @@ body.mode-mascot .hero-card.bubble-on-left .mascot-bubble.is-update .mascot-bubb
 }
 
 .mascot-bubble-title {
+  flex-shrink: 0;
   font-size: var(--mascot-bubble-title, 10.5px);
   font-weight: 700;
   color: var(--color-accent);
   letter-spacing: 0.6px;
 }
 
+/* マスコット吹き出しヘッダー: 現在の会話チャット名 (Issue #94) */
+.mascot-bubble-chat-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 6px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: calc(var(--mascot-bubble-title, 10.5px) * 0.92);
+  font-weight: 500;
+  color: rgba(148, 163, 184, 0.92);
+  letter-spacing: 0.15px;
+  text-align: left;
+  user-select: none;
+}
+
+.mascot-bubble-chat-name.hidden {
+  display: none !important;
+}
+
 .mascot-tts-status {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1436,6 +1478,7 @@ body.mode-mascot .hero-card.bubble-on-left .mascot-bubble.is-update .mascot-bubb
 }
 
 .mascot-bubble-close {
+  flex-shrink: 0;
   background: transparent;
   border: none;
   color: var(--text-muted);
@@ -1579,6 +1622,34 @@ body:not(.mode-mascot) .mascot-quick-input-btn {
 
 .mascot-input-bar.hidden {
   display: none !important;
+}
+
+/* 入力バー上部: 送信先チャット名の控えめラベル (Issue #94) */
+.mascot-input-chat-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  user-select: none;
+}
+
+.mascot-input-chat-header.hidden {
+  display: none !important;
+}
+
+.mascot-input-chat-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(var(--mascot-bubble-title, 10.5px) * 0.92);
+  font-weight: 500;
+  color: rgba(148, 163, 184, 0.92);
+  letter-spacing: 0.15px;
+  text-align: left;
 }
 
 .mascot-input-row {

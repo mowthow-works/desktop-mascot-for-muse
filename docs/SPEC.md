@@ -71,14 +71,15 @@ Desktop Mascot for Muse は、パーソナル AI エージェント Muse（`http
 
 ### 3.3 ファイル配置
 
-| 対象 | 開発時 | 配布版（通常） | 配布版（ポータブル） |
+| 対象 | Muse（通常） | Gemini（通常） | ポータブル |
 | :--- | :--- | :--- | :--- |
-| アバター動画・設定・セリフ | `src-tauri/assets/avatars/` | `%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\`（永続領域） | `.exe` と同じフォルダの `avatars/` |
-| セッション Cookie | — | アプリ専用ローカルフォルダ `webview2_session` | 同左 |
-| ライブプール | `avatars/plugin/live_quotes.json` | `%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\plugin\live_quotes.json` | `avatars/plugin/live_quotes.json` |
+| アバター動画・設定・セリフ | `%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\`（永続領域） | `%LOCALAPPDATA%\works.mowthow.gemini.gadgets\avatars\`（永続領域） | `.exe` 配下の `avatars/`（旧 Muse 互換）または `data/<provider>/avatars/` |
+| セッション Cookie | プロファイル専用 `webview2_session` | プロファイル専用 `webview2_session` | 同左 |
+| ライブプール | `%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\plugin\live_quotes.json` | （未使用） | `avatars/plugin/live_quotes.json` |
 
-- インストーラ（NSIS）によるアップデート時（旧バージョンアンインストール処理）にユーザー設定や動画ファイルが全消失するのを防ぐため、通常モードの書き込み・読み込み最優先先は OS の永続ユーザーデータ領域（`%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\`）となります。
-- 実行ファイルと同階層に `portable`（ファイルまたはフォルダ）が存在する場合のみ、ポータブルモードとしてローカルの `avatars/` フォルダを最優先で使用します。
+- インストーラ（NSIS）によるアップデート時（旧バージョンアンインストール処理）のファイル消失と、プロバイダ間の動画・設定混入（Issue #115）を防ぐため、アバター動画・プラグイン動画・設定の探索および書き込み先はプロバイダ別の永続ユーザーデータ領域へ完全分離されている。
+- **既存 Muse ユーザー互換**：Muse プロファイルに限り、自プロファイルに未配置の動画がある場合のみ `.exe` 同階層の旧 `avatars/` を読み取り専用でフォールバック参照する（Gemini 等の他プロバイダは旧共通フォルダ・リソース領域・`src-tauri/assets/avatars/` を一切参照せず、動画未配置時は静止画アバター表示へフォールバックする）。設定画面の「フォルダ・データ管理」タブではプロファイル名と実パスを表示し、旧フォルダ内に動画が残っている場合のみ互換参照中の注記を表示する。
+- 実行ファイルと同階層に `portable`（ファイルまたはフォルダ）が存在する場合は、ポータブルモードとしてローカルのデータディレクトリを使用する。
 - 配布パッケージに初期同梱されるのは `setting.json` と `quotes.json` のみで、アバター動画（`.mp4`）は含めません（著作権と汎用性への配慮）。ユーザーデータ領域に設定ファイルが存在しない場合、初回起動時に初期テンプレートが自動シード配置されます。
 - `setting.json` と `quotes.json` はアプリ起動中でも保存から 3 秒以内に自動反映されます（ホットリロード）。
 
