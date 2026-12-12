@@ -604,6 +604,193 @@ const museAdapter = {
   },
 
   /**
+   * 現在開いているチャット名（サイドチャット名またはメインチャット）を抽出する (Issue #94)
+   * - document.title は Title Bridge 通信で上書きされるため DOM から抽出する
+   * - メインチャット表示中（入力欄あり・サイドチャット見出し無し・ルート経路）は「メインチャット」を返す
+   * - 未ログイン・読み込み中・取得不能時は null を返し、UI 側で非表示として区別できるようにする
+   */
+  extractChatTitle() {
+    try {
+      const hostname = ((typeof window !== 'undefined' && window.location && window.location.hostname) || '').toLowerCase();
+      if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1' && !isDomainOrSub(hostname, 'muse.ai')) {
+        return null;
+      }
+      const pathname = ((typeof window !== 'undefined' && window.location && window.location.pathname) || '').trim();
+      if (/^\/settings(?:\/|$)/i.test(pathname)) {
+        return null;
+      }
+
+      const { el: inputEl } = queryFirst(SELECTORS.chatInput);
+      const { list: msgItems } = queryAllFirst(SELECTORS.messageItems);
+      if (!inputEl && msgItems.length === 0) {
+        return null;
+      }
+
+      const avatarName = (this.extractAvatarName() || '').trim().toLowerCase();
+      const GENERIC_LABELS = new Set([
+        'muse', 'muse ai', 'muse ai - session', 'チャット', 'chat',
+        '設定', 'settings', '戻る', 'back', '閉じる', 'close',
+        '新しいチャット', 'new chat', 'リンク済み', 'オンライン', '待機中',
+        'タスク', '検索', 'search', '今日', '昨日', 'メッセージ', '送信', 'send'
+      ]);
+      const STATUS_EXCLUDE_REGEX = /動作中|リンク済み|考え中|思考中|作業中|実行中|作成中|生成中|構築中|描画中|検索中|調査中|確認中|返信中|オンライン|待機中|オフライン|準備完了|接続中|接続済み|日時指定済みタスク/i;
+
+      const extractCleanText = (el) => {
+        if (!el) return '';
+        // サイドバー項目内の明示的タイトル要素（.truncate 等）があれば優先し、兄弟の曜日・日時ラベル混入を防ぐ
+        const primaryTitleEl = el.querySelector(
+          '[class*="truncate" i]:not(time), [data-testid*="title" i]:not(time)'
+        );
+        const target = (primaryTitleEl && isElementVisible(primaryTitleEl)) ? primaryTitleEl : el;
+
+        const isSkippedNode = (node) => {
+          let curr = node;
+          while (curr && curr !== target) {
+            if (curr.nodeType === 1) {
+              const tag = (curr.tagName || '').toUpperCase();
+              if (tag === 'SVG' || tag === 'I' || tag === 'TIME' || tag === 'SCRIPT' || tag === 'STYLE') {
+                return true;
+              }
+              if (curr.hidden || curr.getAttribute('aria-hidden') === 'true') return true;
+              if (curr.getAttribute('role') === 'tooltip') return true;
+              if (curr.classList && (curr.classList.contains('sr-only') || curr.classList.contains('cdk-visually-hidden'))) {
+                return true;
+              }
+              if (!isElementVisible(curr)) return true;
+            }
+            curr = curr.parentElement;
+          }
+          return false;
+        };
+
+        const chunks = [];
+        const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+        let textNode;
+        while ((textNode = walker.nextNode())) {
+          if (isSkippedNode(textNode.parentElement)) continue;
+          const part = (textNode.nodeValue || '').replace(/\s+/g, ' ').trim();
+          if (part) chunks.push(part);
+        }
+        // 複数の独立ノードがある場合、末尾の日付・曜日・時刻ラベル（例: 「土」「昨日」「5:52」）を除外
+        while (chunks.length > 1) {
+          const tail = chunks[chunks.length - 1];
+          if (/^(?:[日月火水木金土](?:曜(?:日)?)?|今日|昨日|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|\d+月\d+日|\d+[分時間日週]+前?)$/.test(tail)) {
+            chunks.pop();
+          } else {
+            break;
+          }
+        }
+        return chunks.join(' ').replace(/\s+/g, ' ').trim();
+      };
+
+      const isInvalidCandidate = (el, text) => {
+        if (!text || text.length < 1 || text.length > 100) return true;
+        if (text.startsWith('__MASCOT_') || text.startsWith('__MUSE_')) return true;
+        const lower = text.toLowerCase();
+        if (GENERIC_LABELS.has(lower)) return true;
+        if (avatarName && lower === avatarName) return true;
+        if (STATUS_EXCLUDE_REGEX.test(text)) return true;
+        if (el) {
+          if (!isElementVisible(el)) return true;
+          if (isInsideChatContent(el)) return true;
+          if (el.closest('[role="dialog"], [aria-modal="true"], [role="menu"], [role="listbox"]')) return true;
+          // 右サイドバーのアバター領域・タスク欄は除外
+          const avatarSide = el.closest('[class*="avatar" i], aside');
+          if (avatarSide && avatarSide.querySelector('video')) return true;
+        }
+        return false;
+      };
+
+      const isInTopHeaderBand = (el) => {
+        if (!el || typeof el.getBoundingClientRect !== 'function' || !document.body || typeof document.body.getBoundingClientRect !== 'function') {
+          return true;
+        }
+        const bodyRect = document.body.getBoundingClientRect();
+        if (bodyRect.width <= 0 && bodyRect.height <= 0) return true; // jsdom
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        return rect.top >= -4 && rect.top <= 96;
+      };
+
+      // 1. 明示的チャット/スレッドタイトル属性・ヘッダー見出し
+      const explicitSelectors = [
+        '[data-testid*="chat-title" i]',
+        '[data-testid*="thread-title" i]',
+        '[data-testid*="conversation-title" i]',
+        'header h1',
+        'header h2',
+        'header [role="heading"]',
+        'main header button',
+        '[role="banner"] h1',
+        '[role="banner"] h2',
+      ];
+      for (const sel of explicitSelectors) {
+        let nodes = [];
+        try { nodes = Array.from(document.querySelectorAll(sel)); } catch (_) {}
+        for (const el of nodes) {
+          if (!isInTopHeaderBand(el)) continue;
+          const text = extractCleanText(el);
+          if (!isInvalidCandidate(el, text)) return text;
+        }
+      }
+
+      // 2. サイドチャット画面: 左上「戻る (←)」ボタンと同じヘッダー行にあるタイトルピル（docs/screenshot_session.png 実測構造）
+      const backButtonSelectors = [
+        'button[aria-label*="戻る"]',
+        'button[aria-label*="back" i]',
+        'a[aria-label*="戻る"]',
+        'a[aria-label*="back" i]',
+        'button[title*="戻る"]',
+        'button[title*="back" i]',
+      ];
+      for (const sel of backButtonSelectors) {
+        let backBtns = [];
+        try { backBtns = Array.from(document.querySelectorAll(sel)); } catch (_) {}
+        for (const backBtn of backBtns) {
+          if (!isElementVisible(backBtn) || backBtn.closest('[role="dialog"], [aria-modal="true"]')) continue;
+          if (!isInTopHeaderBand(backBtn)) continue;
+          let container = backBtn.parentElement;
+          for (let depth = 0; depth < 3 && container && container !== document.body; depth++) {
+            if (container.querySelector('.prose, [class*="group/msg"], textarea')) break;
+            const candidates = Array.from(container.querySelectorAll('button, h1, h2, h3, [role="heading"], span, div')).filter(
+              el => el !== backBtn && !backBtn.contains(el) && !el.contains(backBtn)
+            );
+            for (const cand of candidates) {
+              if (cand.tagName === 'DIV' && cand.querySelector('button, h1, h2, h3, [role="heading"]')) continue;
+              const text = extractCleanText(cand);
+              if (!isInvalidCandidate(cand, text)) return text;
+            }
+            container = container.parentElement;
+          }
+        }
+      }
+
+      // 3. 非ルート URL（/thread/..., /chat/..., /c/...）時はアクティブナビ項目（aria-current="page" / 一致 href）を参照
+      const normPath = pathname.replace(/\/+$/, '');
+      const isMainRootRoute = normPath === '' || normPath === '/' || /^\/chat$/i.test(normPath);
+      if (!isMainRootRoute) {
+        const navCandidates = Array.from(
+          document.querySelectorAll('a[aria-current="page"], [aria-current="page"], nav a[href], aside a[href]')
+        );
+        for (const el of navCandidates) {
+          const isCurrent = el.getAttribute('aria-current') === 'page';
+          const href = el.getAttribute('href') || '';
+          if (!isCurrent && (!href || !href.includes(normPath))) continue;
+          const text = extractCleanText(el);
+          if (!isInvalidCandidate(el, text)) return text;
+        }
+        // 非ルートスレッドなのにタイトルが取れない場合は誤って「メインチャット」と出さず null を返す
+        return null;
+      }
+
+      // 4. メインチャット画面（ルート経路 + チャットUI存在 + サイドチャット見出し無し）
+      return 'メインチャット';
+    } catch (_) {
+      return null;
+    }
+  },
+
+  /**
    * アバター状態（State）のリアルタイム判定 (Issue #10)
    * Muse本体のアバターコンポーネントのステータスおよび再生中の動画Blobサイズから直接一致させる
    */
@@ -757,8 +944,10 @@ const museAdapter = {
         }
       }
 
+      const chatTitle = this.extractChatTitle();
+
       if (fiberState) {
-        return { state: fiberState, statusText, source: 'fiber' };
+        return { state: fiberState, statusText, chat_title: chatTitle, source: 'fiber' };
       }
 
       // 3. ステータステキストが明確に「リンク済み」等の待機状態であれば idle、稼働中テキストであれば対応状態を判定
@@ -829,6 +1018,7 @@ const museAdapter = {
               state: textMappedState,
               blobSize: cached.size,
               statusText,
+              chat_title: chatTitle,
               source: 'xpath_status_override'
             };
           }
@@ -836,18 +1026,19 @@ const museAdapter = {
             state: cached.state,
             blobSize: cached.size,
             statusText,
+            chat_title: chatTitle,
             source: 'blob_size'
           };
         }
       }
 
       if (textMappedState) {
-        return { state: textMappedState, statusText, source: 'xpath_status' };
+        return { state: textMappedState, statusText, chat_title: chatTitle, source: 'xpath_status' };
       }
 
-      return { state: 'idle', statusText, source: 'default' };
+      return { state: 'idle', statusText, chat_title: chatTitle, source: 'default' };
     } catch (_) {
-      return { state: 'idle', source: 'error' };
+      return { state: 'idle', chat_title: null, source: 'error' };
     }
   },
 
@@ -861,6 +1052,9 @@ const museAdapter = {
     const sFound = queryFirst(SELECTORS.settingsButton);
     const avatarName = this.extractAvatarName();
     const avatarStateInfo = await this.getAvatarState();
+    const chatTitle = avatarStateInfo && 'chat_title' in avatarStateInfo
+      ? avatarStateInfo.chat_title
+      : this.extractChatTitle();
     const challenge = this.detectChallenge();
     const hostname = ((typeof window !== 'undefined' && window.location && window.location.hostname) || '').toLowerCase();
     const isAuthHost =
@@ -877,6 +1071,7 @@ const museAdapter = {
     return {
       avatar_name: avatarName,
       avatar_state: avatarStateInfo.state,
+      chat_title: chatTitle,
       session_state: sessionState,
       challenge,
       avatar_src: vFound.el ? (vFound.el.currentSrc || vFound.el.src || '') : '',

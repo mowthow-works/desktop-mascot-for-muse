@@ -1313,13 +1313,36 @@ body.mode-mascot .hero-card.bubble-on-left .mascot-bubble.is-update .mascot-bubb
 }
 
 .mascot-bubble-title {
+  flex-shrink: 0;
   font-size: var(--mascot-bubble-title, 10.5px);
   font-weight: 700;
   color: var(--color-accent);
   letter-spacing: 0.6px;
 }
 
+/* マスコット吹き出しヘッダー: 現在の会話チャット名 (Issue #94) */
+.mascot-bubble-chat-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 6px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: calc(var(--mascot-bubble-title, 10.5px) * 0.92);
+  font-weight: 500;
+  color: rgba(148, 163, 184, 0.92);
+  letter-spacing: 0.15px;
+  text-align: left;
+  user-select: none;
+}
+
+.mascot-bubble-chat-name.hidden {
+  display: none !important;
+}
+
 .mascot-tts-status {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1455,6 +1478,7 @@ body.mode-mascot .hero-card.bubble-on-left .mascot-bubble.is-update .mascot-bubb
 }
 
 .mascot-bubble-close {
+  flex-shrink: 0;
   background: transparent;
   border: none;
   color: var(--text-muted);
@@ -1598,6 +1622,34 @@ body:not(.mode-mascot) .mascot-quick-input-btn {
 
 .mascot-input-bar.hidden {
   display: none !important;
+}
+
+/* 入力バー上部: 送信先チャット名の控えめラベル (Issue #94) */
+.mascot-input-chat-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  user-select: none;
+}
+
+.mascot-input-chat-header.hidden {
+  display: none !important;
+}
+
+.mascot-input-chat-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(var(--mascot-bubble-title, 10.5px) * 0.92);
+  font-weight: 500;
+  color: rgba(148, 163, 184, 0.92);
+  letter-spacing: 0.15px;
+  text-align: left;
 }
 
 .mascot-input-row {

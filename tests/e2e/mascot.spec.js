@@ -1322,4 +1322,117 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await expect(page.locator('#mascot-input-field')).toHaveValue(/Gemini の便利な使い方/);
     await expect(page.locator('#mascot-input-field')).not.toHaveValue(/Muse/);
   });
+
+  test('Issue #94: マスコット状態の吹き出しヘッダーと入力バー上部にチャット名が表示され、長文名でもレイアウト崩れ・アバター位置ブレなく省略表示されること', async ({ page }) => {
+    const longChatTitle =
+      '撮影用 デモ の サイドチャット（非常に長いスレッドタイトルが設定された場合の省略表示レイアウト検証テストケース）';
+    const nextChatTitle = 'デザインレビュー用 サイドチャット';
+
+    await page.addInitScript((initialTitle) => {
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: 'リンク済み',
+        chat_title: initialTitle,
+      };
+    }, longChatTitle);
+
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    const avatarBoxBefore = await page.locator('#avatar-container').boundingBox();
+    expect(avatarBoxBefore).not.toBeNull();
+
+    // 1. 新着メッセージ配信 -> 吹き出しヘッダーに長いチャット名が省略表示され、ヘッダー崩れ・アバターブレがないこと
+    await page.evaluate(async () => {
+      await syncAvatarStateWithMuse();
+      await loadChatMessages();
+      window.__MOCK_MESSAGES__ = [
+        { role: 'assistant', text: 'こんにちは！何かお手伝いしましょうか？' },
+        { role: 'assistant', text: '長いチャット名の吹き出しテストです。' },
+      ];
+      await loadChatMessages();
+    });
+
+    const bubble = page.locator('#mascot-bubble');
+    const bubbleChatName = page.locator('#mascot-bubble-chat-name');
+    await expect(bubble).toBeVisible();
+    await expect(bubbleChatName).toBeVisible();
+    await expect(bubbleChatName).toHaveText(longChatTitle);
+    await expect(bubbleChatName).toHaveAttribute('title', longChatTitle);
+    await expect(bubble.locator('.mascot-bubble-title')).toHaveText('Muse');
+
+    const bubbleMetrics = await page.evaluate(() => {
+      const bRect = document.getElementById('mascot-bubble').getBoundingClientRect();
+      const cEl = document.getElementById('mascot-bubble-chat-name');
+      const cRect = cEl.getBoundingClientRect();
+      const closeRect = document.getElementById('btn-bubble-close').getBoundingClientRect();
+      const style = window.getComputedStyle(cEl);
+      return {
+        scrollWidth: cEl.scrollWidth,
+        clientWidth: cEl.clientWidth,
+        height: cRect.height,
+        rightOverflow: cRect.right - bRect.right,
+        closeRightOverflow: closeRect.right - bRect.right,
+        textOverflow: style.textOverflow,
+        whiteSpace: style.whiteSpace,
+      };
+    });
+    expect(bubbleMetrics.textOverflow).toBe('ellipsis');
+    expect(bubbleMetrics.whiteSpace).toBe('nowrap');
+    expect(bubbleMetrics.scrollWidth).toBeGreaterThan(bubbleMetrics.clientWidth);
+    expect(bubbleMetrics.height).toBeLessThanOrEqual(24);
+    expect(bubbleMetrics.rightOverflow).toBeLessThanOrEqual(1);
+    expect(bubbleMetrics.closeRightOverflow).toBeLessThanOrEqual(1);
+
+    const avatarBoxWithBubble = await page.locator('#avatar-container').boundingBox();
+    expect(Math.round(avatarBoxWithBubble.x)).toBe(Math.round(avatarBoxBefore.x));
+    expect(Math.round(avatarBoxWithBubble.y)).toBe(Math.round(avatarBoxBefore.y));
+
+    // 2. 吹き出し表示中にチャットが切り替わっても、開いている吹き出しのスナップショットは変わらないこと
+    await page.evaluate(async (switchedTitle) => {
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: 'リンク済み',
+        chat_title: switchedTitle,
+      };
+      await syncAvatarStateWithMuse();
+    }, nextChatTitle);
+    await expect(bubbleChatName).toHaveText(longChatTitle);
+
+    // 3. クイック入力バーを展開すると切り替え後のチャット名が表示され、さらに切り替えるとライブ追随すること
+    await page.locator('#avatar-container').click({ button: 'right' });
+    const inputBar = page.locator('#mascot-input-bar');
+    const inputChatHeader = page.locator('#mascot-input-chat-header');
+    const inputChatName = page.locator('#mascot-input-chat-name');
+    await expect(inputBar).toBeVisible();
+    await expect(inputChatHeader).toBeVisible();
+    await expect(inputChatName).toHaveText(nextChatTitle);
+
+    // scale-small でも長文タイトルが入力バーからはみ出さず1行省略されること
+    await page.evaluate(async (title) => {
+      window.__TAURI_LISTENERS__['mascot-scale-changed']({ payload: 'small' });
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: 'リンク済み',
+        chat_title: title,
+      };
+      await syncAvatarStateWithMuse();
+    }, longChatTitle);
+
+    await expect(inputChatName).toHaveText(longChatTitle);
+    const inputMetrics = await page.evaluate(() => {
+      const barRect = document.getElementById('mascot-input-bar').getBoundingClientRect();
+      const labelEl = document.getElementById('mascot-input-chat-name');
+      const labelRect = labelEl.getBoundingClientRect();
+      return {
+        scrollWidth: labelEl.scrollWidth,
+        clientWidth: labelEl.clientWidth,
+        height: labelRect.height,
+        rightOverflow: labelRect.right - barRect.right,
+      };
+    });
+    expect(inputMetrics.scrollWidth).toBeGreaterThan(inputMetrics.clientWidth);
+    expect(inputMetrics.height).toBeLessThanOrEqual(24);
+    expect(inputMetrics.rightOverflow).toBeLessThanOrEqual(1);
+  });
 });
