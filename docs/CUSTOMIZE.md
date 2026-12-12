@@ -12,7 +12,7 @@ Desktop Mascot for Muse の詳細なカスタマイズ方法をまとめたリ�
 
 ## 1. アバター動画の準備と配置
 
-配置先フォルダは、設定画面（「フォルダ・データ管理」タブ）の「フォルダを開く」からワンクリックで開くことができます。アプリアップデート時の動画・設定消失を防ぐため、通常は OS の永続データ領域（`%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\`）が使用されます（実行ファイルと同階層に `portable` ファイルを置いた場合のみローカルの `avatars/` を使用）。
+配置先フォルダは、設定画面（「フォルダ・データ管理」タブ）で現在のプロファイル名と実パスを確認でき、「フォルダを開く」から自プロファイル専用フォルダをワンクリックで開くことができます。アプリアップデート時の動画・設定消失やプロバイダ間の動画混入を防ぐため、通常はプロバイダ別の OS 永続データ領域（Muse：`%LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars\`、Gemini：`%LOCALAPPDATA%\works.mowthow.gemini.gadgets\avatars\`）が使用されます（ポータブル運用時は `portable` マーカー等に応じて `<exe_dir>\avatars\` または `<exe_dir>\data\<provider>\avatars\` を使用。Muse のみ既存ユーザー互換のため `<exe_dir>\avatars\` を読み取り専用フォールバック参照します）。
 
 ### ステップ 1: 基本ステータス動画（5種類）
 

@@ -112,6 +112,17 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
       mouth_open: null
     };
   }
+  if (cmd === 'get_avatar_dir_info') {
+    return {
+      provider_key: 'muse',
+      provider_display_name: 'Muse',
+      avatars_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars',
+      plugin_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\plugin',
+      lipsync_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\lipsync',
+      legacy_fallback_dir: null,
+      legacy_fallback_has_videos: false
+    };
+  }
   return true;
 };
 
@@ -281,6 +292,11 @@ const videoSettingsList = document.getElementById('video-settings-list');
 const btnAddVideo = document.getElementById('btn-add-video');
 const btnOpenAvatarsDir = document.getElementById('btn-open-avatars-dir');
 const btnOpenPluginDir = document.getElementById('btn-open-plugin-dir');
+const avatarFoldersProfileBadge = document.getElementById('avatar-folders-profile-badge');
+const avatarsDirPathEl = document.getElementById('avatars-dir-path');
+const pluginDirPathEl = document.getElementById('plugin-dir-path');
+const legacyFallbackDirNotice = document.getElementById('legacy-fallback-dir-notice');
+const legacyFallbackDirPathEl = document.getElementById('legacy-fallback-dir-path');
 const btnResetDefaults = document.getElementById('btn-reset-defaults');
 
 // リップシンク基準画像（close.png）作成要素 (Issue #79)
@@ -1399,6 +1415,38 @@ scaleRadios.forEach(radio => {
     }
   });
 });
+
+// プロファイル別アバター動画フォルダパスの取得・表示 (Issue #115)
+async function loadAvatarDirInfo() {
+  try {
+    const info = await invoke('get_avatar_dir_info');
+    if (!info || typeof info !== 'object') return;
+
+    if (avatarFoldersProfileBadge && info.provider_display_name) {
+      avatarFoldersProfileBadge.textContent = `${info.provider_display_name} プロファイル`;
+    }
+    if (avatarsDirPathEl && typeof info.avatars_dir === 'string') {
+      avatarsDirPathEl.textContent = info.avatars_dir;
+      avatarsDirPathEl.title = info.avatars_dir;
+    }
+    if (pluginDirPathEl && typeof info.plugin_dir === 'string') {
+      pluginDirPathEl.textContent = info.plugin_dir;
+      pluginDirPathEl.title = info.plugin_dir;
+    }
+    if (legacyFallbackDirNotice) {
+      if (info.legacy_fallback_has_videos && info.legacy_fallback_dir) {
+        if (legacyFallbackDirPathEl) {
+          legacyFallbackDirPathEl.textContent = info.legacy_fallback_dir;
+        }
+        legacyFallbackDirNotice.style.display = 'block';
+      } else {
+        legacyFallbackDirNotice.style.display = 'none';
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to load avatar dir info:', err);
+  }
+}
 
 // フォルダを開くボタン
 btnOpenAvatarsDir.addEventListener('click', async () => {
@@ -2954,6 +3002,7 @@ if (btnForceResumeChallenge) {
 // 初期ロード
 document.addEventListener('DOMContentLoaded', () => {
   loadConfigs();
+  loadAvatarDirInfo();
   loadLipsyncSourceVideos();
   refreshLipsyncStatus();
   loadPartCutoutBaseImage();
