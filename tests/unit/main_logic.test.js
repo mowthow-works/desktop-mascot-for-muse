@@ -2962,4 +2962,248 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     await vi.advanceTimersByTimeAsync(1500);
     expect(bubbleText.textContent).toContain('遅れて届いた正常返信だよ！');
   });
+
+  it('Issue #117: 内蔵 speech.cpp モード時は endpoint_url なしでも合成・再生ターン調停が動作し、停止時に cancel_speech_tts が呼ばれること', async () => {
+    const { invokeMock, eventListeners } = bootMascotForChatTitle({
+      initialChatTitle: 'メインチャット',
+    });
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.played = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        this.played = true;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      let synthResolver = null;
+      const origImpl = invokeMock.getMockImplementation();
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'lucky',
+                caption: '明るく優しく',
+                volume: 85,
+                timeout_sec: 30,
+              },
+            },
+            quotes: {
+              touch_reactions: ['やっほー！speech.cpp で喋るよ！'],
+              default_idle_quotes: ['今日もいい天気だね！'],
+            },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => {
+            synthResolver = { args, resolve };
+          });
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'speech-lease-1', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return ['req-1'];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // タッチ発火（endpoint_url が空でも speech_cpp で合成が呼ばれること）
+      const avatarContainer = document.getElementById('avatar-container');
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      await vi.advanceTimersByTimeAsync(350);
+
+      expect(synthResolver).not.toBeNull();
+      expect(synthResolver.args).toMatchObject({
+        text: 'やっほー！speech.cpp で喋るよ！',
+        engine: 'speech_cpp',
+        speechModel: 'irodori-tts-v5-mf:q8_0',
+        speechDevice: 'Vulkan1',
+        voice: 'lucky',
+        caption: '明るく優しく',
+        priority: 'monologue',
+        clientId: 'muse',
+      });
+
+      // 合成完了 → 再生ターン取得に engine: 'speech_cpp' が渡り再生されること
+      synthResolver.resolve('data:audio/wav;base64,UklGRg==');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.objectContaining({
+          engine: 'speech_cpp',
+          speechModel: 'irodori-tts-v5-mf:q8_0',
+          speechDevice: 'Vulkan1',
+          priority: 'monologue',
+        })
+      );
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].played).toBe(true);
+
+      // 吹き出しを閉じて停止すると release_tts_playback_turn（engine: speech_cpp）と cancel_speech_tts が呼ばれること
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios[0].paused).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith('cancel_speech_tts', {});
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({ leaseId: 'speech-lease-1', engine: 'speech_cpp' })
+      );
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #117 (P1): 返信確定後は1.5秒二重デバウンスなしで即時合成開始し、先頭チャンクを24字目安で短縮かつreply再生ターンを並列取得すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.played = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        this.played = true;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'P1遅延最適化テスト',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const pendingSynth = [];
+      let nextChatText = '初期メッセージ';
+      let avatarState = 'working';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: {
+              touch_reactions: ['はーい！'],
+              default_idle_quotes: ['待機中だよ！'],
+            },
+          };
+        }
+        if (cmd === 'get_chat_messages') {
+          return [{ role: 'assistant', text: nextChatText }];
+        }
+        if (cmd === 'get_avatar_state') {
+          return { state: avatarState, statusText: avatarState === 'working' ? '応答生成中' : 'リンク済み', chat_title: 'P1遅延最適化テスト' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => {
+            pendingSynth.push({ args, resolve });
+          });
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'p1-lease-1', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return ['req-1'];
+        return origImpl(cmd, args);
+      });
+
+      // 初回ベースライン同期（初期メッセージを記録）＋設定反映
+      // 3000ms ポーリングを通過させ、4500ms 時点で working 中の新着を受信 -> 6000ms ポーリングで idle 確定
+      await vi.advanceTimersByTimeAsync(4450);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 89文字の代表返信（短い相槌6字＋47字の文＋36字の文）を受信
+      nextChatText =
+        'わかったよ！まずは現在の設定ファイルとログを確認して、どこで待ち時間が発生しているのか順番に調べてみるね。結果がまとまったら、わかりやすい表にして報告するから少しだけ待っててね。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(1400);
+      // テキスト静止 1.4s 経過後に idle へ切り替わり、6000ms 定期ポーリングで即座に確定する流れ
+      avatarState = 'idle';
+      await vi.advanceTimersByTimeAsync(200);
+
+      // 従来の +1500ms 二重デバウンスを待たず即時合成開始されていること
+      expect(pendingSynth.length).toBe(1);
+      // 先頭チャンクは53字に肥大化せず、最初の読点で27字に短縮されていること
+      expect(pendingSynth[0].args.text).toBe('わかったよ！まずは現在の設定ファイルとログを確認して、');
+      expect(pendingSynth[0].args.priority).toBe('reply');
+
+      // reply 優先時は先頭チャンクの合成完了を待たずに再生ターン取得が並列開始されていること
+      expect(invokeMock).toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.objectContaining({
+          engine: 'speech_cpp',
+          priority: 'reply',
+        })
+      );
+
+      // 1チャンク目完了で再生開始＆2チャンク目が先読み送信されること
+      pendingSynth[0].resolve('data:audio/wav;base64,UklGRg==');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios.length).toBe(1);
+      expect(pendingSynth.length).toBe(2);
+      expect(pendingSynth[1].args.text).toBe('どこで待ち時間が発生しているのか順番に調べてみるね。');
+
+      // 2チャンク目完了＋1チャンク目再生終了で3チャンク目が先読み送信されること
+      pendingSynth[1].resolve('data:audio/wav;base64,UklGRg==');
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pendingSynth.length).toBe(3);
+      expect(pendingSynth[2].args.text).toBe('結果がまとまったら、わかりやすい表にして報告するから少しだけ待っててね。');
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
 });

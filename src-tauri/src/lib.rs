@@ -17,6 +17,8 @@ mod ipc_sync;
 mod mcp_server;
 mod provider;
 mod safety;
+pub mod speech_core;
+pub mod speech_host;
 mod tray_icon;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
@@ -5072,7 +5074,7 @@ async fn check_tts_bridge_health(
 #[tauri::command]
 async fn synthesize_tts_audio(
     text: String,
-    endpoint_url: String,
+    endpoint_url: Option<String>,
     timeout_sec: Option<u64>,
     voice: Option<String>,
     caption: Option<String>,
@@ -5081,17 +5083,57 @@ async fn synthesize_tts_audio(
     max_wait_sec: Option<f64>,
     client_id: Option<String>,
     coordination_enabled: Option<bool>,
+    engine: Option<String>,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
 ) -> Result<String, String> {
     let clean_text = text.trim().to_string();
     if clean_text.is_empty() {
         return Err("TTS text is empty".to_string());
     }
-    let valid_url = validate_tts_endpoint_url(&endpoint_url)?;
-    let timeout = clamp_tts_timeout_sec(timeout_sec);
     let coord_on = coordination_enabled.unwrap_or(true);
     let effective_client = client_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| provider::current_provider().key.to_string());
+
+    // 内蔵 speech.cpp 共有ホスト（--speech-host）経由
+    if engine.as_deref() == Some("speech_cpp") {
+        let prio = if coord_on {
+            speech_core::TtsPriority::from_str_lossy(priority.as_deref())
+        } else {
+            speech_core::TtsPriority::Reply
+        };
+        let req = speech_core::SpeakRequest {
+            request_id: None,
+            client_id: effective_client,
+            caller_kind: speech_core::CallerKind::InternalMascot,
+            priority: prio,
+            text: clean_text,
+            voice,
+            instructions: caption,
+            max_wait_sec: if coord_on { max_wait_sec } else { None },
+        };
+        let audio_opt = tokio::task::spawn_blocking(move || {
+            speech_host::client_synthesize(&req, speech_model.as_deref(), speech_device.as_deref())
+        })
+        .await
+        .map_err(|e| format!("speech.cpp TTS task failed: {}", e))??;
+
+        let Some(audio_bytes) = audio_opt else {
+            return Ok(String::new());
+        };
+        let mime = detect_audio_mime_type(&audio_bytes);
+        return Ok(format!(
+            "data:{};base64,{}",
+            mime,
+            BASE64_STANDARD.encode(&audio_bytes)
+        ));
+    }
+
+    // 外部ブリッジ互換（LocalTTSBridge：VOICEVOX / Irodori v4.1 等）
+    let raw_url = endpoint_url.unwrap_or_default();
+    let valid_url = validate_tts_endpoint_url(&raw_url)?;
+    let timeout = clamp_tts_timeout_sec(timeout_sec);
 
     let opts = TtsRequestOptions {
         voice,
@@ -5123,11 +5165,14 @@ async fn synthesize_tts_audio(
 
 #[tauri::command]
 async fn acquire_tts_playback_turn(
-    endpoint_url: String,
+    endpoint_url: Option<String>,
     priority: Option<String>,
     lease_sec: Option<f64>,
     max_wait_sec: Option<f64>,
     coordination_enabled: Option<bool>,
+    engine: Option<String>,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
 ) -> Result<TtsPlaybackTurnResult, String> {
     if coordination_enabled == Some(false) {
         return Ok(TtsPlaybackTurnResult {
@@ -5139,8 +5184,6 @@ async fn acquire_tts_playback_turn(
         });
     }
 
-    let base_url = normalize_tts_base_url(&endpoint_url)?;
-    let acquire_url = format!("{}/tts/playback/acquire", base_url);
     let prio = priority
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -5148,6 +5191,47 @@ async fn acquire_tts_playback_turn(
     let lease = lease_sec.unwrap_or(15.0).clamp(1.0, 30.0);
     let max_wait = max_wait_sec.unwrap_or(if prio == "monologue" { 30.0 } else { 15.0 });
     let client_id = provider::current_provider().key.to_string();
+
+    if engine.as_deref() == Some("speech_cpp") {
+        let prio_enum = speech_core::TtsPriority::from_str_lossy(Some(&prio));
+        let prio_clone = prio.clone();
+        let req = speech_core::PlaybackAcquireRequest {
+            client_id,
+            priority: prio_enum,
+            lease_sec: Some(lease),
+            max_wait_sec: Some(max_wait),
+        };
+        return tokio::task::spawn_blocking(move || {
+            match speech_host::client_acquire_playback_turn(
+                &req,
+                speech_model.as_deref(),
+                speech_device.as_deref(),
+            ) {
+                Ok(g) => Ok(TtsPlaybackTurnResult {
+                    status: g.status,
+                    lease_id: g.lease_id,
+                    expires_in_sec: g.expires_in_sec,
+                    preempted: g.preempted,
+                    fallback_play: g.fallback_play,
+                }),
+                Err(_) => {
+                    let allow_fb = prio_clone != "monologue";
+                    Ok(TtsPlaybackTurnResult {
+                        status: if allow_fb { "fallback_play" } else { "skipped" }.to_string(),
+                        lease_id: None,
+                        expires_in_sec: None,
+                        preempted: false,
+                        fallback_play: allow_fb,
+                    })
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("speech.cpp playback acquire failed: {}", e))?;
+    }
+
+    let base_url = normalize_tts_base_url(&endpoint_url.unwrap_or_default())?;
+    let acquire_url = format!("{}/tts/playback/acquire", base_url);
 
     let payload = serde_json::json!({
         "client_id": client_id,
@@ -5246,9 +5330,10 @@ async fn acquire_tts_playback_turn(
 
 #[tauri::command]
 async fn renew_tts_playback_turn(
-    endpoint_url: String,
+    endpoint_url: Option<String>,
     lease_id: String,
     extend_sec: Option<f64>,
+    engine: Option<String>,
 ) -> Result<TtsPlaybackRenewResult, String> {
     if lease_id == "__FALLBACK_MUTEX__" || lease_id.trim().is_empty() {
         return Ok(TtsPlaybackRenewResult {
@@ -5257,7 +5342,30 @@ async fn renew_tts_playback_turn(
             expires_in_sec: None,
         });
     }
-    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    if engine.as_deref() == Some("speech_cpp") {
+        let req = speech_core::PlaybackRenewRequest {
+            lease_id,
+            extend_sec: Some(extend_sec.unwrap_or(12.0).clamp(1.0, 30.0)),
+        };
+        return tokio::task::spawn_blocking(move || {
+            match speech_host::client_renew_playback_turn(&req) {
+                Ok(r) => Ok(TtsPlaybackRenewResult {
+                    ok: r.ok,
+                    preempted: r.preempted,
+                    expires_in_sec: r.expires_in_sec,
+                }),
+                Err(_) => Ok(TtsPlaybackRenewResult {
+                    ok: true,
+                    preempted: false,
+                    expires_in_sec: None,
+                }),
+            }
+        })
+        .await
+        .map_err(|e| format!("speech.cpp playback renew failed: {}", e))?;
+    }
+
+    let base_url = normalize_tts_base_url(&endpoint_url.unwrap_or_default())?;
     let renew_url = format!("{}/tts/playback/renew", base_url);
     let payload = serde_json::json!({
         "lease_id": lease_id,
@@ -5293,7 +5401,11 @@ async fn renew_tts_playback_turn(
 }
 
 #[tauri::command]
-async fn release_tts_playback_turn(endpoint_url: String, lease_id: String) -> Result<bool, String> {
+async fn release_tts_playback_turn(
+    endpoint_url: Option<String>,
+    lease_id: String,
+    engine: Option<String>,
+) -> Result<bool, String> {
     if lease_id == "__FALLBACK_MUTEX__" {
         ipc_sync::release_tts_fallback_lock();
         return Ok(true);
@@ -5301,11 +5413,408 @@ async fn release_tts_playback_turn(endpoint_url: String, lease_id: String) -> Re
     if lease_id.trim().is_empty() {
         return Ok(true);
     }
-    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    if engine.as_deref() == Some("speech_cpp") {
+        let _ = tokio::task::spawn_blocking(move || speech_host::client_release_playback_turn(&lease_id)).await;
+        return Ok(true);
+    }
+    let base_url = normalize_tts_base_url(&endpoint_url.unwrap_or_default())?;
     let release_url = format!("{}/tts/playback/release", base_url);
     let payload = serde_json::json!({ "lease_id": lease_id });
     let _ = tokio::task::spawn_blocking(move || post_tts_control_json(&release_url, &payload, 3)).await;
     Ok(true)
+}
+
+// ==========================================
+// 内蔵 speech.cpp セットアップ・環境確認・参照音声管理コマンド（Issue #117 Phase 1）
+// ==========================================
+
+static SPEECH_SETUP_CANCEL_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+
+fn speech_setup_cancel_flag() -> std::sync::Arc<AtomicBool> {
+    SPEECH_SETUP_CANCEL_FLAG
+        .get_or_init(|| std::sync::Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpeechCppEnvironmentInfo {
+    pub binary_installed: bool,
+    pub binary_path: Option<String>,
+    pub binary_version: Option<String>,
+    pub pinned_version: String,
+    pub vulkan_available: bool,
+    pub devices: Vec<speech_core::SpeechDevice>,
+    pub recommended_device: Option<String>,
+    pub fetched_models: Vec<String>,
+    pub voices: Vec<String>,
+    pub voices_dir: String,
+    pub legacy_voices: Vec<String>,
+    pub host_running: bool,
+    pub host_status: Option<speech_core::SpeechHostStatus>,
+    pub protocol_mismatch_error: Option<String>,
+    pub vulkan_warning: Option<String>,
+    pub vram_free_mib: Option<u64>,
+    pub vram_total_mib: Option<u64>,
+    pub vram_required_mib: u64,
+    pub local_tts_bridge_running: bool,
+    pub vram_warning: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpeechCppSetupResult {
+    pub ok: bool,
+    pub binary_path: String,
+    pub model: String,
+    pub devices: Vec<speech_core::SpeechDevice>,
+    pub recommended_device: Option<String>,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ImportLegacyVoicesResult {
+    pub imported: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+#[tauri::command]
+async fn get_speech_cpp_environment(
+    preferred_device: Option<String>,
+    selected_model: Option<String>,
+) -> Result<SpeechCppEnvironmentInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let exe_opt = speech_core::resolve_speech_exe_path();
+        let vulkan_loader = speech_core::is_vulkan_loader_available();
+        let (binary_version, devices, fetched_models, enum_err) = if let Some(ref exe) = exe_opt {
+            let ver = speech_core::query_speech_binary_version(exe);
+            let models = speech_core::query_fetched_speech_models(exe);
+            let (devs, e_err) = if vulkan_loader {
+                match speech_core::enumerate_speech_devices(exe) {
+                    Ok(d) => (d, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+            (ver, devs, models, e_err)
+        } else {
+            (None, Vec::new(), Vec::new(), None)
+        };
+
+        let has_vulkan_gpu = devices
+            .iter()
+            .any(|d| d.kind.eq_ignore_ascii_case("gpu") || d.kind.eq_ignore_ascii_case("igpu"));
+        let vulkan_available = vulkan_loader && (exe_opt.is_none() || has_vulkan_gpu);
+        let selected_dev =
+            speech_core::select_best_speech_device(&devices, preferred_device.as_deref());
+        let recommended_device = selected_dev.as_ref().map(|d| d.name.clone());
+
+        let vulkan_warning = if !vulkan_loader {
+            Some(
+                "Vulkan ランタイム（vulkan-1.dll）が見つかりません。内蔵 speech.cpp を利用するには GPU ドライバを更新してください。CPU のみ／VOICEVOX をお使いの場合は、下の「外部ブリッジ互換（LocalTTSBridge）」へ切り替えてご利用ください。"
+                    .to_string(),
+            )
+        } else if exe_opt.is_some() && !has_vulkan_gpu {
+            Some(format!(
+                "Vulkan 対応 GPU が検出されませんでした{}。CPU のみでは合成が遅いため、GPU ドライバの更新、または「外部ブリッジ互換（LocalTTSBridge：VOICEVOX 等）」への切り替えをおすすめします。",
+                enum_err.map(|e| format!("（{}）", e)).unwrap_or_default()
+            ))
+        } else {
+            None
+        };
+
+        let voices_dir = speech_core::shared_voices_dir();
+        let voices: Vec<String> = speech_core::list_shared_voices_in_dir(&voices_dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let legacy_voices: Vec<String> = speech_core::list_legacy_bridge_wav_voices()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+
+        let (host_running, host_status, protocol_mismatch_error) =
+            match speech_host::client_get_status_if_running() {
+                Ok(Some(st)) => (true, Some(st), None),
+                Ok(None) => (false, None, None),
+                Err(e) => (false, None, Some(e)),
+            };
+
+        let normalized_model = speech_core::validate_and_normalize_speech_model(
+            selected_model
+                .as_deref()
+                .or_else(|| host_status.as_ref().map(|s| s.model.as_str())),
+        )
+        .unwrap_or_else(|_| speech_core::DEFAULT_SPEECH_MODEL.to_string());
+        let vram_required_mib = speech_core::required_vram_mib_for_model(&normalized_model);
+        let (vram_free_mib, vram_total_mib) =
+            speech_core::query_live_gpu_vram_mib(selected_dev.as_ref());
+        let local_tts_bridge_running = speech_core::is_local_tts_bridge_running();
+        let vram_warning = if vulkan_warning.is_none() {
+            speech_core::evaluate_speech_vram_warning(
+                &normalized_model,
+                vram_free_mib,
+                vram_total_mib,
+                local_tts_bridge_running,
+            )
+        } else {
+            None
+        };
+
+        Ok(SpeechCppEnvironmentInfo {
+            binary_installed: exe_opt.is_some(),
+            binary_path: exe_opt.map(|p| p.to_string_lossy().to_string()),
+            binary_version,
+            pinned_version: speech_core::SPEECH_CPP_PINNED_VERSION.to_string(),
+            vulkan_available,
+            devices,
+            recommended_device,
+            fetched_models,
+            voices,
+            voices_dir: voices_dir.to_string_lossy().to_string(),
+            legacy_voices,
+            host_running,
+            host_status,
+            protocol_mismatch_error,
+            vulkan_warning,
+            vram_free_mib,
+            vram_total_mib,
+            vram_required_mib,
+            local_tts_bridge_running,
+            vram_warning,
+        })
+    })
+    .await
+    .map_err(|e| format!("speech.cpp 環境取得タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn setup_speech_cpp(
+    app: AppHandle,
+    model: Option<String>,
+    device: Option<String>,
+) -> Result<SpeechCppSetupResult, String> {
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    let cancel_flag = speech_setup_cancel_flag();
+    cancel_flag.store(false, Ordering::Release);
+
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let emit_progress = |stage: &str, percent: u8, message: &str| {
+            let _ = app_clone.emit(
+                "speech-setup-progress",
+                serde_json::json!({
+                    "stage": stage,
+                    "percent": percent,
+                    "message": message,
+                }),
+            );
+        };
+
+        emit_progress("init", 5, "speech.cpp 導入環境を確認中...");
+        let exe_path = if let Some(existing) = speech_core::resolve_speech_exe_path() {
+            emit_progress("binary", 100, "既存の speech.exe を検出しました");
+            existing
+        } else {
+            speech_core::download_and_install_pinned_speech_binary(
+                &cancel_flag,
+                |stage, pct, msg| emit_progress(stage, pct, msg),
+            )?
+        };
+
+        let fetched = speech_core::query_fetched_speech_models(&exe_path);
+        if fetched.iter().any(|m| m == &normalized_model) {
+            emit_progress("model", 100, &format!("モデル {} は取得済みです", normalized_model));
+        } else {
+            speech_core::pull_speech_model_with_cancel(
+                &exe_path,
+                &normalized_model,
+                &cancel_flag,
+                |stage, pct, msg| emit_progress(stage, pct, msg),
+            )?;
+        }
+
+        let devices = speech_core::enumerate_speech_devices(&exe_path).unwrap_or_default();
+        let recommended_device =
+            speech_core::select_best_speech_device(&devices, device.as_deref()).map(|d| d.name);
+
+        let _ = speech_host::client_reconfigure_if_running(
+            Some(normalized_model.clone()),
+            device.clone(),
+        );
+
+        emit_progress("done", 100, "speech.cpp のセットアップが完了しました");
+        Ok(SpeechCppSetupResult {
+            ok: true,
+            binary_path: exe_path.to_string_lossy().to_string(),
+            model: normalized_model,
+            devices,
+            recommended_device,
+            message: "speech.cpp のセットアップが完了しました".to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("speech.cpp セットアップタスク失敗: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_speech_cpp_setup() -> Result<bool, String> {
+    speech_setup_cancel_flag().store(true, Ordering::Release);
+    Ok(true)
+}
+
+#[tauri::command]
+async fn import_legacy_tts_voices(
+    model: Option<String>,
+) -> Result<ImportLegacyVoicesResult, String> {
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        let exe = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先に「speech.cpp をセットアップ」を実行してください。"
+                .to_string()
+        })?;
+        let dest_dir = speech_core::shared_voices_dir();
+        let legacy = speech_core::list_legacy_bridge_wav_voices();
+        let mut imported = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failed = Vec::new();
+
+        for (name, wav_path) in legacy {
+            let out_gguf = dest_dir.join(format!("{}.voice.gguf", name));
+            if out_gguf.is_file() {
+                skipped.push(name);
+                continue;
+            }
+            match speech_core::convert_wav_to_voice_gguf(
+                &exe,
+                &normalized_model,
+                &name,
+                &wav_path,
+                &dest_dir,
+            ) {
+                Ok(gguf_path) => {
+                    let _ = speech_host::client_add_voice_if_running(&name, &gguf_path);
+                    imported.push(name);
+                }
+                Err(e) => {
+                    failed.push(format!("{}: {}", name, e));
+                }
+            }
+        }
+
+        Ok(ImportLegacyVoicesResult {
+            imported,
+            skipped,
+            failed,
+        })
+    })
+    .await
+    .map_err(|e| format!("旧参照音声インポート失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn import_speech_voice_file(
+    voice_name: String,
+    file_data_base64: String,
+    model: Option<String>,
+) -> Result<String, String> {
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        let clean_name: String = voice_name
+            .trim()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if clean_name.is_empty() || clean_name.eq_ignore_ascii_case("none") {
+            return Err("音声名は英数字・ハイフン・アンダースコアで指定してください（none 不可）".to_string());
+        }
+        let raw_b64 = file_data_base64
+            .split_once(",")
+            .map(|(_, b)| b)
+            .unwrap_or(&file_data_base64);
+        let bytes = BASE64_STANDARD
+            .decode(raw_b64.trim())
+            .map_err(|e| format!("音声データのデコードに失敗しました: {}", e))?;
+        if bytes.len() < 44 || bytes.len() > 30 * 1024 * 1024 {
+            return Err("音声ファイルサイズが不正です（WAV 形式・30MB 以下）".to_string());
+        }
+
+        let dest_dir = speech_core::shared_voices_dir();
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("音声保存フォルダの作成に失敗しました: {}", e))?;
+
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "mascot_voice_import_{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&tmp_wav, &bytes)
+            .map_err(|e| format!("一時 WAV ファイルの保存に失敗しました: {}", e))?;
+
+        let result = if let Some(exe) = speech_core::resolve_speech_exe_path() {
+            match speech_core::convert_wav_to_voice_gguf(
+                &exe,
+                &normalized_model,
+                &clean_name,
+                &tmp_wav,
+                &dest_dir,
+            ) {
+                Ok(gguf_path) => {
+                    let _ = speech_host::client_add_voice_if_running(&clean_name, &gguf_path);
+                    Ok(clean_name.clone())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let wav_dest = dest_dir.join(format!("{}.wav", clean_name));
+            fs::copy(&tmp_wav, &wav_dest)
+                .map_err(|e| format!("WAV ファイルのコピーに失敗しました: {}", e))?;
+            Ok(clean_name.clone())
+        };
+
+        let _ = fs::remove_file(&tmp_wav);
+        result
+    })
+    .await
+    .map_err(|e| format!("参照音声ファイル取り込み失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn cancel_speech_tts(request_id: Option<String>) -> Result<Vec<String>, String> {
+    let client_id = provider::current_provider().key.to_string();
+    let req = speech_core::CancelRequest {
+        request_id,
+        client_id: Some(client_id),
+    };
+    tokio::task::spawn_blocking(move || speech_host::client_cancel(&req))
+        .await
+        .map_err(|e| format!("speech.cpp キャンセル失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn reconfigure_speech_host(
+    model: Option<String>,
+    device: Option<String>,
+) -> Result<Option<speech_core::SpeechHostStatus>, String> {
+    if let Some(ref m) = model {
+        speech_core::validate_and_normalize_speech_model(Some(m))?;
+    }
+    tokio::task::spawn_blocking(move || speech_host::client_reconfigure_if_running(model, device))
+        .await
+        .map_err(|e| format!("speech-host 再構成タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+fn open_speech_voices_dir() -> Result<(), String> {
+    let dir = speech_core::shared_voices_dir();
+    let _ = fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("参照音声フォルダを開けません: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -6445,7 +6954,15 @@ pub fn run() {
             transcribe_stt_audio,
             open_stt_bridge_download_page,
             check_tts_bridge_health,
-            open_tts_bridge_download_page
+            open_tts_bridge_download_page,
+            get_speech_cpp_environment,
+            setup_speech_cpp,
+            cancel_speech_cpp_setup,
+            import_legacy_tts_voices,
+            import_speech_voice_file,
+            cancel_speech_tts,
+            reconfigure_speech_host,
+            open_speech_voices_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,0 +1,2533 @@
+//! `speech_core` — Desktop Mascot 内蔵 speech.cpp 音声調停コア（Issue #117 Phase 1）
+//!
+//! トランスポート非依存のサービス層として設計されており、マスコット内部の直接ローカル IPC
+//! （`speech_host`）からだけでなく、将来の外部向け MCP ファサード（オプトイン＋レート制限付き）
+//! からも同一 API 契約（`synthesize` / `cancel` / `status` / 再生ターン Lease / `add_voice`）を
+//! 呼び出せる構造を維持する。
+
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const SPEECH_CPP_PINNED_VERSION: &str = "0.17.0";
+pub const SPEECH_CPP_WIN_ZIP_NAME: &str = "speech-0.17.0-windows-x64-vulkan.zip";
+pub const SPEECH_CPP_WIN_ZIP_SHA256: &str =
+    "eafa1bbf43f8d5476fc0c3c11a2d5d1eae0ffb845ca691fc76d449e6df050dda";
+pub const SPEECH_CPP_WIN_ZIP_URL: &str =
+    "https://github.com/nyosegawa/speech.cpp/releases/download/v0.17.0/speech-0.17.0-windows-x64-vulkan.zip";
+
+pub const DEFAULT_SPEECH_MODEL: &str = "irodori-tts-v5-mf:q8_0";
+pub const SPEECH_MODEL_Q8_0: &str = "irodori-tts-v5-mf:q8_0";
+pub const SPEECH_MODEL_F16: &str = "irodori-tts-v5-mf:f16";
+pub const ALLOWED_SPEECH_MODELS: &[&str] = &[SPEECH_MODEL_Q8_0, SPEECH_MODEL_F16];
+
+pub const DEFAULT_MONOLOGUE_MAX_WAIT_SEC: f64 = 30.0;
+pub const MAX_MONOLOGUE_WAIT_CAP_SEC: f64 = 60.0;
+pub const DEFAULT_PRIORITY_MAX_WAIT_SEC: f64 = 120.0;
+pub const MAX_PRIORITY_WAIT_CAP_SEC: f64 = 300.0;
+pub const DEFAULT_SYNTH_QUEUE_MAX_SIZE: usize = 32;
+pub const DEFAULT_PLAYBACK_LEASE_SEC: f64 = 15.0;
+pub const MIN_PLAYBACK_LEASE_SEC: f64 = 1.0;
+pub const MAX_PLAYBACK_LEASE_SEC: f64 = 30.0;
+pub const DEFAULT_PREEMPT_GRACE_SEC: f64 = 1.0;
+
+pub const WORKER_BACKOFF_DELAYS_MS: &[u64] = &[1000, 3000, 10000];
+pub const WORKER_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+pub const WORKER_READY_TIMEOUT_SEC: u64 = 90;
+pub const WORKER_ADD_VOICE_TIMEOUT_SEC: u64 = 30;
+pub const WORKER_SYNTH_IDLE_TIMEOUT_SEC: u64 = 45;
+pub const WORKER_CANCEL_GRACE_MS: u64 = 3000;
+pub const VRAM_REQUIRED_MIB_Q8_0: u64 = 2200;
+pub const VRAM_REQUIRED_MIB_F16: u64 = 3800;
+
+// ==========================================
+// モデル検証（Q4_K 禁止・許可モデル固定）
+// ==========================================
+
+pub fn validate_and_normalize_speech_model(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SPEECH_MODEL.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("q4_k") || lower.contains("q4k") {
+        return Err(
+            "q4_k 量子化は長文末尾の反復劣化（CER 15.6%）が確認されているため使用できません。q8_0 または f16 を選択してください。"
+                .to_string(),
+        );
+    }
+    match lower.as_str() {
+        "irodori-tts-v5-mf" | "irodori-tts-v5-mf:q8_0" | "q8_0" => {
+            Ok(SPEECH_MODEL_Q8_0.to_string())
+        }
+        "irodori-tts-v5-mf:f16" | "f16" => Ok(SPEECH_MODEL_F16.to_string()),
+        _ => Err(format!(
+            "未対応の speech.cpp モデル指定です: '{}'（対応: {} / {}）",
+            trimmed, SPEECH_MODEL_Q8_0, SPEECH_MODEL_F16
+        )),
+    }
+}
+
+/// `speech.cpp` へ渡すモデル名（既定 `irodori-tts-v5-mf:q8_0` は `irodori-tts-v5-mf` とも等価だが明示形式を渡す）
+pub fn speech_cli_model_arg(normalized_model: &str) -> &str {
+    if normalized_model == SPEECH_MODEL_Q8_0 {
+        "irodori-tts-v5-mf"
+    } else {
+        normalized_model
+    }
+}
+
+// ==========================================
+// 純粋 Rust SHA-256（FIPS 180-4、外部クレート不要）
+// ==========================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{:08x}", word));
+        }
+        out
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("SHA-256 検証対象ファイルを開けません ({}): {}", path.display(), e))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("ファイル読み込みに失敗しました: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+// ==========================================
+// GPU デバイス列挙・ディスクリート GPU 自動選出
+// ==========================================
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SpeechDevice {
+    pub name: String,
+    pub description: String,
+    /// "gpu" (discrete) | "igpu" (integrated) | "cpu"
+    pub kind: String,
+    #[serde(default)]
+    pub memory_total: u64,
+    #[serde(default)]
+    pub memory_free: u64,
+}
+
+#[derive(Deserialize)]
+struct SpeechDevicesPayload {
+    #[serde(default)]
+    devices: Vec<SpeechDevice>,
+}
+
+pub fn parse_speech_devices_json(raw: &str) -> Result<Vec<SpeechDevice>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: SpeechDevicesPayload = serde_json::from_str(trimmed)
+        .map_err(|e| format!("speech devices JSON の解析に失敗しました: {}", e))?;
+    Ok(parsed.devices)
+}
+
+/// ディスクリート GPU（`kind == "gpu"`）を最優先に、空き VRAM が最大のデバイスを選出する。
+/// 明示指定（`preferred` が `"auto"` 以外かつ一致デバイス存在）がある場合はそちらを優先する。
+pub fn select_best_speech_device(
+    devices: &[SpeechDevice],
+    preferred: Option<&str>,
+) -> Option<SpeechDevice> {
+    if devices.is_empty() {
+        return None;
+    }
+    if let Some(pref) = preferred.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !pref.eq_ignore_ascii_case("auto") {
+            if let Some(found) = devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(pref))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+
+    let kind_rank = |k: &str| -> u8 {
+        match k.to_ascii_lowercase().as_str() {
+            "gpu" => 0,
+            "igpu" => 1,
+            _ => 2,
+        }
+    };
+
+    devices
+        .iter()
+        .min_by(|a, b| {
+            kind_rank(&a.kind)
+                .cmp(&kind_rank(&b.kind))
+                .then_with(|| b.memory_free.cmp(&a.memory_free))
+                .then_with(|| b.memory_total.cmp(&a.memory_total))
+        })
+        .cloned()
+}
+
+pub fn is_vulkan_loader_available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let sys32 = PathBuf::from(&sys_root).join("System32").join("vulkan-1.dll");
+        if sys32.is_file() {
+            return true;
+        }
+        let syswow = PathBuf::from(&sys_root).join("SysWOW64").join("vulkan-1.dll");
+        syswow.is_file()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+pub fn enumerate_speech_devices(speech_exe: &Path) -> Result<Vec<SpeechDevice>, String> {
+    let mut cmd = Command::new(speech_exe);
+    cmd.args(["devices", "--json"])
+        .env("SPEECH_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("speech devices の実行に失敗しました: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("speech devices が異常終了しました (code={:?})", output.status.code())
+        } else {
+            format!("speech devices エラー: {}", stderr)
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_speech_devices_json(&stdout)
+}
+
+pub fn parse_fetched_models_table(raw: &str) -> Vec<String> {
+    let mut fetched = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 5 {
+            // 例: irodori-tts-v5-mf  q8_0  1.65  GB  yes  synthesis  ja
+            let name = parts[0];
+            let has_yes = parts.iter().any(|p| p.eq_ignore_ascii_case("yes"));
+            if has_yes && (name.starts_with("irodori-tts-v5-mf")) {
+                if let Ok(norm) = validate_and_normalize_speech_model(Some(name)) {
+                    if !fetched.contains(&norm) {
+                        fetched.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    fetched
+}
+
+pub fn query_fetched_speech_models(speech_exe: &Path) -> Vec<String> {
+    let mut cmd = Command::new(speech_exe);
+    cmd.arg("models")
+        .env("SPEECH_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_fetched_models_table(&stdout)
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn query_speech_binary_version(speech_exe: &Path) -> Option<String> {
+    let mut cmd = Command::new(speech_exe);
+    cmd.arg("--version")
+        .env("SPEECH_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+// ==========================================
+// 共有サービス API 型（将来 MCP ファサード接点）
+// ==========================================
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerKind {
+    InternalMascot,
+    ExternalMcp,
+}
+
+impl Default for CallerKind {
+    fn default() -> Self {
+        CallerKind::InternalMascot
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsPriority {
+    Reply,
+    Notice,
+    Monologue,
+}
+
+impl Default for TtsPriority {
+    fn default() -> Self {
+        TtsPriority::Reply
+    }
+}
+
+impl TtsPriority {
+    pub fn rank(self) -> u8 {
+        match self {
+            TtsPriority::Reply => 0,
+            TtsPriority::Notice => 1,
+            TtsPriority::Monologue => 2,
+        }
+    }
+
+    pub fn from_str_lossy(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("monologue") => TtsPriority::Monologue,
+            Some("notice") => TtsPriority::Notice,
+            _ => TtsPriority::Reply,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TtsPriority::Reply => "reply",
+            TtsPriority::Notice => "notice",
+            TtsPriority::Monologue => "monologue",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpeakRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub caller_kind: CallerKind,
+    #[serde(default)]
+    pub priority: TtsPriority,
+    pub text: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub max_wait_sec: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct CancelRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ActiveLeaseInfo {
+    pub lease_id: String,
+    pub client_id: String,
+    pub priority: String,
+    pub preempted: bool,
+    pub expires_in_sec: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpeechHostStatus {
+    pub ipc_protocol_version: u32,
+    pub app_version: String,
+    pub worker_state: String, // "ready" | "starting" | "stopped" | "error"
+    pub speech_version: Option<String>,
+    pub model: String,
+    pub selected_device: Option<String>,
+    pub available_devices: Vec<SpeechDevice>,
+    pub queue_depth: usize,
+    pub active_synth_client: Option<String>,
+    pub active_lease: Option<ActiveLeaseInfo>,
+    pub loaded_voices: Vec<String>,
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub vram_free_mib: Option<u64>,
+    #[serde(default)]
+    pub vram_total_mib: Option<u64>,
+    #[serde(default)]
+    pub vram_required_mib: u64,
+    #[serde(default)]
+    pub local_tts_bridge_running: bool,
+    #[serde(default)]
+    pub vram_warning: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PlaybackAcquireRequest {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub priority: TtsPriority,
+    #[serde(default)]
+    pub lease_sec: Option<f64>,
+    #[serde(default)]
+    pub max_wait_sec: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PlaybackRenewRequest {
+    pub lease_id: String,
+    #[serde(default)]
+    pub extend_sec: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PlaybackReleaseRequest {
+    pub lease_id: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AddVoiceRequest {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReconfigureRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
+pub fn check_ipc_protocol_compatibility(client_version: u32) -> Result<(), String> {
+    if client_version == IPC_PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(format!(
+            "共有音声ホストとの IPC プロトコルバージョンが一致しません（ホスト: v{}, クライアント: v{}）。Muse / Gemini 両マスコットを終了してから再起動してください。",
+            IPC_PROTOCOL_VERSION, client_version
+        ))
+    }
+}
+
+// ==========================================
+// 優先度付き直列合成キュー（reply > notice > monologue + cancel 割込み）
+// ==========================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SynthSlotAcquireOutcome {
+    Acquired,
+    Expired,
+    QueueFull,
+    Cancelled,
+}
+
+struct QueueWaiter {
+    rank: u8,
+    seq: u64,
+    request_id: String,
+    client_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PartialEq for QueueWaiter {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank && self.seq == other.seq
+    }
+}
+impl Eq for QueueWaiter {}
+impl PartialOrd for QueueWaiter {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for QueueWaiter {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // BinaryHeap は最大ヒープなので、rank 小・seq 小が先頭になるよう反転
+        other
+            .rank
+            .cmp(&self.rank)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct ActiveSynthSlot {
+    request_id: String,
+    client_id: String,
+    priority: TtsPriority,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct SynthQueueInner {
+    active: Option<ActiveSynthSlot>,
+    seq: u64,
+    waiters: BinaryHeap<QueueWaiter>,
+    max_queue_size: usize,
+}
+
+pub struct PrioritySynthQueue {
+    inner: Mutex<SynthQueueInner>,
+    cond: Condvar,
+    on_active_cancel: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+}
+
+impl PrioritySynthQueue {
+    pub fn new(max_queue_size: usize) -> Self {
+        Self {
+            inner: Mutex::new(SynthQueueInner {
+                active: None,
+                seq: 0,
+                waiters: BinaryHeap::new(),
+                max_queue_size: max_queue_size.max(1),
+            }),
+            cond: Condvar::new(),
+            on_active_cancel: Mutex::new(None),
+        }
+    }
+
+    pub fn set_active_cancel_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        if let Ok(mut g) = self.on_active_cancel.lock() {
+            *g = Some(hook);
+        }
+    }
+
+    fn fire_cancel_hook(&self, req_id: &str) {
+        let hook_opt = self.on_active_cancel.lock().ok().and_then(|g| g.clone());
+        if let Some(hook) = hook_opt {
+            hook(req_id);
+        }
+    }
+
+    fn clamp_wait(priority: TtsPriority, requested: Option<f64>) -> Duration {
+        let cap = if priority == TtsPriority::Monologue {
+            MAX_MONOLOGUE_WAIT_CAP_SEC
+        } else {
+            MAX_PRIORITY_WAIT_CAP_SEC
+        };
+        let default_sec = if priority == TtsPriority::Monologue {
+            DEFAULT_MONOLOGUE_MAX_WAIT_SEC
+        } else {
+            DEFAULT_PRIORITY_MAX_WAIT_SEC
+        };
+        let sec = requested
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(default_sec)
+            .min(cap);
+        Duration::from_secs_f64(sec)
+    }
+
+    fn prune_cancelled(waiters: &mut BinaryHeap<QueueWaiter>) {
+        while let Some(top) = waiters.peek() {
+            if top.cancelled.load(Ordering::Acquire) {
+                waiters.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn live_waiters(waiters: &BinaryHeap<QueueWaiter>) -> usize {
+        waiters
+            .iter()
+            .filter(|w| !w.cancelled.load(Ordering::Acquire))
+            .count()
+    }
+
+    pub fn acquire_slot(
+        &self,
+        request_id: &str,
+        client_id: &str,
+        priority: TtsPriority,
+        max_wait_sec: Option<f64>,
+    ) -> (SynthSlotAcquireOutcome, Arc<AtomicBool>) {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Self::clamp_wait(priority, max_wait_sec);
+
+        let mut cancel_active_req_id: Option<String> = None;
+        let mut g = self.inner.lock().unwrap();
+        Self::prune_cancelled(&mut g.waiters);
+
+        // Reply 到着時に Monologue が合成中であれば即座にキャンセル割込みを発火
+        if priority == TtsPriority::Reply {
+            if let Some(ref active) = g.active {
+                if active.priority == TtsPriority::Monologue
+                    && !active.cancel_flag.swap(true, Ordering::AcqRel)
+                {
+                    cancel_active_req_id = Some(active.request_id.clone());
+                }
+            }
+        }
+
+        if g.active.is_none() && g.waiters.is_empty() {
+            g.active = Some(ActiveSynthSlot {
+                request_id: request_id.to_string(),
+                client_id: client_id.to_string(),
+                priority,
+                cancel_flag: cancel_flag.clone(),
+            });
+            drop(g);
+            if let Some(cid) = cancel_active_req_id {
+                self.fire_cancel_hook(&cid);
+            }
+            return (SynthSlotAcquireOutcome::Acquired, cancel_flag);
+        }
+
+        if Self::live_waiters(&g.waiters) >= g.max_queue_size {
+            drop(g);
+            if let Some(cid) = cancel_active_req_id {
+                self.fire_cancel_hook(&cid);
+            }
+            return (SynthSlotAcquireOutcome::QueueFull, cancel_flag);
+        }
+
+        g.seq = g.seq.saturating_add(1);
+        let my_seq = g.seq;
+        g.waiters.push(QueueWaiter {
+            rank: priority.rank(),
+            seq: my_seq,
+            request_id: request_id.to_string(),
+            client_id: client_id.to_string(),
+            cancelled: cancel_flag.clone(),
+        });
+
+        if let Some(cid) = cancel_active_req_id {
+            drop(g);
+            self.fire_cancel_hook(&cid);
+            g = self.inner.lock().unwrap();
+        }
+
+        loop {
+            Self::prune_cancelled(&mut g.waiters);
+            if cancel_flag.load(Ordering::Acquire) {
+                self.cond.notify_all();
+                return (SynthSlotAcquireOutcome::Cancelled, cancel_flag);
+            }
+            if g.active.is_none() {
+                if let Some(top) = g.waiters.peek() {
+                    if top.seq == my_seq {
+                        g.waiters.pop();
+                        g.active = Some(ActiveSynthSlot {
+                            request_id: request_id.to_string(),
+                            client_id: client_id.to_string(),
+                            priority,
+                            cancel_flag: cancel_flag.clone(),
+                        });
+                        return (SynthSlotAcquireOutcome::Acquired, cancel_flag);
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                cancel_flag.store(true, Ordering::Release);
+                Self::prune_cancelled(&mut g.waiters);
+                self.cond.notify_all();
+                return (SynthSlotAcquireOutcome::Expired, cancel_flag);
+            }
+            let remaining = deadline - now;
+            let (guard, _) = self.cond.wait_timeout(g, remaining).unwrap();
+            g = guard;
+        }
+    }
+
+    pub fn release_slot(&self, request_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(ref active) = g.active {
+            if active.request_id == request_id {
+                g.active = None;
+            }
+        }
+        Self::prune_cancelled(&mut g.waiters);
+        self.cond.notify_all();
+    }
+
+    pub fn cancel(&self, req: &CancelRequest) -> Vec<String> {
+        let mut cancelled_ids = Vec::new();
+        let mut active_to_interrupt: Option<String> = None;
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            for w in g.waiters.iter() {
+                let match_req = req
+                    .request_id
+                    .as_deref()
+                    .map(|id| w.request_id == id)
+                    .unwrap_or(false);
+                let match_client = req
+                    .client_id
+                    .as_deref()
+                    .map(|cid| w.client_id == cid)
+                    .unwrap_or(false);
+                if match_req || match_client {
+                    if !w.cancelled.swap(true, Ordering::AcqRel) {
+                        cancelled_ids.push(w.request_id.clone());
+                    }
+                }
+            }
+            if let Some(ref active) = g.active {
+                let match_req = req
+                    .request_id
+                    .as_deref()
+                    .map(|id| active.request_id == id)
+                    .unwrap_or(false);
+                let match_client = req
+                    .client_id
+                    .as_deref()
+                    .map(|cid| active.client_id == cid)
+                    .unwrap_or(false);
+                if match_req || match_client {
+                    active.cancel_flag.store(true, Ordering::Release);
+                    active_to_interrupt = Some(active.request_id.clone());
+                    cancelled_ids.push(active.request_id.clone());
+                }
+            }
+            Self::prune_cancelled(&mut g.waiters);
+            self.cond.notify_all();
+        }
+
+        if let Some(id) = active_to_interrupt {
+            self.fire_cancel_hook(&id);
+        }
+        cancelled_ids
+    }
+
+    pub fn cancel_all(&self) -> Vec<String> {
+        let mut cancelled_ids = Vec::new();
+        let mut active_to_interrupt: Option<String> = None;
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            for w in g.waiters.iter() {
+                if !w.cancelled.swap(true, Ordering::AcqRel) {
+                    cancelled_ids.push(w.request_id.clone());
+                }
+            }
+            if let Some(ref active) = g.active {
+                active.cancel_flag.store(true, Ordering::Release);
+                active_to_interrupt = Some(active.request_id.clone());
+                cancelled_ids.push(active.request_id.clone());
+            }
+            Self::prune_cancelled(&mut g.waiters);
+            self.cond.notify_all();
+        }
+
+        if let Some(id) = active_to_interrupt {
+            self.fire_cancel_hook(&id);
+        }
+        cancelled_ids
+    }
+
+    pub fn queue_depth_and_active(&self) -> (usize, Option<String>) {
+        let g = self.inner.lock().unwrap();
+        let depth = Self::live_waiters(&g.waiters);
+        let active_client = g.active.as_ref().map(|a| a.client_id.clone());
+        (depth, active_client)
+    }
+}
+
+// ==========================================
+// 再生ターン Lease 調停（TTL 自動回収・reply→monologue バージイン）
+// ==========================================
+
+#[derive(Clone, Debug)]
+struct ActivePlaybackLease {
+    lease_id: String,
+    client_id: String,
+    priority: TtsPriority,
+    expires_at: Instant,
+    preempted: bool,
+    preempt_deadline: Option<Instant>,
+}
+
+struct LeaseWaiter {
+    rank: u8,
+    seq: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PartialEq for LeaseWaiter {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank && self.seq == other.seq
+    }
+}
+impl Eq for LeaseWaiter {}
+impl PartialOrd for LeaseWaiter {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for LeaseWaiter {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .rank
+            .cmp(&self.rank)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct PlaybackTurnInner {
+    active: Option<ActivePlaybackLease>,
+    seq: u64,
+    waiters: BinaryHeap<LeaseWaiter>,
+    preempt_grace: Duration,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlaybackLeaseGrant {
+    pub status: String, // "acquired" | "skipped" | "fallback_play"
+    pub lease_id: Option<String>,
+    pub expires_in_sec: Option<f64>,
+    pub preempted: bool,
+    pub fallback_play: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlaybackLeaseRenew {
+    pub ok: bool,
+    pub preempted: bool,
+    pub expires_in_sec: Option<f64>,
+}
+
+pub struct PlaybackTurnManager {
+    inner: Mutex<PlaybackTurnInner>,
+    cond: Condvar,
+}
+
+impl PlaybackTurnManager {
+    pub fn new(preempt_grace_sec: f64) -> Self {
+        Self {
+            inner: Mutex::new(PlaybackTurnInner {
+                active: None,
+                seq: 0,
+                waiters: BinaryHeap::new(),
+                preempt_grace: Duration::from_secs_f64(preempt_grace_sec.max(0.05)),
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn clamp_lease(raw: Option<f64>) -> Duration {
+        let sec = raw
+            .filter(|v| v.is_finite())
+            .unwrap_or(DEFAULT_PLAYBACK_LEASE_SEC)
+            .clamp(MIN_PLAYBACK_LEASE_SEC, MAX_PLAYBACK_LEASE_SEC);
+        Duration::from_secs_f64(sec)
+    }
+
+    fn clamp_wait(priority: TtsPriority, raw: Option<f64>) -> Duration {
+        let cap = if priority == TtsPriority::Monologue {
+            MAX_MONOLOGUE_WAIT_CAP_SEC
+        } else {
+            MAX_PRIORITY_WAIT_CAP_SEC
+        };
+        let default_sec = if priority == TtsPriority::Monologue {
+            DEFAULT_MONOLOGUE_MAX_WAIT_SEC
+        } else {
+            DEFAULT_PRIORITY_MAX_WAIT_SEC
+        };
+        let sec = raw
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(default_sec)
+            .min(cap);
+        Duration::from_secs_f64(sec)
+    }
+
+    fn prune_expired(inner: &mut PlaybackTurnInner, now: Instant) {
+        if let Some(ref active) = inner.active {
+            if now >= active.expires_at {
+                inner.active = None;
+                return;
+            }
+            if active.preempted {
+                if let Some(pdl) = active.preempt_deadline {
+                    if now >= pdl {
+                        inner.active = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune_cancelled(waiters: &mut BinaryHeap<LeaseWaiter>) {
+        while let Some(top) = waiters.peek() {
+            if top.cancelled.load(Ordering::Acquire) {
+                waiters.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn maybe_barge_in(inner: &mut PlaybackTurnInner, req_prio: TtsPriority, now: Instant) {
+        if req_prio != TtsPriority::Reply {
+            return;
+        }
+        let grace = inner.preempt_grace;
+        if let Some(ref mut active) = inner.active {
+            if active.priority == TtsPriority::Monologue && !active.preempted {
+                active.preempted = true;
+                active.preempt_deadline = Some(active.expires_at.min(now + grace));
+            }
+        }
+    }
+
+    fn grant_locked(
+        inner: &mut PlaybackTurnInner,
+        client_id: &str,
+        priority: TtsPriority,
+        lease: Duration,
+        now: Instant,
+    ) -> PlaybackLeaseGrant {
+        let lease_id = Uuid::new_v4().simple().to_string();
+        inner.active = Some(ActivePlaybackLease {
+            lease_id: lease_id.clone(),
+            client_id: client_id.to_string(),
+            priority,
+            expires_at: now + lease,
+            preempted: false,
+            preempt_deadline: None,
+        });
+        PlaybackLeaseGrant {
+            status: "acquired".to_string(),
+            lease_id: Some(lease_id),
+            expires_in_sec: Some(lease.as_secs_f64()),
+            preempted: false,
+            fallback_play: false,
+        }
+    }
+
+    pub fn acquire(&self, req: &PlaybackAcquireRequest) -> PlaybackLeaseGrant {
+        let clean_client = if req.client_id.trim().is_empty() {
+            "default"
+        } else {
+            req.client_id.trim()
+        };
+        let lease = Self::clamp_lease(req.lease_sec);
+        let wait_limit = Self::clamp_wait(req.priority, req.max_wait_sec);
+        let deadline = Instant::now() + wait_limit;
+
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        Self::prune_expired(&mut g, now);
+        Self::prune_cancelled(&mut g.waiters);
+
+        if g.active.is_none() && g.waiters.is_empty() {
+            return Self::grant_locked(&mut g, clean_client, req.priority, lease, now);
+        }
+
+        Self::maybe_barge_in(&mut g, req.priority, now);
+        self.cond.notify_all();
+
+        g.seq = g.seq.saturating_add(1);
+        let my_seq = g.seq;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        g.waiters.push(LeaseWaiter {
+            rank: req.priority.rank(),
+            seq: my_seq,
+            cancelled: cancelled.clone(),
+        });
+
+        loop {
+            let now = Instant::now();
+            Self::prune_expired(&mut g, now);
+            Self::prune_cancelled(&mut g.waiters);
+
+            if g.active.is_none() {
+                if let Some(top) = g.waiters.peek() {
+                    if top.seq == my_seq {
+                        g.waiters.pop();
+                        return Self::grant_locked(&mut g, clean_client, req.priority, lease, now);
+                    }
+                }
+            }
+
+            Self::maybe_barge_in(&mut g, req.priority, now);
+
+            if now >= deadline {
+                cancelled.store(true, Ordering::Release);
+                Self::prune_cancelled(&mut g.waiters);
+                self.cond.notify_all();
+                if req.priority == TtsPriority::Monologue {
+                    return PlaybackLeaseGrant {
+                        status: "skipped".to_string(),
+                        lease_id: None,
+                        expires_in_sec: None,
+                        preempted: false,
+                        fallback_play: false,
+                    };
+                }
+                return PlaybackLeaseGrant {
+                    status: "fallback_play".to_string(),
+                    lease_id: None,
+                    expires_in_sec: None,
+                    preempted: false,
+                    fallback_play: true,
+                };
+            }
+
+            let mut next_wake = deadline - now;
+            if let Some(ref active) = g.active {
+                let target = active
+                    .preempt_deadline
+                    .filter(|_| active.preempted)
+                    .unwrap_or(active.expires_at);
+                let until = target.saturating_duration_since(now).max(Duration::from_millis(5));
+                if until < next_wake {
+                    next_wake = until;
+                }
+            }
+            let (guard, _) = self.cond.wait_timeout(g, next_wake).unwrap();
+            g = guard;
+        }
+    }
+
+    pub fn renew(&self, req: &PlaybackRenewRequest) -> PlaybackLeaseRenew {
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        Self::prune_expired(&mut g, now);
+        let Some(ref mut active) = g.active else {
+            return PlaybackLeaseRenew {
+                ok: false,
+                preempted: false,
+                expires_in_sec: None,
+            };
+        };
+        if active.lease_id != req.lease_id {
+            return PlaybackLeaseRenew {
+                ok: false,
+                preempted: false,
+                expires_in_sec: None,
+            };
+        }
+        if active.preempted {
+            return PlaybackLeaseRenew {
+                ok: true,
+                preempted: true,
+                expires_in_sec: Some(
+                    active
+                        .preempt_deadline
+                        .unwrap_or(active.expires_at)
+                        .saturating_duration_since(now)
+                        .as_secs_f64(),
+                ),
+            };
+        }
+        let extend = Self::clamp_lease(req.extend_sec);
+        active.expires_at = now + extend;
+        PlaybackLeaseRenew {
+            ok: true,
+            preempted: false,
+            expires_in_sec: Some(extend.as_secs_f64()),
+        }
+    }
+
+    pub fn release(&self, lease_id: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let released = if let Some(ref active) = g.active {
+            if active.lease_id == lease_id {
+                g.active = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if released {
+            self.cond.notify_all();
+        }
+        released
+    }
+
+    pub fn active_info(&self) -> Option<ActiveLeaseInfo> {
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        Self::prune_expired(&mut g, now);
+        g.active.as_ref().map(|a| ActiveLeaseInfo {
+            lease_id: a.lease_id.clone(),
+            client_id: a.client_id.clone(),
+            priority: a.priority.as_str().to_string(),
+            preempted: a.preempted,
+            expires_in_sec: a.expires_at.saturating_duration_since(now).as_secs_f64(),
+        })
+    }
+}
+
+// ==========================================
+// PCM 16-bit mono → WAV エンコーダ
+// ==========================================
+
+pub fn encode_pcm16_mono_to_wav(pcm_le_bytes: &[u8], sample_rate: u32) -> Vec<u8> {
+    let data_len = pcm_le_bytes.len() as u32;
+    let riff_size = 36u32.saturating_add(data_len);
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut wav = Vec::with_capacity(44 + pcm_le_bytes.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm_le_bytes);
+    wav
+}
+
+// ==========================================
+// Windows Job Object（親終了時に speech worker 孤児プロセスを確実に自動終了）
+// ==========================================
+
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct WinJobObject {
+        handle: HANDLE,
+    }
+
+    unsafe impl Send for WinJobObject {}
+    unsafe impl Sync for WinJobObject {}
+
+    impl WinJobObject {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
+            }
+        }
+
+        pub fn assign_child(&self, child: &Child) {
+            unsafe {
+                let proc_handle = child.as_raw_handle() as HANDLE;
+                let _ = AssignProcessToJobObject(self.handle, proc_handle);
+            }
+        }
+    }
+
+    impl Drop for WinJobObject {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_job {
+    use std::process::Child;
+    pub struct WinJobObject;
+    impl WinJobObject {
+        pub fn new() -> Option<Self> {
+            Some(Self)
+        }
+        pub fn assign_child(&self, _child: &Child) {}
+    }
+}
+
+pub fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+// ==========================================
+// GPU 空き VRAM 監視 ＆ LocalTTSBridge 併用検知（P0-2）
+// ==========================================
+
+pub fn required_vram_mib_for_model(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("f16") {
+        VRAM_REQUIRED_MIB_F16
+    } else {
+        VRAM_REQUIRED_MIB_Q8_0
+    }
+}
+
+/// `nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits` の出力を解析する。
+/// 複数 GPU の場合は `memory.total` が最大の GPU（ディスクリート GPU 想定）の `(free_mib, total_mib)` を返す。
+pub fn parse_nvidia_smi_vram_csv(raw: &str) -> Option<(u64, u64)> {
+    let mut best: Option<(u64, u64)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',').map(|s| s.trim());
+        let free_mib = parts.next()?.parse::<u64>().ok()?;
+        let total_mib = parts.next()?.parse::<u64>().ok()?;
+        if total_mib == 0 {
+            continue;
+        }
+        match best {
+            Some((_, best_total)) if best_total >= total_mib => {}
+            _ => best = Some((free_mib, total_mib)),
+        }
+    }
+    best
+}
+
+/// 選択 GPU のリアルタイム空き VRAM / 総 VRAM（MiB）を取得する。
+/// NVIDIA GPU では `nvidia-smi` の実測値を優先し、非 NVIDIA GPU または取得不能時は `speech devices` 報告値へフォールバックする。
+pub fn query_live_gpu_vram_mib(selected_device: Option<&SpeechDevice>) -> (Option<u64>, Option<u64>) {
+    let is_cpu = selected_device
+        .map(|d| d.kind.eq_ignore_ascii_case("cpu"))
+        .unwrap_or(false);
+    if is_cpu {
+        return (None, None);
+    }
+
+    let prefer_nvidia_smi = selected_device
+        .map(|d| d.description.to_ascii_lowercase().contains("nvidia") || d.kind.eq_ignore_ascii_case("gpu"))
+        .unwrap_or(true);
+
+    if prefer_nvidia_smi {
+        let mut cmd = Command::new("nvidia-smi");
+        cmd.args([
+            "--query-gpu=memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some((free_mib, total_mib)) = parse_nvidia_smi_vram_csv(&text) {
+                    return (Some(free_mib), Some(total_mib));
+                }
+            }
+        }
+    }
+
+    if let Some(dev) = selected_device {
+        let free = if dev.memory_free > 0 {
+            Some(dev.memory_free / (1024 * 1024))
+        } else {
+            None
+        };
+        let total = if dev.memory_total > 0 {
+            Some(dev.memory_total / (1024 * 1024))
+        } else {
+            None
+        };
+        return (free, total);
+    }
+
+    (None, None)
+}
+
+/// 既定ポート（127.0.0.1:8080）で LocalTTSBridge が稼働中かを低負荷・短タイムアウトで検知する。
+/// ユーザーが稼働中のブリッジを自動終了させることはせず、VRAM 競合案内の判定にのみ使用する。
+pub fn is_local_tts_bridge_running() -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], 8080).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 2048];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let resp = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+    resp.contains("200 ok")
+        && (resp.contains("localttsbridge") || resp.contains("irodori") || resp.contains("voicevox"))
+}
+
+/// GPU 空き VRAM および LocalTTSBridge 同時起動状況から警告文を評価する。
+pub fn evaluate_speech_vram_warning(
+    model: &str,
+    vram_free_mib: Option<u64>,
+    vram_total_mib: Option<u64>,
+    local_tts_bridge_running: bool,
+) -> Option<String> {
+    let required_mib = required_vram_mib_for_model(model);
+    if let Some(free_mib) = vram_free_mib {
+        if free_mib < required_mib {
+            if local_tts_bridge_running {
+                return Some(format!(
+                    "GPU の空き VRAM が不足しています（空き {} MiB / 推奨 {} MiB 以上）。LocalTTSBridge が同時起動しているため VRAM が競合し、音声合成が大幅に低速化する可能性があります。内蔵 speech.cpp を使う場合は LocalTTSBridge を終了することをおすすめします。",
+                    free_mib, required_mib
+                ));
+            }
+            return Some(format!(
+                "GPU の空き VRAM が不足しています（空き {} MiB / 推奨 {} MiB 以上）。他の GPU アプリ（ゲーム・動画編集・ローカル AI 等）が VRAM を使用しているため、システムメモリへ溢れて音声合成が遅くなる可能性があります。",
+                free_mib, required_mib
+            ));
+        }
+    }
+    if local_tts_bridge_running {
+        let low_vram_gpu = vram_total_mib.map(|t| t <= 6144).unwrap_or(true);
+        if low_vram_gpu {
+            return Some(
+                "LocalTTSBridge が同時起動中です。VRAM 6GB 以下の GPU では内蔵 speech.cpp と VRAM が競合して音声合成が大幅に遅くなる恐れがあるため、併用しない場合は LocalTTSBridge を終了することをおすすめします。"
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+// ==========================================
+// speech worker JSON Lines サブプロセス管理
+// ==========================================
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkerSynthLineAction {
+    Ignore,
+    Progress,
+    Chunk(Vec<u8>),
+    End { stop: String },
+    Cancelled,
+    Error { code: String, message: String },
+}
+
+/// `speech worker` プロトコル 4 の 1 行 JSON を解釈する（`type == "cancelled"` を含む）。
+pub fn parse_worker_synth_line(line: &str, req_id: &str) -> Result<WorkerSynthLineAction, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("synthesize 応答 JSON 不正: {}", e))?;
+
+    let msg_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if msg_id != req_id {
+        return Ok(WorkerSynthLineAction::Ignore);
+    }
+    match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "chunk" => {
+            if let Some(b64) = val.get("pcm").and_then(|v| v.as_str()) {
+                if let Ok(decoded) = BASE64_STANDARD.decode(b64) {
+                    return Ok(WorkerSynthLineAction::Chunk(decoded));
+                }
+            }
+            Ok(WorkerSynthLineAction::Ignore)
+        }
+        "progress" => Ok(WorkerSynthLineAction::Progress),
+        "cancelled" => Ok(WorkerSynthLineAction::Cancelled),
+        "end" => {
+            let stop = val
+                .get("stop")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(WorkerSynthLineAction::End { stop })
+        }
+        "error" => {
+            let code = val
+                .pointer("/error/code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("error")
+                .to_string();
+            let message = val
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("synthesis error")
+                .to_string();
+            Ok(WorkerSynthLineAction::Error { code, message })
+        }
+        _ => Ok(WorkerSynthLineAction::Ignore),
+    }
+}
+
+pub struct SpeechWorkerProcess {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout_rx: Receiver<Result<Option<String>, String>>,
+    _job: Option<win_job::WinJobObject>,
+    pub sample_rate: u32,
+    pub speech_version: Option<String>,
+    pub loaded_voices: HashMap<String, PathBuf>,
+}
+
+impl SpeechWorkerProcess {
+    fn spawn_stdout_reader(stdout: std::process::ChildStdout) -> Receiver<Result<Option<String>, String>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    pub fn spawn(
+        speech_exe: &Path,
+        normalized_model: &str,
+        device_name: Option<&str>,
+        initial_voices: &[(String, PathBuf)],
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(speech_exe);
+        cmd.arg("worker")
+            .arg(speech_cli_model_arg(normalized_model))
+            .env("SPEECH_NO_UPDATE_CHECK", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if let Some(dev) = device_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cmd.arg("--device").arg(dev);
+        }
+
+        let mut loaded_voices = HashMap::new();
+        for (vname, vpath) in initial_voices {
+            if vpath.is_file() {
+                cmd.arg("--add-voice")
+                    .arg(format!("{}={}", vname, vpath.display()));
+                loaded_voices.insert(vname.clone(), vpath.clone());
+            }
+        }
+        apply_no_window(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("speech worker の起動に失敗しました: {}", e))?;
+
+        let job = win_job::WinJobObject::new();
+        if let Some(ref j) = job {
+            j.assign_child(&child);
+        }
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "speech worker stdin の取得に失敗しました".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "speech worker stdout の取得に失敗しました".to_string())?;
+        let stdout_rx = Self::spawn_stdout_reader(stdout);
+
+        // 最初の 1 行で ready / fatal を待機（タイムアウト付き）
+        let line = match stdout_rx.recv_timeout(Duration::from_secs(WORKER_READY_TIMEOUT_SEC)) {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("speech worker が ready を返さずに終了しました（モデル未取得または Vulkan 非対応の可能性があります）".to_string());
+            }
+            Ok(Err(e)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("speech worker ready 待機中にエラー: {}", e));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "speech worker の起動がタイムアウトしました（{} 秒）",
+                    WORKER_READY_TIMEOUT_SEC
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("speech worker の標準出力チャネルが切断されました".to_string());
+            }
+        };
+
+        let val: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("speech worker の起動応答 JSON が不正です: {} (raw={})", e, line.trim())
+        })?;
+
+        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if msg_type == "fatal" {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err_msg = val
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown fatal error");
+            return Err(format!("speech worker 起動失敗: {}", err_msg));
+        }
+        if msg_type != "ready" {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "speech worker から予期しない起動メッセージを受信しました: {}",
+                msg_type
+            ));
+        }
+
+        let sample_rate = val
+            .pointer("/model/sample_rate")
+            .and_then(|v| v.as_u64())
+            .map(|r| r as u32)
+            .unwrap_or(48000);
+        let speech_version = val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        Ok(Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout_rx,
+            _job: job,
+            sample_rate,
+            speech_version,
+            loaded_voices,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn stdin_handle(&self) -> Arc<Mutex<ChildStdin>> {
+        self.stdin.clone()
+    }
+
+    pub fn send_json_line(stdin: &Arc<Mutex<ChildStdin>>, val: &serde_json::Value) -> Result<(), String> {
+        let mut serialized = serde_json::to_string(val)
+            .map_err(|e| format!("worker JSON シリアライズ失敗: {}", e))?;
+        serialized.push('\n');
+        let mut guard = stdin
+            .lock()
+            .map_err(|_| "worker stdin lock poisoned".to_string())?;
+        guard
+            .write_all(serialized.as_bytes())
+            .and_then(|_| guard.flush())
+            .map_err(|e| format!("worker stdin 書き込み失敗: {}", e))
+    }
+
+    pub fn add_voice(&mut self, name: &str, path: &Path) -> Result<(), String> {
+        let req_id = format!("voice-{}", Uuid::new_v4().simple());
+        let msg = serde_json::json!({
+            "type": "add_voice",
+            "id": req_id,
+            "name": name,
+            "path": path.to_string_lossy().to_string(),
+        });
+        Self::send_json_line(&self.stdin, &msg)?;
+
+        let deadline = Instant::now() + Duration::from_secs(WORKER_ADD_VOICE_TIMEOUT_SEC);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                self.shutdown();
+                return Err(format!(
+                    "参照音声 '{}' の登録がタイムアウトしました（{} 秒）",
+                    name, WORKER_ADD_VOICE_TIMEOUT_SEC
+                ));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            let line = match self.stdout_rx.recv_timeout(wait) {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => {
+                    return Err("add_voice 処理中に speech worker が終了しました".to_string());
+                }
+                Ok(Err(e)) => {
+                    return Err(format!("add_voice 応答読み込み失敗: {}", e));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("add_voice 処理中に speech worker が切断されました".to_string());
+                }
+            };
+            let val: serde_json::Value = serde_json::from_str(line.trim())
+                .map_err(|e| format!("add_voice 応答 JSON 不正: {}", e))?;
+            let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id != req_id {
+                continue;
+            }
+            match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "end" => {
+                    self.loaded_voices.insert(name.to_string(), path.to_path_buf());
+                    return Ok(());
+                }
+                "cancelled" => {
+                    return Err(format!("参照音声 '{}' の登録がキャンセルされました", name));
+                }
+                "error" => {
+                    let msg = val
+                        .pointer("/error/message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("add_voice error");
+                    return Err(format!("参照音声 '{}' の登録に失敗しました: {}", name, msg));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 1 リクエストの合成を実行し、WAV バイト列を返す（`cancel_flag` / `host_shutdown_flag` / タイムアウト時は確実に抜ける）。
+    pub fn synthesize_wav(
+        &mut self,
+        req_id: &str,
+        text: &str,
+        voice: &str,
+        instructions: Option<&str>,
+        cancel_flag: &Arc<AtomicBool>,
+        host_shutdown_flag: Option<&Arc<AtomicBool>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_string(), serde_json::json!("synthesize"));
+        obj.insert("id".to_string(), serde_json::json!(req_id));
+        obj.insert("text".to_string(), serde_json::json!(text));
+        obj.insert("voice".to_string(), serde_json::json!(voice));
+        if let Some(inst) = instructions.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !inst.eq_ignore_ascii_case("none") {
+                obj.insert("instructions".to_string(), serde_json::json!(inst));
+            }
+        }
+
+        Self::send_json_line(&self.stdin, &serde_json::Value::Object(obj))?;
+
+        let mut pcm_bytes: Vec<u8> = Vec::new();
+        let mut last_activity = Instant::now();
+        let mut cancel_seen_at: Option<Instant> = None;
+
+        loop {
+            if let Some(sf) = host_shutdown_flag {
+                if sf.load(Ordering::Acquire) {
+                    self.shutdown();
+                    return Ok(None);
+                }
+            }
+            if cancel_flag.load(Ordering::Acquire) && cancel_seen_at.is_none() {
+                cancel_seen_at = Some(Instant::now());
+            }
+            if let Some(since) = cancel_seen_at {
+                if since.elapsed() >= Duration::from_millis(WORKER_CANCEL_GRACE_MS) {
+                    // キャンセル応答が猶予内に返らない場合はワーカーを強制終了してデッドロックを防ぐ
+                    self.shutdown();
+                    return Ok(None);
+                }
+            }
+            if last_activity.elapsed() >= Duration::from_secs(WORKER_SYNTH_IDLE_TIMEOUT_SEC) {
+                self.shutdown();
+                return Err(format!(
+                    "speech worker からの応答が {} 秒間途絶えたため再起動します",
+                    WORKER_SYNTH_IDLE_TIMEOUT_SEC
+                ));
+            }
+
+            let line = match self.stdout_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ok(Some(l))) => {
+                    last_activity = Instant::now();
+                    l
+                }
+                Ok(Ok(None)) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    return Err("合成中に speech worker が予期せず終了しました".to_string());
+                }
+                Ok(Err(e)) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    return Err(format!("synthesize 応答読み込み失敗: {}", e));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    return Err("合成中に speech worker の出力が切断されました".to_string());
+                }
+            };
+
+            match parse_worker_synth_line(&line, req_id)? {
+                WorkerSynthLineAction::Ignore | WorkerSynthLineAction::Progress => {}
+                WorkerSynthLineAction::Chunk(decoded) => {
+                    if !cancel_flag.load(Ordering::Acquire) {
+                        pcm_bytes.extend_from_slice(&decoded);
+                    }
+                }
+                WorkerSynthLineAction::Cancelled => {
+                    return Ok(None);
+                }
+                WorkerSynthLineAction::End { stop } => {
+                    if cancel_flag.load(Ordering::Acquire) || stop == "cancelled" || pcm_bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(encode_pcm16_mono_to_wav(&pcm_bytes, self.sample_rate)));
+                }
+                WorkerSynthLineAction::Error { code, message } => {
+                    if cancel_flag.load(Ordering::Acquire) || code == "cancelled" {
+                        return Ok(None);
+                    }
+                    return Err(format!("speech worker 合成エラー ({}): {}", code, message));
+                }
+            }
+        }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for SpeechWorkerProcess {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ==========================================
+// 共通データディレクトリ・バイナリ・モデル・音声ユーティリティ
+// ==========================================
+
+pub fn shared_speech_data_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("works.mowthow.desktop-mascot");
+            }
+        }
+    }
+    std::env::temp_dir().join("works.mowthow.desktop-mascot")
+}
+
+pub fn speech_runtime_dir() -> PathBuf {
+    shared_speech_data_root()
+        .join("speech_runtime")
+        .join(format!("v{}", SPEECH_CPP_PINNED_VERSION))
+}
+
+pub fn managed_speech_exe_path() -> PathBuf {
+    speech_runtime_dir().join("speech.exe")
+}
+
+pub fn shared_voices_dir() -> PathBuf {
+    shared_speech_data_root().join("voices")
+}
+
+pub fn speech_host_info_file_path() -> PathBuf {
+    shared_speech_data_root().join("speech_host.json")
+}
+
+pub fn legacy_local_tts_bridge_voices_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var("LOCALAPPDATA").ok()?;
+        let dir = PathBuf::from(local)
+            .join("LocalTTSBridge")
+            .join("irodori_server")
+            .join("server")
+            .join("voices");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// 利用可能な `speech.exe` を解決する（マスコット管理の固定版を最優先、未導入時は公式インストーラ配置も検出）。
+pub fn resolve_speech_exe_path() -> Option<PathBuf> {
+    let managed = managed_speech_exe_path();
+    if managed.is_file() {
+        return Some(managed);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let official = PathBuf::from(local)
+                .join("Programs")
+                .join("speech.cpp")
+                .join("current")
+                .join("speech.exe");
+            if official.is_file() {
+                return Some(official);
+            }
+        }
+    }
+    None
+}
+
+/// 登録済み参照音声（`.voice.gguf` 優先、なければ `.wav`）を一覧化する。
+pub fn list_shared_voices_in_dir(voices_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut map: HashMap<String, PathBuf> = HashMap::new();
+    let Ok(entries) = fs::read_dir(voices_dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if let Some(stem) = lower.strip_suffix(".voice.gguf") {
+            // 元の大小文字を保持した stem を抽出
+            let orig_stem = &fname[..fname.len() - ".voice.gguf".len()];
+            if !stem.is_empty() {
+                map.insert(orig_stem.to_string(), path);
+            }
+        } else if lower.ends_with(".wav") {
+            let orig_stem = &fname[..fname.len() - 4];
+            if !orig_stem.is_empty() && !map.contains_key(orig_stem) {
+                map.insert(orig_stem.to_string(), path);
+            }
+        }
+    }
+    let mut items: Vec<(String, PathBuf)> = map.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
+pub fn list_legacy_bridge_wav_voices() -> Vec<(String, PathBuf)> {
+    let Some(dir) = legacy_local_tts_bridge_voices_dir() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("wav"))
+                    .unwrap_or(false)
+            {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if !stem.trim().is_empty() {
+                        out.push((stem.to_string(), path));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 参照 WAV を `speech.exe voice` で `.voice.gguf` に事前変換（読込 <0.03s 化）する。
+pub fn convert_wav_to_voice_gguf(
+    speech_exe: &Path,
+    normalized_model: &str,
+    voice_name: &str,
+    wav_path: &Path,
+    dest_dir: &Path,
+) -> Result<PathBuf, String> {
+    let clean_name: String = voice_name
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean_name.is_empty() || clean_name.eq_ignore_ascii_case("none") {
+        return Err("無効な音声名です（英数字・ハイフン・アンダースコアのみ、none 不可）".to_string());
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("音声保存フォルダの作成に失敗しました: {}", e))?;
+
+    let out_gguf = dest_dir.join(format!("{}.voice.gguf", clean_name));
+    let mut cmd = Command::new(speech_exe);
+    cmd.arg("voice")
+        .arg(speech_cli_model_arg(normalized_model))
+        .arg(wav_path)
+        .arg(&out_gguf)
+        .env("SPEECH_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("speech voice の実行に失敗しました: {}", e))?;
+    if !output.status.success() || !out_gguf.is_file() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("音声ファイル '{}' の変換に失敗しました", clean_name)
+        } else {
+            format!("音声ファイル '{}' の変換に失敗しました: {}", clean_name, stderr)
+        });
+    }
+    Ok(out_gguf)
+}
+
+/// 固定バージョン `speech-0.17.0-windows-x64-vulkan.zip` をダウンロード＋SHA-256 検証＋展開する。
+pub fn download_and_install_pinned_speech_binary<F>(
+    cancel_flag: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(&str, u8, &str),
+{
+    let target_exe = managed_speech_exe_path();
+    if target_exe.is_file() {
+        on_progress("binary", 100, "speech.exe (v0.17.0) は導入済みです");
+        return Ok(target_exe);
+    }
+
+    let runtime_parent = shared_speech_data_root().join("speech_runtime");
+    fs::create_dir_all(&runtime_parent)
+        .map_err(|e| format!("speech_runtime フォルダの作成に失敗しました: {}", e))?;
+
+    let zip_part = runtime_parent.join(format!("{}.part", SPEECH_CPP_WIN_ZIP_NAME));
+    on_progress(
+        "binary",
+        10,
+        &format!("speech.cpp v{} (28.8 MB) をダウンロード中...", SPEECH_CPP_PINNED_VERSION),
+    );
+
+    let mut curl_cmd = Command::new("curl.exe");
+    curl_cmd
+        .args([
+            "-fsSL",
+            "-C",
+            "-",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "15",
+            "-o",
+            &zip_part.to_string_lossy(),
+            SPEECH_CPP_WIN_ZIP_URL,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut curl_cmd);
+
+    let mut child = curl_cmd
+        .spawn()
+        .map_err(|e| format!("curl.exe の起動に失敗しました: {}", e))?;
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("セットアップをキャンセルしました".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!(
+                        "speech.cpp v{} のダウンロードに失敗しました（終了コード: {:?}）。ネットワーク接続を確認して再試行してください（途中から再開できます）。",
+                        SPEECH_CPP_PINNED_VERSION,
+                        status.code()
+                    ));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Err(e) => return Err(format!("ダウンロード監視エラー: {}", e)),
+        }
+    }
+
+    on_progress("binary", 70, "SHA-256 チェックサムを検証中...");
+    let actual_sha = sha256_file_hex(&zip_part)?;
+    if !actual_sha.eq_ignore_ascii_case(SPEECH_CPP_WIN_ZIP_SHA256) {
+        let _ = fs::remove_file(&zip_part);
+        return Err(format!(
+            "speech.cpp バイナリの SHA-256 検証に失敗しました（期待: {}, 実際: {}）。ダウンロードを破棄しました。",
+            SPEECH_CPP_WIN_ZIP_SHA256, actual_sha
+        ));
+    }
+
+    on_progress("binary", 85, "speech.exe を展開中...");
+    let staging_dir = runtime_parent.join(format!("staging_{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("展開用一時フォルダの作成に失敗しました: {}", e))?;
+
+    let mut tar_cmd = Command::new("tar.exe");
+    tar_cmd
+        .args([
+            "-xf",
+            &zip_part.to_string_lossy(),
+            "-C",
+            &staging_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut tar_cmd);
+
+    let tar_out = tar_cmd
+        .output()
+        .map_err(|e| format!("ZIP 展開に失敗しました: {}", e))?;
+    if !tar_out.status.success() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+        return Err(format!("ZIP 展開エラー: {}", stderr));
+    }
+
+    let final_dir = speech_runtime_dir();
+    if final_dir.exists() {
+        let _ = fs::remove_dir_all(&final_dir);
+    }
+    fs::rename(&staging_dir, &final_dir)
+        .map_err(|e| format!("展開先への配置に失敗しました: {}", e))?;
+    let _ = fs::remove_file(&zip_part);
+
+    if !target_exe.is_file() {
+        return Err("展開後に speech.exe が見つかりませんでした".to_string());
+    }
+    on_progress("binary", 100, "speech.exe (v0.17.0) の導入が完了しました");
+    Ok(target_exe)
+}
+
+/// `speech.exe pull <model>` を実行して GGUF モデルを取得（カタログ SHA-256 検証＆`.part` レジューム対応）。
+pub fn pull_speech_model_with_cancel<F>(
+    speech_exe: &Path,
+    normalized_model: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u8, &str),
+{
+    let size_hint = if normalized_model == SPEECH_MODEL_F16 {
+        "2.73 GB"
+    } else {
+        "1.65 GB"
+    };
+    on_progress(
+        "model",
+        5,
+        &format!("モデル {} ({}) を取得中（SHA-256 検証・レジューム対応）...", normalized_model, size_hint),
+    );
+
+    let mut cmd = Command::new(speech_exe);
+    cmd.arg("pull")
+        .arg(speech_cli_model_arg(normalized_model))
+        .env("SPEECH_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("speech pull の起動に失敗しました: {}", e))?;
+
+    let mut pct: u8 = 10;
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("モデルダウンロードをキャンセルしました（途中まで取得した .part は次回再開できます）".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let mut err_buf = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        let _ = se.read_to_string(&mut err_buf);
+                    }
+                    let trimmed = err_buf.trim();
+                    return Err(if trimmed.is_empty() {
+                        format!("モデル {} のダウンロードに失敗しました（オフラインまたは容量不足の可能性があります）", normalized_model)
+                    } else {
+                        format!("モデル {} の取得に失敗しました: {}", normalized_model, trimmed)
+                    });
+                }
+                break;
+            }
+            Ok(None) => {
+                if pct < 92 {
+                    pct = pct.saturating_add(2);
+                    on_progress(
+                        "model",
+                        pct,
+                        &format!("モデル {} ({}) をダウンロード中...", normalized_model, size_hint),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            Err(e) => return Err(format!("speech pull 監視エラー: {}", e)),
+        }
+    }
+
+    on_progress(
+        "model",
+        100,
+        &format!("モデル {} の取得・SHA-256 検証が完了しました", normalized_model),
+    );
+    Ok(())
+}
+
+// ==========================================
+// 単体テスト
+// ==========================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn test_validate_speech_model_blocks_q4_k_and_allows_q8_f16() {
+        assert_eq!(
+            validate_and_normalize_speech_model(None).unwrap(),
+            "irodori-tts-v5-mf:q8_0"
+        );
+        assert_eq!(
+            validate_and_normalize_speech_model(Some("irodori-tts-v5-mf")).unwrap(),
+            "irodori-tts-v5-mf:q8_0"
+        );
+        assert_eq!(
+            validate_and_normalize_speech_model(Some("irodori-tts-v5-mf:q8_0")).unwrap(),
+            "irodori-tts-v5-mf:q8_0"
+        );
+        assert_eq!(
+            validate_and_normalize_speech_model(Some("irodori-tts-v5-mf:f16")).unwrap(),
+            "irodori-tts-v5-mf:f16"
+        );
+
+        // Q4_K は必ず拒否されること
+        let err_q4 = validate_and_normalize_speech_model(Some("irodori-tts-v5-mf:q4_k"))
+            .expect_err("q4_k must be rejected");
+        assert!(err_q4.contains("q4_k"));
+        assert!(err_q4.contains("15.6%"));
+
+        // q6_k / q5_k や未知モデルも許可リスト外として拒否
+        assert!(validate_and_normalize_speech_model(Some("irodori-tts-v5-mf:q6_k")).is_err());
+        assert!(validate_and_normalize_speech_model(Some("unknown-model")).is_err());
+    }
+
+    #[test]
+    fn test_select_best_speech_device_prefers_discrete_gpu_over_igpu() {
+        let raw = r#"{"devices":[
+            {"name":"Vulkan0","description":"Intel(R) UHD Graphics 630","kind":"igpu","memory_total":17087283200,"memory_free":16281976832},
+            {"name":"Vulkan1","description":"NVIDIA GeForce GTX 1650","kind":"gpu","memory_total":4350541824,"memory_free":3731488768},
+            {"name":"CPU","description":"Intel Core i5-8500","kind":"cpu","memory_total":34174566400,"memory_free":12587876352}
+        ]}"#;
+        let devices = parse_speech_devices_json(raw).unwrap();
+        assert_eq!(devices.len(), 3);
+
+        // auto 指定時は igpu の Vulkan0 (空き16GB) ではなく discrete gpu の Vulkan1 (GTX 1650) を選出すること
+        let best = select_best_speech_device(&devices, Some("auto")).unwrap();
+        assert_eq!(best.name, "Vulkan1");
+        assert_eq!(best.kind, "gpu");
+
+        // 明示指定時は指定デバイスを優先
+        let manual = select_best_speech_device(&devices, Some("CPU")).unwrap();
+        assert_eq!(manual.name, "CPU");
+    }
+
+    #[test]
+    fn test_ipc_protocol_version_guard() {
+        assert!(check_ipc_protocol_compatibility(IPC_PROTOCOL_VERSION).is_ok());
+        let err = check_ipc_protocol_compatibility(IPC_PROTOCOL_VERSION + 1).unwrap_err();
+        assert!(err.contains("プロトコルバージョン"));
+    }
+
+    #[test]
+    fn test_priority_synth_queue_ordering_and_reply_cancels_active_monologue() {
+        let q = Arc::new(PrioritySynthQueue::new(8));
+        let cancelled_hook_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_ref = cancelled_hook_ids.clone();
+        q.set_active_cancel_hook(Arc::new(move |req_id| {
+            hook_ref.lock().unwrap().push(req_id.to_string());
+        }));
+
+        // 1. Monologue がスロット獲得
+        let (out1, flag1) = q.acquire_slot("mono-1", "gemini", TtsPriority::Monologue, Some(5.0));
+        assert_eq!(out1, SynthSlotAcquireOutcome::Acquired);
+        assert!(!flag1.load(Ordering::Acquire));
+
+        // 2. 別スレッドから Notice と Reply を投入（Reply が Monologue へ cancel 割込みを発火する）
+        let q_n = q.clone();
+        let h_notice = std::thread::spawn(move || {
+            let (o, _) = q_n.acquire_slot("notice-1", "muse", TtsPriority::Notice, Some(5.0));
+            o
+        });
+        std::thread::sleep(Duration::from_millis(30));
+
+        let q_r = q.clone();
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let order_r = order.clone();
+        let h_reply = std::thread::spawn(move || {
+            let (o, _) = q_r.acquire_slot("reply-1", "muse", TtsPriority::Reply, Some(5.0));
+            order_r.lock().unwrap().push("reply");
+            q_r.release_slot("reply-1");
+            o
+        });
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Monologue のキャンセルフラグが立ち、cancel フックが呼ばれていること
+        assert!(flag1.load(Ordering::Acquire));
+        assert_eq!(cancelled_hook_ids.lock().unwrap().as_slice(), &["mono-1"]);
+
+        // Monologue がスロットを解放すると Reply が Notice より先に獲得する
+        q.release_slot("mono-1");
+        assert_eq!(h_reply.join().unwrap(), SynthSlotAcquireOutcome::Acquired);
+        assert_eq!(h_notice.join().unwrap(), SynthSlotAcquireOutcome::Acquired);
+        q.release_slot("notice-1");
+        assert_eq!(order.lock().unwrap().as_slice(), &["reply"]);
+    }
+
+    #[test]
+    fn test_playback_turn_manager_barge_in_and_expiry() {
+        let mgr = Arc::new(PlaybackTurnManager::new(0.15));
+
+        // 1. Monologue が再生ターン獲得
+        let g1 = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "gemini".to_string(),
+            priority: TtsPriority::Monologue,
+            lease_sec: Some(10.0),
+            max_wait_sec: Some(5.0),
+        });
+        assert_eq!(g1.status, "acquired");
+        let lease1 = g1.lease_id.clone().unwrap();
+
+        // 2. 別スレッドから Reply が取得試行 → Monologue に preempted=true が立つ
+        let mgr2 = mgr.clone();
+        let h_reply = std::thread::spawn(move || {
+            mgr2.acquire(&PlaybackAcquireRequest {
+                client_id: "muse".to_string(),
+                priority: TtsPriority::Reply,
+                lease_sec: Some(10.0),
+                max_wait_sec: Some(5.0),
+            })
+        });
+        std::thread::sleep(Duration::from_millis(40));
+
+        let ren = mgr.renew(&PlaybackRenewRequest {
+            lease_id: lease1.clone(),
+            extend_sec: Some(10.0),
+        });
+        assert!(ren.ok);
+        assert!(ren.preempted);
+
+        // 猶予(0.15s)経過後に Reply が自動獲得できること
+        let g2 = h_reply.join().unwrap();
+        assert_eq!(g2.status, "acquired");
+        let lease2 = g2.lease_id.unwrap();
+        assert!(mgr.release(&lease2));
+    }
+
+    #[test]
+    fn test_encode_pcm16_mono_to_wav_header() {
+        let pcm = vec![0u8; 960];
+        let wav = encode_pcm16_mono_to_wav(&pcm, 48000);
+        assert_eq!(wav.len(), 44 + 960);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 48000);
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 960);
+    }
+
+    #[test]
+    fn test_parse_fetched_models_table() {
+        let sample = "\
+NAME                                              TYPE    SIZE     FETCHED  TASK         LANGUAGES
+irodori-tts-v5-mf                                 q8_0    1.65 GB  yes      synthesis    ja
+irodori-tts-v5-mf:f16                             f16     2.73 GB  no       synthesis    ja
+irodori-tts-v5-mf:q4_k                            q4_k    1.11 GB  yes      synthesis    ja
+";
+        let fetched = parse_fetched_models_table(sample);
+        // q4_k は禁止されているため除外され、q8_0 のみ含まれること
+        assert_eq!(fetched, vec!["irodori-tts-v5-mf:q8_0".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_worker_synth_line_handles_cancelled_event() {
+        // speech.cpp 0.16/0.17 protocol 4 はキャンセル時に {"type":"cancelled","id":"..."} を返す
+        let cancelled = parse_worker_synth_line(r#"{"type":"cancelled","id":"req-42"}"#, "req-42").unwrap();
+        assert_eq!(cancelled, WorkerSynthLineAction::Cancelled);
+
+        // 別リクエスト ID のイベントは無視する
+        let other = parse_worker_synth_line(r#"{"type":"cancelled","id":"req-other"}"#, "req-42").unwrap();
+        assert_eq!(other, WorkerSynthLineAction::Ignore);
+
+        let end_ok = parse_worker_synth_line(r#"{"type":"end","id":"req-42","stop":"complete"}"#, "req-42").unwrap();
+        assert_eq!(
+            end_ok,
+            WorkerSynthLineAction::End {
+                stop: "complete".to_string()
+            }
+        );
+
+        let chunk = parse_worker_synth_line(r#"{"type":"chunk","id":"req-42","pcm":"AAAB"}"#, "req-42").unwrap();
+        assert_eq!(chunk, WorkerSynthLineAction::Chunk(vec![0, 0, 1]));
+    }
+
+    #[test]
+    fn test_parse_nvidia_smi_vram_csv_and_warning_evaluation() {
+        let csv = "1620, 4096\n";
+        assert_eq!(parse_nvidia_smi_vram_csv(csv), Some((1620, 4096)));
+
+        let multi = "512, 2048\n3400, 8192\n";
+        assert_eq!(parse_nvidia_smi_vram_csv(multi), Some((3400, 8192)));
+
+        // 1. 空き VRAM 不足＋LocalTTSBridge 稼働中
+        let w1 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(1620), Some(4096), true).unwrap();
+        assert!(w1.contains("1620 MiB"));
+        assert!(w1.contains("LocalTTSBridge"));
+
+        // 2. 空き VRAM 不足＋他アプリ競合（ブリッジ停止中）
+        let w2 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(1500), Some(4096), false).unwrap();
+        assert!(w2.contains("1500 MiB"));
+        assert!(w2.contains("他の GPU アプリ"));
+        assert!(!w2.contains("LocalTTSBridge"));
+
+        // 3. 空き VRAM 十分＋6GB 以下 GPU＋LocalTTSBridge 稼働中
+        let w3 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(3200), Some(4096), true).unwrap();
+        assert!(w3.contains("LocalTTSBridge"));
+
+        // 4. 空き VRAM 十分＋競合なし → q8_0 は警告なし、f16 (推奨 3800 MiB) は警告あり
+        assert_eq!(
+            evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(3500), Some(4096), false),
+            None
+        );
+        let w_f16 = evaluate_speech_vram_warning(SPEECH_MODEL_F16, Some(3500), Some(4096), false).unwrap();
+        assert!(w_f16.contains("3800 MiB"));
+    }
+}

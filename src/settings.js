@@ -123,6 +123,25 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
       legacy_fallback_has_videos: false
     };
   }
+  if (cmd === 'get_speech_cpp_environment') {
+    return {
+      binary_installed: false,
+      binary_path: null,
+      binary_version: null,
+      pinned_version: '0.17.0',
+      vulkan_available: true,
+      devices: [],
+      recommended_device: null,
+      fetched_models: [],
+      voices: [],
+      voices_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.desktop-mascot\\voices',
+      legacy_voices: [],
+      host_running: false,
+      host_status: null,
+      protocol_mismatch_error: null,
+      vulkan_warning: null
+    };
+  }
   return true;
 };
 
@@ -193,6 +212,35 @@ const ttsTestResultEl = document.getElementById('tts-test-result');
 const ttsBridgeGuideBox = document.getElementById('tts-bridge-guide-box');
 const ttsBridgeGuideText = document.getElementById('tts-bridge-guide-text');
 const ttsInstallGuide = document.getElementById('tts-install-guide');
+const ttsEngineRadios = document.querySelectorAll('input[name="tts-engine"]');
+const speechCppPanel = document.getElementById('speech-cpp-panel');
+const speechCppProtocolWarning = document.getElementById('speech-cpp-protocol-warning');
+const speechCppProtocolWarningText = document.getElementById('speech-cpp-protocol-warning-text');
+const speechCppVulkanWarning = document.getElementById('speech-cpp-vulkan-warning');
+const speechCppVulkanWarningText = document.getElementById('speech-cpp-vulkan-warning-text');
+const speechCppVramWarning = document.getElementById('speech-cpp-vram-warning');
+const speechCppVramWarningText = document.getElementById('speech-cpp-vram-warning-text');
+const btnSwitchToExternalBridge = document.getElementById('btn-switch-to-external-bridge');
+const speechCppEnvSummary = document.getElementById('speech-cpp-env-summary');
+const selectSpeechModel = document.getElementById('select-speech-model');
+const selectSpeechDevice = document.getElementById('select-speech-device');
+const speechDeviceHint = document.getElementById('speech-device-hint');
+const btnSetupSpeechCpp = document.getElementById('btn-setup-speech-cpp');
+const btnCancelSpeechSetup = document.getElementById('btn-cancel-speech-setup');
+const speechSetupProgressWrap = document.getElementById('speech-setup-progress-wrap');
+const speechSetupProgressBar = document.getElementById('speech-setup-progress-bar');
+const speechSetupProgressText = document.getElementById('speech-setup-progress-text');
+const selectSpeechVoicePreset = document.getElementById('select-speech-voice-preset');
+const speechVoiceNoneWarning = document.getElementById('speech-voice-none-warning');
+const btnImportLegacyVoices = document.getElementById('btn-import-legacy-voices');
+const btnUploadSpeechVoice = document.getElementById('btn-upload-speech-voice');
+const inputSpeechVoiceFile = document.getElementById('input-speech-voice-file');
+const btnOpenSpeechVoicesDir = document.getElementById('btn-open-speech-voices-dir');
+const ttsExternalUrlGroup = document.getElementById('tts-external-url-group');
+const ttsExternalSpeakerGroup = document.getElementById('tts-external-speaker-group');
+const ttsExternalTestActions = document.getElementById('tts-external-test-actions');
+const labelTtsCaption = document.getElementById('label-tts-caption');
+const hintTtsCaption = document.getElementById('hint-tts-caption');
 const toggleSttEnabled = document.getElementById('toggle-stt-enabled');
 const toggleSttAutoSend = document.getElementById('toggle-stt-auto-send');
 const toggleSttSilenceAutoStop = document.getElementById('toggle-stt-silence-auto-stop');
@@ -523,8 +571,23 @@ async function loadConfigs() {
     if (inputSoundVolume) inputSoundVolume.value = vol;
     if (soundVolumeDisplay) soundVolumeDisplay.textContent = `${vol}%`;
 
-    // 外部 TTS ブリッジ設定のバインド (Issue #72, #88)
+    // TTS 設定のバインド (Issue #72, #88, #117)
     const ttsCfg = currentSetting.tts || {};
+    ttsEngineWasExplicit = ttsCfg.engine === 'speech_cpp' || ttsCfg.engine === 'external_bridge';
+    const loadedEngine = ttsCfg.engine === 'speech_cpp' ? 'speech_cpp' : 'external_bridge';
+    ttsEngineRadios.forEach((r) => {
+      r.checked = r.value === loadedEngine;
+    });
+    if (selectSpeechModel) {
+      selectSpeechModel.value =
+        ttsCfg.speech_model === 'irodori-tts-v5-mf:f16'
+          ? 'irodori-tts-v5-mf:f16'
+          : 'irodori-tts-v5-mf:q8_0';
+    }
+    pendingSavedSpeechDevice =
+      typeof ttsCfg.speech_device === 'string' && ttsCfg.speech_device.trim()
+        ? ttsCfg.speech_device.trim()
+        : 'auto';
     if (toggleTtsEnabled) toggleTtsEnabled.checked = ttsCfg.enabled === true;
     if (inputTtsEndpointUrl) inputTtsEndpointUrl.value = ttsCfg.endpoint_url || 'http://127.0.0.1:8080/tts';
     if (inputTtsVoice) inputTtsVoice.value = typeof ttsCfg.voice === 'string' ? ttsCfg.voice : '';
@@ -541,6 +604,7 @@ async function loadConfigs() {
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
     if (toggleTtsCoordination) toggleTtsCoordination.checked = ttsCfg.coordination_enabled !== false;
     if (toggleMonologueCooldown) toggleMonologueCooldown.checked = currentSetting.monologue_cooldown_enabled !== false;
+    updateTtsEngineUiVisibility();
 
     // プロバイダ capability に基づく設定カードの表示切替 (Stage 2 / Stage 3)
     try {
@@ -587,8 +651,8 @@ async function loadConfigs() {
         }
       });
     }
-    // 設定画面を開いたときに自動検出を実行（常時ポーリングはしない）
-    runTtsHealthCheck({ silent: true });
+    // 設定画面を開いたときに現在選択中エンジンの自動検出を実行（常時ポーリングはしない）
+    refreshActiveTtsStatus({ silent: true });
 
     // 外部 STT ブリッジ音声入力設定のバインド (Issue #84, #88)
     const sttCfg = currentSetting.stt || {};
@@ -823,10 +887,11 @@ if (inputTtsVolume) {
   });
 }
 
-// TTS テスト再生 (Issue #72)
+// TTS テスト再生 (Issue #72, #117)
 let previewTtsAudio = null;
 if (btnTestTts) {
   btnTestTts.addEventListener('click', async () => {
+    const selectedEngine = getSelectedTtsEngine();
     const endpointUrl = (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts';
     const timeoutSec = Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30));
     const volumeRatio = Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))) / 100;
@@ -849,7 +914,7 @@ if (btnTestTts) {
       const parsedSpeaker = rawSpeakerStr !== '' && Number.isInteger(Number(rawSpeakerStr))
         ? Number(rawSpeakerStr)
         : null;
-      const dataUrl = await invoke('synthesize_tts_audio', {
+      const synthArgs = {
         text: 'こんにちは！デスクトップマスコットからの音声テストです。',
         endpointUrl,
         timeoutSec,
@@ -857,7 +922,13 @@ if (btnTestTts) {
         caption: rawCaption || null,
         speaker: parsedSpeaker,
         priority: 'reply',
-      });
+      };
+      if (selectedEngine === 'speech_cpp') {
+        synthArgs.engine = 'speech_cpp';
+        synthArgs.speechModel = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+        synthArgs.speechDevice = selectSpeechDevice?.value || 'auto';
+      }
+      const dataUrl = await invoke('synthesize_tts_audio', synthArgs);
       if (typeof dataUrl === 'string' && dataUrl.startsWith('data:audio/') && typeof Audio !== 'undefined') {
         const audio = new Audio(dataUrl);
         audio.volume = volumeRatio;
@@ -868,14 +939,419 @@ if (btnTestTts) {
         await audio.play();
         showStatus('TTS テスト音声を再生しました！', 'success');
       } else {
-        showStatus('TTS サーバーから有効な音声データを受信できませんでした', 'error');
+        showStatus('TTS エンジンから有効な音声データを受信できませんでした', 'error');
       }
     } catch (err) {
       console.warn('TTS test playback failed:', err);
-      showStatus('TTS サーバーへ接続できませんでした（サーバー起動状態・URL を確認してください）', 'error', 5000);
+      const errMsg = err?.message || String(err);
+      if (selectedEngine === 'speech_cpp') {
+        showStatus(`speech.cpp テスト再生に失敗しました: ${errMsg}`, 'error', 6000);
+      } else {
+        showStatus('TTS サーバーへ接続できませんでした（サーバー起動状態・URL を確認してください）', 'error', 5000);
+      }
     } finally {
       btnTestTts.disabled = false;
       btnTestTts.textContent = origText;
+    }
+  });
+}
+
+// ==========================================
+// 内蔵 speech.cpp エンジン切替・環境検出・オンデマンド導入 UI (Issue #117)
+// ==========================================
+let ttsEngineWasExplicit = false;
+let pendingSavedSpeechDevice = 'auto';
+let lastSpeechCppEnv = null;
+let speechCppEnvCheckToken = 0;
+
+function getSelectedTtsEngine() {
+  const checked = document.querySelector('input[name="tts-engine"]:checked');
+  return checked && checked.value === 'speech_cpp' ? 'speech_cpp' : 'external_bridge';
+}
+
+function updateSpeechVoiceNoneWarning() {
+  if (!speechVoiceNoneWarning) return;
+  if (getSelectedTtsEngine() !== 'speech_cpp') {
+    speechVoiceNoneWarning.style.display = 'none';
+    return;
+  }
+  const curVoice = (inputTtsVoice?.value || '').trim();
+  const isUnset = curVoice === '' || curVoice.toLowerCase() === 'none';
+  speechVoiceNoneWarning.style.display = isUnset ? 'block' : 'none';
+}
+
+function updateTtsEngineUiVisibility() {
+  const isSpeechCpp = getSelectedTtsEngine() === 'speech_cpp';
+  if (speechCppPanel) speechCppPanel.style.display = isSpeechCpp ? 'flex' : 'none';
+  if (ttsExternalUrlGroup) ttsExternalUrlGroup.style.display = isSpeechCpp ? 'none' : '';
+  if (ttsExternalSpeakerGroup) ttsExternalSpeakerGroup.style.display = isSpeechCpp ? 'none' : '';
+  if (ttsExternalTestActions) ttsExternalTestActions.style.display = isSpeechCpp ? 'none' : '';
+  if (isSpeechCpp) {
+    if (ttsBridgeGuideBox) ttsBridgeGuideBox.style.display = 'none';
+    if (ttsInstallGuide) ttsInstallGuide.style.display = 'none';
+  }
+  if (labelTtsCaption) {
+    labelTtsCaption.innerHTML = isSpeechCpp
+      ? '話し方の指示（Style / instructions） <span class="unit">任意</span>'
+      : '声質説明文 caption（Irodori-TTS） <span class="unit">任意 / none で無効化</span>';
+  }
+  if (hintTtsCaption) {
+    hintTtsCaption.innerHTML = isSpeechCpp
+      ? '例：落ち着いた優しい声でゆっくりと（Irodori-TTS v5 の話し方スタイルとして反映されます。旧 caption 設定も引き継がれます）'
+      : '空欄でブリッジ既定値を使用。<code>none</code> で caption を明示的にクリアします。';
+  }
+  updateSpeechVoiceNoneWarning();
+}
+
+function formatBytesGiB(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '';
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function renderSpeechCppEnvironment(env, { silent = false } = {}) {
+  lastSpeechCppEnv = env;
+  if (getSelectedTtsEngine() !== 'speech_cpp') return;
+
+  const selectedModel = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+  const fetchedModels = Array.isArray(env?.fetched_models) ? env.fetched_models : [];
+  const hasModel = fetchedModels.includes(selectedModel);
+  const binReady = !!env?.binary_installed;
+  const vulkanOk = env?.vulkan_available !== false;
+  const protoErr = env?.protocol_mismatch_error || null;
+
+  if (speechCppProtocolWarning && speechCppProtocolWarningText) {
+    if (protoErr) {
+      speechCppProtocolWarningText.textContent = `⚠️ ${protoErr}`;
+      speechCppProtocolWarning.style.display = 'block';
+    } else {
+      speechCppProtocolWarning.style.display = 'none';
+    }
+  }
+
+  if (speechCppVulkanWarning && speechCppVulkanWarningText) {
+    if (env?.vulkan_warning) {
+      speechCppVulkanWarningText.textContent = `⚠️ ${env.vulkan_warning}`;
+      speechCppVulkanWarning.style.display = 'block';
+    } else {
+      speechCppVulkanWarning.style.display = 'none';
+    }
+  }
+
+  const effectiveVramWarning = env?.vram_warning || env?.host_status?.vram_warning || null;
+  if (speechCppVramWarning && speechCppVramWarningText) {
+    if (effectiveVramWarning && !env?.vulkan_warning) {
+      speechCppVramWarningText.textContent = `⚠️ ${effectiveVramWarning}`;
+      speechCppVramWarning.style.display = 'block';
+    } else {
+      speechCppVramWarning.style.display = 'none';
+    }
+  }
+
+  if (ttsBridgeStatusPill) {
+    ttsBridgeStatusPill.classList.remove('is-unknown', 'is-detecting', 'is-ready', 'is-starting', 'is-offline', 'is-error');
+    if (protoErr) {
+      ttsBridgeStatusPill.classList.add('is-error');
+      ttsBridgeStatusPill.textContent = '要再起動';
+    } else if (!vulkanOk) {
+      ttsBridgeStatusPill.classList.add('is-error');
+      ttsBridgeStatusPill.textContent = 'Vulkan非対応';
+    } else if (binReady && hasModel) {
+      ttsBridgeStatusPill.classList.add('is-ready');
+      ttsBridgeStatusPill.textContent = env?.host_running ? '共有ホスト稼働中' : '準備完了';
+    } else {
+      ttsBridgeStatusPill.classList.add('is-offline');
+      ttsBridgeStatusPill.textContent = '未導入';
+    }
+  }
+
+  if (speechCppEnvSummary) {
+    const binText = binReady
+      ? `バイナリ: 導入済み (${env.binary_version || `v${env.pinned_version || '0.17.0'}`})`
+      : `バイナリ: 未導入（固定版 v${env?.pinned_version || '0.17.0'} をオンデマンド取得）`;
+    const modelText = hasModel
+      ? `モデル: ${selectedModel} 取得済み`
+      : `モデル: ${selectedModel} 未取得`;
+    const devText = env?.recommended_device
+      ? `推奨 GPU: ${env.recommended_device}`
+      : (vulkanOk ? '推奨 GPU: 導入後に自動検出' : '推奨 GPU: 未検出');
+    const vramFree = typeof env?.vram_free_mib === 'number' ? env.vram_free_mib : env?.host_status?.vram_free_mib;
+    const vramTotal = typeof env?.vram_total_mib === 'number' ? env.vram_total_mib : env?.host_status?.vram_total_mib;
+    const vramText =
+      typeof vramFree === 'number' && typeof vramTotal === 'number' && vramTotal > 0
+        ? ` ／ 空き VRAM: ${vramFree} / ${vramTotal} MiB`
+        : '';
+    speechCppEnvSummary.textContent = `${binText} ／ ${modelText} ／ ${devText}${vramText}`;
+  }
+
+  if (btnSetupSpeechCpp) {
+    btnSetupSpeechCpp.textContent = binReady && hasModel
+      ? '✅ 再確認 / モデル再検証'
+      : '📦 speech.cpp ＆ モデルをセットアップ';
+  }
+
+  // GPU デバイス選択肢を更新
+  if (selectSpeechDevice) {
+    const desired = pendingSavedSpeechDevice || selectSpeechDevice.value || 'auto';
+    selectSpeechDevice.innerHTML = '<option value="auto">自動（ディスクリート GPU を優先）</option>';
+    const devices = Array.isArray(env?.devices) ? env.devices : [];
+    devices.forEach((d) => {
+      const opt = document.createElement('option');
+      opt.value = d.name;
+      const mem = formatBytesGiB(d.memory_total);
+      const kindLabel = d.kind === 'gpu' ? 'ディスクリートGPU' : d.kind === 'igpu' ? '内蔵GPU' : 'CPU';
+      opt.textContent = `${d.name} — ${d.description} (${kindLabel}${mem ? ` / ${mem}` : ''})`;
+      selectSpeechDevice.appendChild(opt);
+    });
+    const matched = Array.from(selectSpeechDevice.options).some((o) => o.value === desired);
+    selectSpeechDevice.value = matched ? desired : 'auto';
+    if (speechDeviceHint && env?.recommended_device) {
+      speechDeviceHint.textContent = `自動選択時の推奨デバイス: ${env.recommended_device}（内蔵 GPU による低速化を自動回避します）`;
+    }
+  }
+
+  // 参照音声ドロップダウンを更新
+  if (selectSpeechVoicePreset) {
+    const curVoice = (inputTtsVoice?.value || '').trim();
+    const voices = Array.isArray(env?.voices) ? env.voices : [];
+    selectSpeechVoicePreset.innerHTML = '<option value="">（参照音声なし / ランダム声）</option>';
+    voices.forEach((v) => {
+      const opt = document.createElement('option');
+      opt.value = v;
+      opt.textContent = v;
+      selectSpeechVoicePreset.appendChild(opt);
+    });
+    if (curVoice && voices.includes(curVoice)) {
+      selectSpeechVoicePreset.value = curVoice;
+    } else {
+      selectSpeechVoicePreset.value = '';
+    }
+  }
+
+  // 旧 LocalTTSBridge 参照音声移行ボタン
+  if (btnImportLegacyVoices) {
+    const legacy = Array.isArray(env?.legacy_voices) ? env.legacy_voices : [];
+    if (legacy.length > 0) {
+      btnImportLegacyVoices.style.display = '';
+      btnImportLegacyVoices.textContent = `📥 LocalTTSBridge の参照音声を取り込む（${legacy.length}件）`;
+    } else {
+      btnImportLegacyVoices.style.display = 'none';
+    }
+  }
+
+  updateSpeechVoiceNoneWarning();
+
+  if (!silent) {
+    if (protoErr) {
+      showStatus(protoErr, 'error', 6000);
+    } else if (!vulkanOk) {
+      showStatus('Vulkan GPU が検出できませんでした。外部ブリッジ（LocalTTSBridge）への切り替えをご検討ください。', 'error', 5000);
+    } else if (binReady && hasModel) {
+      showStatus('内蔵 speech.cpp は準備完了です！', 'success');
+    } else {
+      showStatus('speech.cpp バイナリまたはモデルが未導入です。「セットアップ」ボタンから導入できます。', 'error', 4000);
+    }
+  }
+}
+
+async function refreshSpeechCppEnvironment({ silent = false } = {}) {
+  const myToken = ++speechCppEnvCheckToken;
+  if (btnRedetectTtsBridge) {
+    btnRedetectTtsBridge.disabled = true;
+    btnRedetectTtsBridge.textContent = '🔄 確認中…';
+  }
+  try {
+    const env = await invoke('get_speech_cpp_environment', {
+      preferredDevice: selectSpeechDevice?.value || pendingSavedSpeechDevice || 'auto',
+      selectedModel: selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0',
+    });
+    if (myToken !== speechCppEnvCheckToken) return;
+    renderSpeechCppEnvironment(env, { silent });
+  } catch (err) {
+    if (myToken !== speechCppEnvCheckToken) return;
+    const msg = err?.message || String(err);
+    if (speechCppEnvSummary) {
+      speechCppEnvSummary.textContent = `環境確認エラー: ${msg}`;
+    }
+    if (!silent) showStatus(`speech.cpp 環境確認に失敗しました: ${msg}`, 'error', 5000);
+  } finally {
+    if (myToken === speechCppEnvCheckToken && btnRedetectTtsBridge) {
+      btnRedetectTtsBridge.disabled = false;
+      btnRedetectTtsBridge.textContent = '🔄 再検出';
+    }
+  }
+}
+
+function refreshActiveTtsStatus({ silent = false } = {}) {
+  if (getSelectedTtsEngine() === 'speech_cpp') {
+    return refreshSpeechCppEnvironment({ silent });
+  }
+  return runTtsHealthCheck({ silent });
+}
+
+ttsEngineRadios.forEach((radio) => {
+  radio.addEventListener('change', () => {
+    ttsEngineWasExplicit = true;
+    updateTtsEngineUiVisibility();
+    refreshActiveTtsStatus({ silent: true });
+  });
+});
+
+if (btnSwitchToExternalBridge) {
+  btnSwitchToExternalBridge.addEventListener('click', () => {
+    ttsEngineWasExplicit = true;
+    ttsEngineRadios.forEach((r) => {
+      r.checked = r.value === 'external_bridge';
+    });
+    updateTtsEngineUiVisibility();
+    refreshActiveTtsStatus({ silent: true });
+    showStatus('外部ブリッジ互換（LocalTTSBridge）へ切り替えました。「保存して適用」で確定します。', 'success', 4500);
+  });
+}
+
+if (selectSpeechModel) {
+  selectSpeechModel.addEventListener('change', () => {
+    if (getSelectedTtsEngine() === 'speech_cpp') {
+      refreshSpeechCppEnvironment({ silent: true });
+    } else if (lastSpeechCppEnv) {
+      renderSpeechCppEnvironment(lastSpeechCppEnv, { silent: true });
+    }
+  });
+}
+
+if (selectSpeechDevice) {
+  selectSpeechDevice.addEventListener('change', () => {
+    pendingSavedSpeechDevice = selectSpeechDevice.value || 'auto';
+  });
+}
+
+if (selectSpeechVoicePreset) {
+  selectSpeechVoicePreset.addEventListener('change', () => {
+    if (inputTtsVoice) {
+      inputTtsVoice.value = selectSpeechVoicePreset.value;
+    }
+    updateSpeechVoiceNoneWarning();
+  });
+}
+
+if (inputTtsVoice) {
+  inputTtsVoice.addEventListener('input', () => {
+    const val = inputTtsVoice.value.trim();
+    if (selectSpeechVoicePreset) {
+      const matched = Array.from(selectSpeechVoicePreset.options).some((o) => o.value === val);
+      selectSpeechVoicePreset.value = matched ? val : '';
+    }
+    updateSpeechVoiceNoneWarning();
+  });
+}
+
+if (btnSetupSpeechCpp) {
+  btnSetupSpeechCpp.addEventListener('click', async () => {
+    const model = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+    const device = selectSpeechDevice?.value || 'auto';
+    btnSetupSpeechCpp.disabled = true;
+    if (btnCancelSpeechSetup) btnCancelSpeechSetup.style.display = '';
+    if (speechSetupProgressWrap) speechSetupProgressWrap.style.display = 'flex';
+    if (speechSetupProgressBar) speechSetupProgressBar.style.width = '5%';
+    if (speechSetupProgressText) speechSetupProgressText.textContent = 'セットアップを開始しています...';
+
+    try {
+      const res = await invoke('setup_speech_cpp', { model, device });
+      if (speechSetupProgressBar) speechSetupProgressBar.style.width = '100%';
+      if (speechSetupProgressText) speechSetupProgressText.textContent = res?.message || 'セットアップ完了';
+      showStatus(res?.message || 'speech.cpp のセットアップが完了しました！', 'success', 5000);
+      await refreshSpeechCppEnvironment({ silent: true });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (speechSetupProgressText) speechSetupProgressText.textContent = `中断／失敗: ${msg}`;
+      showStatus(`セットアップに失敗しました: ${msg}`, 'error', 6000);
+    } finally {
+      btnSetupSpeechCpp.disabled = false;
+      if (btnCancelSpeechSetup) btnCancelSpeechSetup.style.display = 'none';
+    }
+  });
+}
+
+if (btnCancelSpeechSetup) {
+  btnCancelSpeechSetup.addEventListener('click', async () => {
+    try {
+      await invoke('cancel_speech_cpp_setup');
+      if (speechSetupProgressText) speechSetupProgressText.textContent = 'キャンセルを要求しています...';
+    } catch (_) {}
+  });
+}
+
+if (btnImportLegacyVoices) {
+  btnImportLegacyVoices.addEventListener('click', async () => {
+    const model = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+    btnImportLegacyVoices.disabled = true;
+    const orig = btnImportLegacyVoices.textContent;
+    btnImportLegacyVoices.textContent = '変換中...';
+    try {
+      const res = await invoke('import_legacy_tts_voices', { model });
+      const imp = Array.isArray(res?.imported) ? res.imported : [];
+      const skip = Array.isArray(res?.skipped) ? res.skipped : [];
+      const fail = Array.isArray(res?.failed) ? res.failed : [];
+      if (imp.length > 0 && inputTtsVoice && !inputTtsVoice.value.trim()) {
+        inputTtsVoice.value = imp[0];
+      }
+      await refreshSpeechCppEnvironment({ silent: true });
+      showStatus(
+        `参照音声取り込み完了（新規: ${imp.length}件 / 既存スキップ: ${skip.length}件${fail.length > 0 ? ` / 失敗: ${fail.length}件` : ''}）`,
+        fail.length > 0 && imp.length === 0 ? 'error' : 'success',
+        5500
+      );
+    } catch (err) {
+      showStatus(`参照音声の取り込みに失敗しました: ${err?.message || err}`, 'error', 6000);
+    } finally {
+      btnImportLegacyVoices.disabled = false;
+      btnImportLegacyVoices.textContent = orig;
+    }
+  });
+}
+
+if (btnUploadSpeechVoice && inputSpeechVoiceFile) {
+  btnUploadSpeechVoice.addEventListener('click', () => {
+    inputSpeechVoiceFile.value = '';
+    inputSpeechVoiceFile.click();
+  });
+  inputSpeechVoiceFile.addEventListener('change', async () => {
+    const file = inputSpeechVoiceFile.files && inputSpeechVoiceFile.files[0];
+    if (!file) return;
+    const stem = file.name.replace(/\.wav$/i, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'custom_voice';
+    const model = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+    btnUploadSpeechVoice.disabled = true;
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('ファイル読み込み失敗'));
+        reader.readAsDataURL(file);
+      });
+      const registeredName = await invoke('import_speech_voice_file', {
+        voiceName: stem,
+        fileDataBase64: String(dataUrl),
+        model,
+      });
+      if (inputTtsVoice && registeredName) {
+        inputTtsVoice.value = registeredName;
+      }
+      await refreshSpeechCppEnvironment({ silent: true });
+      showStatus(`参照音声「${registeredName}」を登録しました！`, 'success', 4500);
+    } catch (err) {
+      showStatus(`参照音声の追加に失敗しました: ${err?.message || err}`, 'error', 6000);
+    } finally {
+      btnUploadSpeechVoice.disabled = false;
+    }
+  });
+}
+
+if (btnOpenSpeechVoicesDir) {
+  btnOpenSpeechVoicesDir.addEventListener('click', async () => {
+    try {
+      await invoke('open_speech_voices_dir');
+    } catch (err) {
+      showStatus(`音声フォルダを開けませんでした: ${err?.message || err}`, 'error');
     }
   });
 }
@@ -999,7 +1475,7 @@ async function runTtsHealthCheck({ silent = false } = {}) {
 
 if (btnRedetectTtsBridge) {
   btnRedetectTtsBridge.addEventListener('click', () => {
-    runTtsHealthCheck({ silent: false });
+    refreshActiveTtsStatus({ silent: false });
   });
 }
 
@@ -1023,8 +1499,8 @@ if (btnOpenTtsDownload) {
 if (toggleTtsEnabled) {
   toggleTtsEnabled.addEventListener('change', () => {
     if (toggleTtsEnabled.checked) {
-      runTtsHealthCheck({ silent: true });
-    } else if (lastTtsHealthResult && lastTtsHealthResult.state === 'ready') {
+      refreshActiveTtsStatus({ silent: true });
+    } else if (getSelectedTtsEngine() === 'external_bridge' && lastTtsHealthResult && lastTtsHealthResult.state === 'ready') {
       renderTtsHealthResult(lastTtsHealthResult, true);
     }
   });
@@ -2729,7 +3205,8 @@ btnSave.addEventListener('click', async () => {
       ? Number(rawTtsSpeaker)
       : null;
     currentSetting.monologue_cooldown_enabled = toggleMonologueCooldown ? toggleMonologueCooldown.checked : true;
-    currentSetting.tts = {
+    const selectedTtsEngine = getSelectedTtsEngine();
+    const nextTts = {
       enabled: toggleTtsEnabled ? toggleTtsEnabled.checked : false,
       endpoint_url: (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts',
       volume: Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))),
@@ -2739,6 +3216,12 @@ btnSave.addEventListener('click', async () => {
       speaker: parsedTtsSpeaker,
       coordination_enabled: toggleTtsCoordination ? toggleTtsCoordination.checked : true
     };
+    if (selectedTtsEngine === 'speech_cpp' || ttsEngineWasExplicit) {
+      nextTts.engine = selectedTtsEngine;
+      nextTts.speech_model = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+      nextTts.speech_device = selectSpeechDevice?.value || 'auto';
+    }
+    currentSetting.tts = nextTts;
     currentSetting.stt = {
       enabled: toggleSttEnabled ? toggleSttEnabled.checked : false,
       endpoint_url: (inputSttEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8081',
@@ -2765,6 +3248,13 @@ btnSave.addEventListener('click', async () => {
       setting: currentSetting,
       quotes: currentQuotes
     });
+
+    if (selectedTtsEngine === 'speech_cpp') {
+      invoke('reconfigure_speech_host', {
+        model: nextTts.speech_model,
+        device: nextTts.speech_device,
+      }).catch(() => {});
+    }
 
     const checkedScale = document.querySelector('input[name="mascot-scale"]:checked');
     if (checkedScale) {
@@ -3010,6 +3500,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // クイック入力バーなど外部からの録音方式変更を即座に同期 (Issue #84)
   if (window.__TAURI__?.event?.listen) {
+    window.__TAURI__.event.listen('speech-setup-progress', (event) => {
+      const payload = event?.payload || {};
+      if (speechSetupProgressWrap) speechSetupProgressWrap.style.display = 'flex';
+      if (speechSetupProgressBar && typeof payload.percent === 'number') {
+        speechSetupProgressBar.style.width = `${Math.max(0, Math.min(100, payload.percent))}%`;
+      }
+      if (speechSetupProgressText && payload.message) {
+        speechSetupProgressText.textContent = payload.message;
+      }
+    });
     window.__TAURI__.event.listen('settings-updated', async () => {
       try {
         const res = await invoke('get_plugin_configs');

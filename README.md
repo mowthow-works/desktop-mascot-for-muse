@@ -146,24 +146,32 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく **Muse 本人�
 
 ---
 
-## 🗣️ 外部 TTS ブリッジによる音声読み上げ（任意機能）
+## 🗣️ 音声読み上げ（内蔵 speech.cpp ／ 外部 TTS ブリッジ、任意機能）
 
-マスコット本体には TTS エンジンを内蔵せず、外部のローカル TTS ブリッジサーバーへ吹き出しのテキストを非同期送信して音声再生する方式を採用しています。TTS サーバーを起動していない環境では自動的に無音で従来どおり動作します（既定 OFF）。
+吹き出しの一言をローカル音声合成で読み上げられます（既定 OFF）。用途や環境に応じて **2つのエンジン** から選択でき、未導入・未接続時は自動的に無音で従来どおり動作します。
 
-### 🎬 動作デモ（LocalTTSBridge 連携）
+1. **⚡ 内蔵 speech.cpp（Irodori-TTS v5・推奨／Vulkan GPU）**
+   - `speech.cpp`（固定版 `v0.17.0`）＋ **Irodori-TTS v5-Small-MF**（既定 `q8_0` 1.65 GB / 任意 `f16` 2.73 GB）を、設定画面からオンデマンドで導入できます（バイナリは SHA-256 検証付き、モデルはレジューム対応）。
+   - 単一バイナリの共有音声ホストモード（`--speech-host`）で **Muse / Gemini の2体同時起動時に 1 つの `speech worker` を共有**し、4 GB VRAM 環境（GTX 1650 等）でも VRAM 競合を防ぎながら優先度付き合成キュー（`reply > notice > monologue`）と再生ターン調停を完結させます。
+   - ディスクリート GPU を自動選出するため、内蔵 GPU（iGPU）による低速化を防ぎます。旧 `LocalTTSBridge` の参照 WAV を `.voice.gguf` へ変換して取り込む移行ボタンも備えています。
+2. **🔌 外部ブリッジ互換（LocalTTSBridge：VOICEVOX / Irodori v4.1 / CPU 環境向け）**
+   - **VOICEVOX** を使いたい場合、Vulkan 非対応／CPU のみ環境の場合、または既存の **[mowthow-works/LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** 環境をそのまま使いたい場合は、設定画面から「外部ブリッジ互換（LocalTTSBridge）」を選択してください（既存ユーザーの設定は自動で互換モードを維持します）。
+
+### 🎬 動作デモ（音声読み上げ連携）
 
 https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
-### 推奨 TTS ブリッジの導入（LocalTTSBridge）
+### 内蔵 speech.cpp の導入手順
+1. 本アプリのトレイメニュー **「設定...」** → **「⏱️ タイマー・基本設定」** タブ → **「🗣️ 音声読み上げ（TTS）設定」** を開きます。
+2. **「⚡ 内蔵 speech.cpp（推奨）」** を選択し、モデル（既定 `q8_0` 推奨・空き容量 5 GB 以上目安）を選んで **「📦 speech.cpp ＆ モデルをセットアップ」** をクリックします。
+3. 必要に応じて参照音声 WAV（5〜15 秒）を登録するか、旧 `LocalTTSBridge` の参照音声を取り込みます（未登録時は発話ごとに声色が変わります）。
+4. **「吹き出しの音声読み上げを有効にする」** を ON にし、**「🗣️ テスト再生」** で音声を確認して **「保存して適用」** をクリックします。
 
-本アプリと共通プロトコルで動作するローカル TTS ブリッジサーバー **[mowthow-works/LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を用意しています。**Irodori-TTS** / **VOICEVOX** / **OpenAI 互換 API** を `config.json` で差し替えでき、数字・時刻・英語の読み上げ正規化や起動時ウォームアップにも対応しています。
+### 外部 TTS ブリッジ（LocalTTSBridge）を使う場合（VOICEVOX / CPU 環境）
 
-1. **[LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を取得し、バックエンドエンジン（VOICEVOX または Irodori-TTS）とブリッジを起動します。
-   - Windows 環境では `start_tts.cmd`（または `start_tts_irodori.cmd` / `start_tts_voicevox.cmd`）でワンショット起動できます。
-   - 起動すると既定で `http://127.0.0.1:8080/tts` が待ち受けます。
-2. 本アプリのトレイメニュー **「設定...」** → **「⏱️ タイマー・基本設定」** タブ → **「🗣️ 音声読み上げ（外部 TTS ブリッジ）設定」** を開きます。
-3. **「吹き出しの音声読み上げを有効にする」** を ON にし、エンドポイント URL（既定: `http://127.0.0.1:8080/tts`）・タイムアウト（既定: `30` 秒）・音量を必要に応じて調整します。
-4. **「🗣️ テスト再生」** で音声が再生されることを確認し、**「保存して適用」** をクリックします。
+1. **[LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を取得し、バックエンドエンジン（VOICEVOX または Irodori-TTS）とブリッジを起動します（既定: `http://127.0.0.1:8080/tts`）。
+2. 設定画面の **「🗣️ 音声読み上げ（TTS）設定」** で **「🔌 外部ブリッジ互換（LocalTTSBridge）」** を選択します。
+3. **「吹き出しの音声読み上げを有効にする」** を ON にし、**「🗣️ テスト再生」** → **「保存して適用」** をクリックします。
 
 ### 動作の特徴
 - **文単位チャンク分割＋先読み再生**：句点・感嘆符・疑問符・改行で文単位に分割し、1 文目の再生中に裏で次の 1 文だけを先読み合成（同時リクエスト最大 1 本）することで、ローカル GPU への負荷を抑えつつ喋り始めの待ち時間を短縮します。
