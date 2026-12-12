@@ -231,6 +231,19 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               }
               return true;
             }
+            if (cmd === 'get_avatar_dir_info') {
+              return (
+                window.__MOCK_AVATAR_DIR_INFO__ || {
+                  provider_key: 'muse',
+                  provider_display_name: 'Muse',
+                  avatars_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars',
+                  plugin_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\plugin',
+                  lipsync_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\lipsync',
+                  legacy_fallback_dir: null,
+                  legacy_fallback_has_videos: false,
+                }
+              );
+            }
             if (cmd === 'sync_mascot_bubble_direction') return true;
             return true;
           },
@@ -1475,5 +1488,62 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(inputMetrics.scrollWidth).toBeGreaterThan(inputMetrics.clientWidth);
     expect(inputMetrics.height).toBeLessThanOrEqual(24);
     expect(inputMetrics.rightOverflow).toBeLessThanOrEqual(1);
+  });
+
+  test('Issue #115: 設定画面のフォルダ・データタブにプロファイル別パスとMuse旧フォルダ注記が表示されること', async ({ page }) => {
+    // 1. Gemini プロファイル（旧フォルダ参照なし）
+    await page.addInitScript(() => {
+      window.__MOCK_AVATAR_DIR_INFO__ = {
+        provider_key: 'gemini',
+        provider_display_name: 'Gemini',
+        avatars_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars',
+        plugin_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars\\plugin',
+        lipsync_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars\\lipsync',
+        legacy_fallback_dir: null,
+        legacy_fallback_has_videos: false,
+      };
+    });
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+
+    await expect(page.locator('#avatar-folders-profile-badge')).toHaveText('Gemini プロファイル');
+    await expect(page.locator('#avatars-dir-path')).toHaveText(
+      'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars'
+    );
+    await expect(page.locator('#plugin-dir-path')).toHaveText(
+      'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars\\plugin'
+    );
+    await expect(page.locator('#legacy-fallback-dir-notice')).toBeHidden();
+
+    // フォルダを開くボタンが open_avatar_dir を呼ぶこと
+    await page.locator('#btn-open-avatars-dir').click();
+    await page.locator('#btn-open-plugin-dir').click();
+    const openCalls = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'open_avatar_dir').map((c) => c.args?.target)
+    );
+    expect(openCalls).toEqual(['avatars', 'plugin']);
+
+    // 2. Muse プロファイル（旧共通フォルダに動画あり → 互換注記が表示されること）
+    await page.addInitScript(() => {
+      window.__MOCK_AVATAR_DIR_INFO__ = {
+        provider_key: 'muse',
+        provider_display_name: 'Muse',
+        avatars_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars',
+        plugin_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\plugin',
+        lipsync_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\lipsync',
+        legacy_fallback_dir: 'E:\\Apps\\DesktopMascot\\avatars',
+        legacy_fallback_has_videos: true,
+      };
+    });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+
+    await expect(page.locator('#avatar-folders-profile-badge')).toHaveText('Muse プロファイル');
+    await expect(page.locator('#avatars-dir-path')).toHaveText(
+      'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars'
+    );
+    await expect(page.locator('#legacy-fallback-dir-notice')).toBeVisible();
+    await expect(page.locator('#legacy-fallback-dir-path')).toHaveText('E:\\Apps\\DesktopMascot\\avatars');
   });
 });

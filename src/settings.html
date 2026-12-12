@@ -792,9 +792,10 @@
         <div class="card">
           <div class="card-header">
             <h3>アバター動画フォルダ</h3>
+            <span class="folder-profile-badge" id="avatar-folders-profile-badge">Muse プロファイル</span>
           </div>
           <p class="card-desc">
-            マスコットにオリジナルの動画（<code>.mp4</code>）を設定する場合は、以下の各フォルダに配置してください。
+            マスコットにオリジナルの動画（<code>.mp4</code>）を設定する場合は、このプロファイル専用の以下フォルダに配置してください（他プロバイダとは独立して管理されます）。
           </p>
 
           <div class="folder-actions">
@@ -802,6 +803,7 @@
               <div class="folder-info">
                 <h4>基本アバター動画フォルダ</h4>
                 <p><code>idle.mp4</code>, <code>waking.mp4</code>, <code>working.mp4</code>, <code>making_something.mp4</code>, <code>milestone_level_up.mp4</code></p>
+                <p class="folder-path-text" id="avatars-dir-path" title="">読み込み中...</p>
               </div>
               <button class="btn btn-primary" id="btn-open-avatars-dir">📂 フォルダを開く</button>
             </div>
@@ -810,9 +812,17 @@
               <div class="folder-info">
                 <h4>プラグイン動画フォルダ</h4>
                 <p>放置時に気まぐれ再生する動画（<code>meal.mp4</code>, <code>makeup.mp4</code>, <code>smartphone.mp4</code>, <code>sleeping.mp4</code> 等）</p>
+                <p class="folder-path-text" id="plugin-dir-path" title="">読み込み中...</p>
               </div>
               <button class="btn btn-primary" id="btn-open-plugin-dir">📂 フォルダを開く</button>
             </div>
+          </div>
+
+          <div class="folder-fallback-notice" id="legacy-fallback-dir-notice" style="display: none;">
+            <strong>旧フォルダ互換参照中:</strong>
+            このプロファイルに未配置の動画がある場合、実行ファイル隣の旧フォルダ
+            <code id="legacy-fallback-dir-path"></code>
+            内の動画も読み取り専用でフォールバック再生されます。動画を完全に削除・差し替えたい場合は、両方のフォルダを確認してください。
           </div>
         </div>
 

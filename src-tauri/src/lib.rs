@@ -1467,111 +1467,169 @@ pub(crate) async fn run_bridge_action(
 // ポータブル判定は provider::resolve_portable_data_dir へ統合済み
 
 fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
-    // プロバイダ統一データディレクトリ配下の avatars（通常モードは既存 %LOCALAPPDATA%\works.mowthow.muse.gadgets\avatars、
+    // プロバイダ統一データディレクトリ配下の avatars（通常モードは %LOCALAPPDATA%\<legacy_data_dir_name>\avatars、
     // ポータブルモードは provider::resolve_provider_data_dir の優先ルールに従う）
     if let Ok(data_dir) = provider::resolve_provider_data_dir(app) {
         return data_dir.join("avatars");
     }
 
-    // 開発環境フォールバック: src-tauri/assets/avatars
-    let manifest_avatars = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("assets")
-        .join("avatars");
-    if manifest_avatars.exists() {
-        return manifest_avatars;
+    let spec = provider::current_provider();
+    if spec.id == provider::ProviderId::Muse {
+        PathBuf::from("avatars")
+    } else {
+        PathBuf::from("data").join(spec.key).join("avatars")
     }
+}
 
-    PathBuf::from("avatars")
+fn paths_refer_to_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn dir_contains_non_empty_mp4(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("mp4"))
+                .unwrap_or(false)
+        {
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn dir_has_any_avatar_mp4(dir: &std::path::Path) -> bool {
+    dir_contains_non_empty_mp4(dir) || dir_contains_non_empty_mp4(&dir.join("plugin"))
+}
+
+/// Muse 既存ユーザー向けの読み取り専用フォールバック `<exe_dir>/avatars` を解決する（Issue #115）。
+/// Gemini 等の非 Muse プロバイダでは常に `None` を返し、旧共通フォルダの動画・設定が混入するのを防ぐ。
+pub fn resolve_legacy_avatar_fallback_dir_for_spec(
+    spec: &provider::ProviderSpec,
+    writable_dir: &std::path::Path,
+    exe_dir: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if spec.id != provider::ProviderId::Muse {
+        return None;
+    }
+    let exe_avatars = exe_dir?.join("avatars");
+    if exe_avatars.is_dir() && !paths_refer_to_same_dir(&exe_avatars, writable_dir) {
+        Some(exe_avatars)
+    } else {
+        None
+    }
+}
+
+/// プロバイダ別のアバター動画・設定探索ディレクトリを解決する（Issue #115）。
+///
+/// - 最優先: 自プロファイルの書き込み可能ディレクトリ（`writable_dir`）
+/// - Muse 限定フォールバック: `<exe_dir>/avatars` が別パスで存在する場合のみ末尾に追加（読み取り専用）
+/// - Gemini 等その他プロバイダ: 自プロファイルのみ（`<exe_dir>/avatars`・`resource_dir`・`CARGO_MANIFEST_DIR` は一切参照しない）
+/// - 全プロバイダ共通: `CARGO_MANIFEST_DIR/assets/avatars` からの動画探索は廃止（開発用素材の混入防止）
+pub fn collect_avatar_video_dirs_for_spec(
+    spec: &provider::ProviderSpec,
+    writable_dir: &std::path::Path,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut avatar_dirs = vec![writable_dir.to_path_buf()];
+    if let Some(legacy_dir) = resolve_legacy_avatar_fallback_dir_for_spec(spec, writable_dir, exe_dir) {
+        avatar_dirs.push(legacy_dir);
+    }
+    avatar_dirs
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AvatarDirInfo {
+    pub provider_key: String,
+    pub provider_display_name: String,
+    pub avatars_dir: String,
+    pub plugin_dir: String,
+    pub lipsync_dir: String,
+    pub legacy_fallback_dir: Option<String>,
+    pub legacy_fallback_has_videos: bool,
+}
+
+pub fn build_avatar_dir_info_for_spec(
+    spec: &provider::ProviderSpec,
+    writable_dir: &std::path::Path,
+    exe_dir: Option<&std::path::Path>,
+) -> AvatarDirInfo {
+    let legacy_fallback = resolve_legacy_avatar_fallback_dir_for_spec(spec, writable_dir, exe_dir);
+    let legacy_fallback_has_videos = legacy_fallback
+        .as_deref()
+        .map(dir_has_any_avatar_mp4)
+        .unwrap_or(false);
+
+    AvatarDirInfo {
+        provider_key: spec.key.to_string(),
+        provider_display_name: spec.display_name.to_string(),
+        avatars_dir: writable_dir.to_string_lossy().to_string(),
+        plugin_dir: writable_dir.join("plugin").to_string_lossy().to_string(),
+        lipsync_dir: writable_dir.join("lipsync").to_string_lossy().to_string(),
+        legacy_fallback_dir: legacy_fallback.map(|p| p.to_string_lossy().to_string()),
+        legacy_fallback_has_videos,
+    }
+}
+
+#[tauri::command]
+fn get_avatar_dir_info(app: AppHandle) -> Result<AvatarDirInfo, String> {
+    let spec = provider::current_provider();
+    let writable_dir = get_writable_avatar_dir(&app);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    Ok(build_avatar_dir_info_for_spec(
+        spec,
+        &writable_dir,
+        exe_dir.as_deref(),
+    ))
 }
 
 // インストール先・配布先への初期設定ファイル（setting.json / quotes.json）の自動シード配置
 fn ensure_avatar_seeds(app: &AppHandle) {
     let base_dir = get_writable_avatar_dir(app);
-    let _ = fs::create_dir_all(&base_dir);
-
-    // avatars/setting.json
-    let setting_path = base_dir.join("setting.json");
-    if !setting_path.exists() {
-        let _ = fs::write(&setting_path, EMBEDDED_SETTING_JSON);
-    }
-
-    // avatars/plugin/quotes.json
-    let plugin_dir = base_dir.join("plugin");
-    let _ = fs::create_dir_all(&plugin_dir);
-    let quotes_path = plugin_dir.join("quotes.json");
-    if !quotes_path.exists() {
-        let _ = fs::write(&quotes_path, EMBEDDED_QUOTES_JSON);
-    }
+    ensure_avatar_seeds_in_dir(&base_dir);
 }
 
 fn collect_avatar_dirs(app: &AppHandle) -> Vec<PathBuf> {
-    let mut avatar_dirs: Vec<PathBuf> = Vec::new();
-
-    // 1. 最優先: 書き込み可能アバターディレクトリ (%LOCALAPPDATA%、またはポータブル時は exe 同階層)
+    let spec = provider::current_provider();
     let writable = get_writable_avatar_dir(app);
-    if writable.exists() && !avatar_dirs.contains(&writable) {
-        avatar_dirs.push(writable.clone());
-    }
-
-    // 2. 実行ファイルと同じ階層の avatars フォルダ (通常モード時でも exe 隣に動画等がある場合の探索)
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let exe_avatars = exe_dir.join("avatars");
-            if exe_avatars.exists() && !avatar_dirs.contains(&exe_avatars) {
-                avatar_dirs.push(exe_avatars);
-            }
-        }
-    }
-
-    // 3. resource_dir (NSIS インストーラ同梱リソース)
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let r1 = res_dir.join("assets").join("avatars");
-        if r1.exists() && !avatar_dirs.contains(&r1) {
-            avatar_dirs.push(r1);
-        }
-        let r2 = res_dir.join("avatars");
-        if r2.exists() && !avatar_dirs.contains(&r2) {
-            avatar_dirs.push(r2);
-        }
-    }
-
-    // 4. プロジェクト内の src-tauri/assets/avatars (開発用フォールバック)
-    let manifest_avatars = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("assets")
-        .join("avatars");
-    if manifest_avatars.exists() && !avatar_dirs.contains(&manifest_avatars) {
-        avatar_dirs.push(manifest_avatars);
-    }
-
-    if !avatar_dirs.contains(&writable) {
-        avatar_dirs.insert(0, writable);
-    }
-
-    avatar_dirs
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    collect_avatar_video_dirs_for_spec(spec, &writable, exe_dir.as_deref())
 }
 
-fn load_plugin_configs_internal(app: &AppHandle) -> PluginConfigsPayload {
-    let avatar_dirs = collect_avatar_dirs(app);
+pub fn load_plugin_configs_from_dirs(avatar_dirs: &[PathBuf]) -> PluginConfigsPayload {
     let mut setting_val: serde_json::Value =
         serde_json::from_str(EMBEDDED_SETTING_JSON).unwrap_or_else(|_| serde_json::json!({}));
     let mut quotes_val: serde_json::Value =
         serde_json::from_str(EMBEDDED_QUOTES_JSON).unwrap_or_else(|_| serde_json::json!({}));
 
-    let plugin_dir_opt = avatar_dirs
-        .iter()
-        .map(|d| d.join("plugin"))
-        .find(|p| p.exists() && p.is_dir());
-
-    // setting.json の探索 (avatars/setting.json -> plugin/setting.json -> プロジェクトルート/setting.json)
+    // setting.json の探索 (各候補ディレクトリの setting.json -> plugin/setting.json の順)
     let mut setting_candidates: Vec<PathBuf> = Vec::new();
-    for d in &avatar_dirs {
+    for d in avatar_dirs {
         setting_candidates.push(d.join("setting.json"));
-    }
-    if let Some(ref pdir) = plugin_dir_opt {
-        setting_candidates.push(pdir.join("setting.json"));
-    }
-    if let Some(proj_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
-        setting_candidates.push(proj_root.join("setting.json"));
+        setting_candidates.push(d.join("plugin").join("setting.json"));
     }
 
     for sp in setting_candidates {
@@ -1585,13 +1643,14 @@ fn load_plugin_configs_internal(app: &AppHandle) -> PluginConfigsPayload {
         }
     }
 
-    // quotes.json の探索
-    if let Some(ref pdir) = plugin_dir_opt {
-        let quotes_path = pdir.join("quotes.json");
+    // quotes.json の探索 (各候補ディレクトリの plugin/quotes.json の順)
+    for d in avatar_dirs {
+        let quotes_path = d.join("plugin").join("quotes.json");
         if quotes_path.exists() {
             if let Ok(txt) = fs::read_to_string(&quotes_path) {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&txt) {
                     quotes_val = parsed;
+                    break;
                 }
             }
         }
@@ -1601,6 +1660,11 @@ fn load_plugin_configs_internal(app: &AppHandle) -> PluginConfigsPayload {
         setting: setting_val,
         quotes: quotes_val,
     }
+}
+
+fn load_plugin_configs_internal(app: &AppHandle) -> PluginConfigsPayload {
+    let avatar_dirs = collect_avatar_dirs(app);
+    load_plugin_configs_from_dirs(&avatar_dirs)
 }
 
 #[tauri::command]
@@ -2169,17 +2233,20 @@ async fn close_settings_window(app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
-#[tauri::command]
-fn get_avatar_video_pack(app: AppHandle) -> Result<AvatarVideoPack, String> {
-    let avatar_dirs = collect_avatar_dirs(&app);
-
+pub fn load_avatar_video_pack_from_dirs(
+    avatar_dirs: &[PathBuf],
+    configs: PluginConfigsPayload,
+) -> AvatarVideoPack {
     let load_one_opt = |name: &str| -> Option<String> {
-        for dir in &avatar_dirs {
+        for dir in avatar_dirs {
             let file_path = dir.join(name);
             if file_path.exists() {
                 if let Ok(bytes) = fs::read(&file_path) {
                     if !bytes.is_empty() {
-                        return Some(format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(&bytes)));
+                        return Some(format!(
+                            "data:video/mp4;base64,{}",
+                            BASE64_STANDARD.encode(&bytes)
+                        ));
                     }
                 }
             }
@@ -2192,54 +2259,9 @@ fn get_avatar_video_pack(app: AppHandle) -> Result<AvatarVideoPack, String> {
     let working = load_one_opt("working.mp4").unwrap_or_else(|| idle.clone());
     let making_something = load_one_opt("making_something.mp4").unwrap_or_else(|| working.clone());
     let milestone_level_up = load_one_opt("milestone_level_up.mp4").unwrap_or_else(|| idle.clone());
+    let plugins = collect_plugins_from_dirs(avatar_dirs);
 
-    let configs = load_plugin_configs_internal(&app);
-    let mut plugins: Vec<PluginVideoItem> = Vec::new();
-
-    // 候補ディレクトリすべてから plugin/*.mp4 を網羅的に収集・マージ (Issue #38)
-    let mut loaded_plugin_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for d in &avatar_dirs {
-        let pdir = d.join("plugin");
-        if pdir.exists() && pdir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&pdir) {
-                let mut mp4_paths: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|de| de.path()))
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|ext| ext.to_str())
-                                .map(|ext| ext.eq_ignore_ascii_case("mp4"))
-                                .unwrap_or(false)
-                    })
-                    .collect();
-                mp4_paths.sort();
-
-                for path in mp4_paths {
-                    let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
-                        continue;
-                    };
-
-                    if loaded_plugin_names.contains(&file_name) {
-                        continue;
-                    }
-
-                    if let Ok(bytes) = fs::read(&path) {
-                        if !bytes.is_empty() {
-                            let data_url =
-                                format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(&bytes));
-                            loaded_plugin_names.insert(file_name.clone());
-                            plugins.push(PluginVideoItem {
-                                name: file_name,
-                                data_url,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(AvatarVideoPack {
+    AvatarVideoPack {
         idle,
         waking,
         working,
@@ -2248,7 +2270,14 @@ fn get_avatar_video_pack(app: AppHandle) -> Result<AvatarVideoPack, String> {
         plugins,
         setting: configs.setting,
         quotes: configs.quotes,
-    })
+    }
+}
+
+#[tauri::command]
+fn get_avatar_video_pack(app: AppHandle) -> Result<AvatarVideoPack, String> {
+    let avatar_dirs = collect_avatar_dirs(&app);
+    let configs = load_plugin_configs_from_dirs(&avatar_dirs);
+    Ok(load_avatar_video_pack_from_dirs(&avatar_dirs, configs))
 }
 
 #[tauri::command]
@@ -6359,6 +6388,7 @@ pub fn run() {
             send_live_quotes_wake,
             navigate_session,
             open_avatar_dir,
+            get_avatar_dir_info,
             open_settings_window,
             close_settings_window,
             get_avatar_state,
@@ -7673,5 +7703,212 @@ mod tests {
         assert!(should_run_pre_send_resume_recovery(true, true, false, false));
         // - フォアグラウンド操作中 (visible=true, minimized=false, focused=true) -> 非対象
         assert!(!should_run_pre_send_resume_recovery(true, true, false, true));
+    }
+
+    #[test]
+    fn test_issue115_provider_isolated_avatar_videos_separate_working_mp4() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "muse_issue115_isolated_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_base);
+
+        let muse_avatars = tmp_base.join("appdata_muse").join("avatars");
+        let gemini_avatars = tmp_base.join("appdata_gemini").join("avatars");
+        let exe_dir = tmp_base.join("exe_root");
+        let legacy_shared = exe_dir.join("avatars");
+
+        fs::create_dir_all(muse_avatars.join("plugin")).unwrap();
+        fs::create_dir_all(gemini_avatars.join("plugin")).unwrap();
+        fs::create_dir_all(legacy_shared.join("plugin")).unwrap();
+
+        // 各プロファイルに異なる working.mp4 / idle.mp4 を配置し、Muse と旧共通フォルダのみ plugin/working.mp4 を持つ
+        fs::write(muse_avatars.join("idle.mp4"), b"MUSE_IDLE").unwrap();
+        fs::write(muse_avatars.join("working.mp4"), b"MUSE_WORKING").unwrap();
+        fs::write(muse_avatars.join("plugin").join("working.mp4"), b"MUSE_PLUGIN_WORKING").unwrap();
+
+        fs::write(gemini_avatars.join("idle.mp4"), b"GEMINI_IDLE").unwrap();
+        fs::write(gemini_avatars.join("working.mp4"), b"GEMINI_WORKING").unwrap();
+
+        fs::write(legacy_shared.join("working.mp4"), b"LEGACY_WORKING").unwrap();
+        fs::write(legacy_shared.join("plugin").join("working.mp4"), b"LEGACY_PLUGIN_WORKING").unwrap();
+
+        let muse_dirs = collect_avatar_video_dirs_for_spec(
+            &provider::MUSE_PROVIDER,
+            &muse_avatars,
+            Some(&exe_dir),
+        );
+        let gemini_dirs = collect_avatar_video_dirs_for_spec(
+            &provider::GEMINI_PROVIDER,
+            &gemini_avatars,
+            Some(&exe_dir),
+        );
+
+        // Gemini の探索先に旧共通フォルダや Muse フォルダが混入しないこと
+        assert_eq!(gemini_dirs, vec![gemini_avatars.clone()]);
+        assert_eq!(muse_dirs, vec![muse_avatars.clone(), legacy_shared.clone()]);
+
+        let muse_pack = load_avatar_video_pack_from_dirs(
+            &muse_dirs,
+            load_plugin_configs_from_dirs(&muse_dirs),
+        );
+        let gemini_pack = load_avatar_video_pack_from_dirs(
+            &gemini_dirs,
+            load_plugin_configs_from_dirs(&gemini_dirs),
+        );
+
+        let b64 = |raw: &[u8]| format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(raw));
+        assert_eq!(muse_pack.working, b64(b"MUSE_WORKING"));
+        assert_eq!(muse_pack.idle, b64(b"MUSE_IDLE"));
+        assert_eq!(muse_pack.plugins.len(), 1);
+        assert_eq!(muse_pack.plugins[0].name, "working.mp4");
+        assert_eq!(muse_pack.plugins[0].data_url, b64(b"MUSE_PLUGIN_WORKING"));
+
+        // Gemini は自プロファイルの working.mp4 のみを読み込み、Muse / 旧共通の plugin/working.mp4 を一切拾わない
+        assert_eq!(gemini_pack.working, b64(b"GEMINI_WORKING"));
+        assert_eq!(gemini_pack.idle, b64(b"GEMINI_IDLE"));
+        assert!(gemini_pack.plugins.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_issue115_migration_legacy_shared_folder_present_and_absent() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "muse_issue115_migration_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_base);
+
+        let muse_avatars = tmp_base.join("appdata_muse").join("avatars");
+        let gemini_avatars = tmp_base.join("appdata_gemini").join("avatars");
+        let exe_dir = tmp_base.join("exe_root");
+        let legacy_shared = exe_dir.join("avatars");
+
+        fs::create_dir_all(muse_avatars.join("plugin")).unwrap();
+        fs::create_dir_all(gemini_avatars.join("plugin")).unwrap();
+
+        // ケース1: 旧共通フォルダが存在しない場合 → Muse/Gemini ともに空（静止画アバターフォールバック）
+        let muse_dirs_no_legacy = collect_avatar_video_dirs_for_spec(
+            &provider::MUSE_PROVIDER,
+            &muse_avatars,
+            Some(&exe_dir),
+        );
+        let gemini_dirs_no_legacy = collect_avatar_video_dirs_for_spec(
+            &provider::GEMINI_PROVIDER,
+            &gemini_avatars,
+            Some(&exe_dir),
+        );
+        assert_eq!(muse_dirs_no_legacy, vec![muse_avatars.clone()]);
+        assert_eq!(gemini_dirs_no_legacy, vec![gemini_avatars.clone()]);
+
+        let muse_pack_empty = load_avatar_video_pack_from_dirs(
+            &muse_dirs_no_legacy,
+            load_plugin_configs_from_dirs(&muse_dirs_no_legacy),
+        );
+        let gemini_pack_empty = load_avatar_video_pack_from_dirs(
+            &gemini_dirs_no_legacy,
+            load_plugin_configs_from_dirs(&gemini_dirs_no_legacy),
+        );
+        assert!(muse_pack_empty.idle.is_empty());
+        assert!(muse_pack_empty.working.is_empty());
+        assert!(muse_pack_empty.plugins.is_empty());
+        assert!(gemini_pack_empty.idle.is_empty());
+        assert!(gemini_pack_empty.working.is_empty());
+        assert!(gemini_pack_empty.plugins.is_empty());
+
+        let muse_info_no_legacy = build_avatar_dir_info_for_spec(
+            &provider::MUSE_PROVIDER,
+            &muse_avatars,
+            Some(&exe_dir),
+        );
+        assert_eq!(muse_info_no_legacy.legacy_fallback_dir, None);
+        assert!(!muse_info_no_legacy.legacy_fallback_has_videos);
+
+        // ケース2: 旧共通フォルダに setting.json のみ存在（NSIS同梱直後など、動画なし）→ has_videos は false
+        fs::create_dir_all(legacy_shared.join("plugin")).unwrap();
+        fs::write(
+            legacy_shared.join("setting.json"),
+            r#"{"avatar_name":"レガシーラッキー"}"#,
+        )
+        .unwrap();
+        let muse_info_json_only = build_avatar_dir_info_for_spec(
+            &provider::MUSE_PROVIDER,
+            &muse_avatars,
+            Some(&exe_dir),
+        );
+        assert!(muse_info_json_only.legacy_fallback_dir.is_some());
+        assert!(!muse_info_json_only.legacy_fallback_has_videos);
+
+        // ケース3: 旧共通フォルダに動画あり（既存ユーザー移行ケース）
+        fs::write(legacy_shared.join("idle.mp4"), b"LEGACY_IDLE").unwrap();
+        fs::write(legacy_shared.join("working.mp4"), b"LEGACY_WORKING").unwrap();
+        fs::write(
+            legacy_shared.join("plugin").join("legacy_dance.mp4"),
+            b"LEGACY_DANCE",
+        )
+        .unwrap();
+
+        let muse_dirs_with_legacy = collect_avatar_video_dirs_for_spec(
+            &provider::MUSE_PROVIDER,
+            &muse_avatars,
+            Some(&exe_dir),
+        );
+        let gemini_dirs_with_legacy = collect_avatar_video_dirs_for_spec(
+            &provider::GEMINI_PROVIDER,
+            &gemini_avatars,
+            Some(&exe_dir),
+        );
+
+        let muse_pack_migrated = load_avatar_video_pack_from_dirs(
+            &muse_dirs_with_legacy,
+            load_plugin_configs_from_dirs(&muse_dirs_with_legacy),
+        );
+        let gemini_pack_isolated = load_avatar_video_pack_from_dirs(
+            &gemini_dirs_with_legacy,
+            load_plugin_configs_from_dirs(&gemini_dirs_with_legacy),
+        );
+
+        let b64 = |raw: &[u8]| format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(raw));
+        // Muse は旧共通フォルダへ読み取り専用フォールバックし、既存動画をそのまま再生可能
+        assert_eq!(muse_pack_migrated.idle, b64(b"LEGACY_IDLE"));
+        assert_eq!(muse_pack_migrated.working, b64(b"LEGACY_WORKING"));
+        assert_eq!(muse_pack_migrated.plugins.len(), 1);
+        assert_eq!(muse_pack_migrated.plugins[0].name, "legacy_dance.mp4");
+        assert_eq!(
+            muse_pack_migrated.setting.get("avatar_name").and_then(|v| v.as_str()),
+            Some("レガシーラッキー")
+        );
+
+        // Gemini は旧共通フォルダの動画も設定も一切引き継がず、動画なし＝静止画フォールバックを維持
+        assert!(gemini_pack_isolated.idle.is_empty());
+        assert!(gemini_pack_isolated.working.is_empty());
+        assert!(gemini_pack_isolated.plugins.is_empty());
+        assert_ne!(
+            gemini_pack_isolated.setting.get("avatar_name").and_then(|v| v.as_str()),
+            Some("レガシーラッキー")
+        );
+
+        // 設定画面向け情報API: Muse は旧フォルダ動画ありフラグ true、Gemini は常に None / false
+        let muse_info_with_videos = build_avatar_dir_info_for_spec(
+            &provider::MUSE_PROVIDER,
+            &muse_avatars,
+            Some(&exe_dir),
+        );
+        assert_eq!(
+            muse_info_with_videos.legacy_fallback_dir.as_deref(),
+            Some(legacy_shared.to_string_lossy().as_ref())
+        );
+        assert!(muse_info_with_videos.legacy_fallback_has_videos);
+
+        let gemini_info_with_videos = build_avatar_dir_info_for_spec(
+            &provider::GEMINI_PROVIDER,
+            &gemini_avatars,
+            Some(&exe_dir),
+        );
+        assert_eq!(gemini_info_with_videos.legacy_fallback_dir, None);
+        assert!(!gemini_info_with_videos.legacy_fallback_has_videos);
+
+        let _ = fs::remove_dir_all(&tmp_base);
     }
 }
