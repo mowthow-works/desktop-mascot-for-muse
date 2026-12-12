@@ -2886,4 +2886,80 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
     expect(document.getElementById('mascot-input-chat-name').textContent).toBe('切り替え後の新サイドチャット');
   });
+
+  it('Issue #113: MCP delivery-stall-notice 受信とクイック入力送信後の滞留警告・配信未確認検知・遅延返信表示が正しく動作すること', async () => {
+    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
+      initialChatTitle: 'メインチャット',
+    });
+
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleText = document.getElementById('mascot-bubble-text');
+
+    // 1. MCP 側からの delivery-stall-notice イベントを受信すると吹き出しに警告が出る
+    expect(typeof eventListeners['delivery-stall-notice']).toBe('function');
+    eventListeners['delivery-stall-notice']({
+      payload: {
+        severity: 'warning',
+        code: 'DELIVERY_STALL_WARNING',
+        message: '送信中のまま止まっています（セッション画面をクリックすると進む場合があります）。',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('送信中のまま止まっています');
+
+    // 2. クイック入力バー送信後、18秒間 sending + idle が続くと早期警告、unconfirmed 検知で即失敗警告が出る
+    let deliverySnapshot = {
+      total_count: 2,
+      assistant_count: 1,
+      user_count: 1,
+      last_user_index: 1,
+      last_assistant_index: 0,
+      delivery_status: 'sending',
+      delivery_detail: '送信中',
+      session_focused: false,
+    };
+
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_delivery_status') return deliverySnapshot;
+      if (cmd === 'send_chat_message') return { success: true, verified: true };
+      return origImpl(cmd, args);
+    });
+
+    document.getElementById('btn-mascot-quick-input').click();
+    const field = document.getElementById('mascot-input-field');
+    field.value = '長文テスト送信';
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(invokeMock).toHaveBeenCalledWith('send_chat_message', { text: '長文テスト送信' });
+
+    // 20秒経過（5秒間隔の4回目）で早期警告が吹き出しに表示される
+    await vi.advanceTimersByTimeAsync(20500);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('セッション画面をクリック');
+
+    // 配信未確認へ遷移すると即失敗通知が出る
+    deliverySnapshot = {
+      ...deliverySnapshot,
+      delivery_status: 'unconfirmed',
+      delivery_detail: '配信が確認されていません',
+    };
+    await vi.advanceTimersByTimeAsync(5200);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(bubbleText.textContent).toContain('配信が確認できませんでした');
+
+    // 3. その後遅れて新着返信が到着した場合は、通常どおり新着吹き出しとして表示される
+    state.messages = [
+      ...state.messages,
+      { role: 'user', text: '長文テスト送信' },
+      { role: 'assistant', text: '遅れて届いた正常返信だよ！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(bubbleText.textContent).toContain('遅れて届いた正常返信だよ！');
+  });
 });

@@ -341,4 +341,27 @@ describe('bridge_core.js + gemini_adapter.js Stage 3 Suite (Issue #97)', () => {
     expect(bridge.extractChatTitle()).toBeNull();
     expect(window.__GEMINI_CONV_TITLE_CACHE__).toBeUndefined();
   });
+
+  it('getMessagesMeta (Issue #113): Gemini Web のアラート送信失敗を検知し、会話本文内のエラー文言では誤爆しない', async () => {
+    document.body.innerHTML = `
+      <main>
+        <user-query><div class="query-text">送信に失敗した場合の対応を教えて</div></user-query>
+        <div class="ql-editor" role="textbox" contenteditable="true"></div>
+      </main>
+    `;
+    const bridge = mountGeminiBridge('https://gemini.google.com/app/conv-113');
+    const metaOk = await bridge.getMessagesMeta(5, false);
+    expect(metaOk.delivery_status).toBe('ok');
+    expect(metaOk.delivery_detail).toBeNull();
+
+    // 会話外のスナックバー／アラートにエラーが出たら failed として検知する
+    const alertEl = document.createElement('div');
+    alertEl.setAttribute('role', 'alert');
+    alertEl.textContent = '問題が発生しました。もう一度お試しください。';
+    document.body.appendChild(alertEl);
+
+    const metaFailed = await bridge.getMessagesMeta(5, false);
+    expect(metaFailed.delivery_status).toBe('failed');
+    expect(metaFailed.delivery_detail).toContain('問題が発生しました');
+  });
 });

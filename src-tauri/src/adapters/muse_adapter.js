@@ -1235,7 +1235,152 @@ const museAdapter = {
     return messages.slice(-parsedLimit);
   },
 
+  /**
+   * 2.0 末尾ユーザーメッセージの配信状態検知 (Issue #113)
+   * チャット本文内の単語（「送信中」「配信が確認されていません」等）による誤爆を防ぐため、
+   * 吹き出し本体（messageBubble）の内側テキストは除外し、吹き出し外のフッター・兄弟要素・アラート領域のみを検査する。
+   */
+  detectDeliveryStatus(messageEls, allMessages) {
+    if (!Array.isArray(allMessages) || allMessages.length === 0) {
+      return { delivery_status: 'ok', delivery_detail: null };
+    }
+    const lastMsg = allMessages[allMessages.length - 1];
+    if (!lastMsg || lastMsg.role !== 'user') {
+      return { delivery_status: 'ok', delivery_detail: null };
+    }
+
+    const els = Array.isArray(messageEls) ? messageEls : [];
+    let lastUserEl = null;
+    for (let i = els.length - 1; i >= 0; i--) {
+      const el = els[i];
+      if (!el) continue;
+      const srEl = el.querySelector('.sr-only');
+      const srText = srEl ? (srEl.textContent || '').trim() : '';
+      const hasProse = !!el.querySelector('.prose');
+      const rawElText = (el.innerText || el.textContent || '').trim();
+      const isUser = srText.startsWith('自分:') || (!hasProse && rawElText.startsWith('自分:'));
+      if (isUser) {
+        lastUserEl = el;
+        break;
+      }
+    }
+
+    const isVisibleEl = (node) => {
+      if (!node || node.hidden) return false;
+      if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return false;
+      try {
+        if (typeof window.getComputedStyle === 'function') {
+          const st = window.getComputedStyle(node);
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) {
+            return false;
+          }
+        }
+      } catch (_) {}
+      return true;
+    };
+
+    const statusSnippets = [];
+    let bubbleEl = null;
+
+    if (lastUserEl) {
+      bubbleEl = queryFirst(SELECTORS.messageBubble, lastUserEl).el;
+
+      // 1) 吹き出し本体の外側にある子孫要素（フッター等）からステータステキストを収集
+      const candidates = Array.from(lastUserEl.querySelectorAll('span, div, p, small, footer, button'));
+      for (const node of candidates) {
+        if (!isVisibleEl(node)) continue;
+        if (node.classList && node.classList.contains('sr-only')) continue;
+        if (bubbleEl && (node === bubbleEl || bubbleEl.contains(node) || node.contains(bubbleEl))) continue;
+        // 葉に近い短いステータス要素を優先抽出
+        if (node.children && node.children.length > 0) continue;
+        const txt = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 80) {
+          statusSnippets.push(txt);
+        }
+      }
+
+      // 2) 吹き出し本体が見つからない最小 DOM 構造のフォールバック: 末尾の独立行のみ検査
+      if (!bubbleEl) {
+        const fullText = (lastUserEl.innerText || lastUserEl.textContent || '').trim();
+        const lines = fullText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        if (lines.length >= 2) {
+          const tailLine = lines[lines.length - 1];
+          if (tailLine.length <= 40) {
+            statusSnippets.push(tailLine);
+          }
+        }
+      }
+
+      // 3) 直後の兄弟要素が別メッセージでない場合（吹き出し直下フッターが兄弟に置かれる構造）
+      const nextSib = lastUserEl.nextElementSibling;
+      if (nextSib && !els.includes(nextSib) && isVisibleEl(nextSib)) {
+        const sibText = (nextSib.innerText || nextSib.textContent || '').replace(/\s+/g, ' ').trim();
+        if (sibText && sibText.length <= 80) {
+          statusSnippets.push(sibText);
+        }
+      }
+    }
+
+    // 4) ページ内のトースト・アラート要素（メッセージ本文内は除外）
+    try {
+      const alertEls = Array.from(
+        document.querySelectorAll('[role="alert"], [role="status"], [data-sonner-toast], [class*="toast" i]')
+      );
+      for (const alertEl of alertEls) {
+        if (!isVisibleEl(alertEl)) continue;
+        if (bubbleEl && (alertEl === bubbleEl || bubbleEl.contains(alertEl))) continue;
+        if (els.some(m => m && m.contains(alertEl) && (!lastUserEl || m !== lastUserEl))) continue;
+        const txt = (alertEl.innerText || alertEl.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 160) {
+          statusSnippets.push(txt);
+        }
+      }
+    } catch (_) {}
+
+    const unconfirmedPattern = /(配信が確認されていません|配信を確認できません|送信できませんでした|送信に失敗|配信に失敗|delivery\s+not\s+confirmed|failed\s+to\s+send|message\s+not\s+sent|not\s+delivered)/i;
+    for (const snippet of statusSnippets) {
+      const m = snippet.match(unconfirmedPattern);
+      if (m) {
+        return { delivery_status: 'unconfirmed', delivery_detail: snippet.slice(0, 80) };
+      }
+    }
+
+    // 失敗属性・再送信ボタン（吹き出し本体内は除外）
+    if (lastUserEl) {
+      const failedAttrEl = lastUserEl.querySelector('[data-status="failed"], [data-delivery="failed"], [data-send-state="failed"]');
+      if (failedAttrEl && (!bubbleEl || !bubbleEl.contains(failedAttrEl))) {
+        return { delivery_status: 'failed', delivery_detail: 'attr:failed' };
+      }
+      const retryBtns = Array.from(lastUserEl.querySelectorAll('button'));
+      for (const btn of retryBtns) {
+        if (!isVisibleEl(btn)) continue;
+        if (bubbleEl && bubbleEl.contains(btn)) continue;
+        const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}`.trim();
+        if (/^(再送信|再試行|やり直す|retry|resend)$/i.test(label) || /(再送信|retry\s*send|resend)/i.test(label)) {
+          return { delivery_status: 'failed', delivery_detail: `button:${label.slice(0, 40)}` };
+        }
+      }
+    }
+
+    // 送信中ステータス（独立行・短いステータスラベル一致のみ）
+    const sendingPattern = /^(送信中(?:[…\.]{0,3})?|sending(?:\.{0,3})?)$/i;
+    for (const snippet of statusSnippets) {
+      if (sendingPattern.test(snippet)) {
+        return { delivery_status: 'sending', delivery_detail: snippet };
+      }
+    }
+    if (lastUserEl) {
+      const sendingAttrEl = lastUserEl.querySelector('[data-status="sending"], [data-delivery="sending"], [data-send-state="sending"], [aria-busy="true"]');
+      if (sendingAttrEl && (!bubbleEl || !bubbleEl.contains(sendingAttrEl))) {
+        return { delivery_status: 'sending', delivery_detail: 'attr:sending' };
+      }
+    }
+
+    return { delivery_status: 'ok', delivery_detail: null };
+  },
+
   async getMessagesMeta(limit = 5, includeMessages = false) {
+    const { list: messageEls } = queryAllFirst(SELECTORS.messageItems);
     const allMessages = this.collectAllMessages();
     const parsedLimit = Number(limit) || 5;
 
@@ -1257,6 +1402,8 @@ const museAdapter = {
       }
     }
 
+    const delivery = this.detectDeliveryStatus(messageEls, allMessages);
+
     return {
       total_count: allMessages.length,
       assistant_count: assistantCount,
@@ -1264,7 +1411,9 @@ const museAdapter = {
       last_user_index: lastUserIndex,
       last_assistant_index: lastAssistantIndex,
       latest_assistant: latestAssistant,
-      messages: includeMessages ? allMessages.slice(-parsedLimit) : []
+      messages: includeMessages ? allMessages.slice(-parsedLimit) : [],
+      delivery_status: delivery.delivery_status,
+      delivery_detail: delivery.delivery_detail
     };
   },
 
@@ -1373,7 +1522,7 @@ const museAdapter = {
   /**
    * 3. メインチャットへのメッセージ入力・送信 (R3) + 失敗検知 (§4)
    */
-  async sendMessage(text) {
+  async sendMessage(text, options = {}) {
     if (!text || typeof text !== 'string') {
       throw new Error("Message text is empty");
     }
@@ -1385,10 +1534,19 @@ const museAdapter = {
 
     const beforeCount = queryAllFirst(SELECTORS.messageItems).list.length;
 
-    // 補助的ウェイクアップ（OS ウィンドウフォーカスは奪わない範囲の DOM 操作）(Issue #92)
-    try {
-      window.dispatchEvent(new Event('online'));
-    } catch (_) {}
+    // 補助的ウェイクアップ（OS ウィンドウフォーカスは奪わない範囲の DOM 合成イベント）(Issue #92, #113 段階1)
+    const dispatchSoftWakeEvents = () => {
+      try {
+        window.dispatchEvent(new Event('online'));
+      } catch (_) {}
+      try {
+        window.dispatchEvent(new Event('focus'));
+      } catch (_) {}
+      try {
+        document.dispatchEvent(new Event('visibilitychange'));
+      } catch (_) {}
+    };
+    dispatchSoftWakeEvents();
     try {
       if (typeof ta.focus === 'function') {
         ta.focus({ preventScroll: true });
@@ -1405,8 +1563,6 @@ const museAdapter = {
     ta.dispatchEvent(new Event('input', { bubbles: true }));
     ta.dispatchEvent(new Event('change', { bubbles: true }));
 
-    await new Promise(r => setTimeout(r, 180));
-
     const isStopButton = (btn) => {
       if (!btn) return false;
       const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.textContent || '').toLowerCase();
@@ -1414,12 +1570,40 @@ const museAdapter = {
       return label.includes('stop') || label.includes('停止') || label.includes('キャンセル') || label.includes('interrupt') || cls.includes('stop');
     };
 
-    const { el: sendBtn } = queryFirst(SELECTORS.sendButton);
+    // 長文入力時の React 状態反映遅延を考慮し、固定 180ms ではなく sendBtn 有効化をポーリング待機 (Issue #113)
+    const minWaitMs = Math.max(0, Number(options?.minWaitMs ?? 80));
+    const maxBtnWaitMs = Math.max(minWaitMs, Number(options?.sendBtnWaitMs ?? 1500));
+    const pollStepMs = Math.max(10, Number(options?.pollStepMs ?? 50));
+    const waitStarted = Date.now();
+    let sendBtn = null;
+    if (minWaitMs > 0) {
+      await new Promise(r => setTimeout(r, minWaitMs));
+    }
+    while (true) {
+      const candidate = queryFirst(SELECTORS.sendButton).el;
+      if (candidate && !candidate.disabled && !isStopButton(candidate)) {
+        sendBtn = candidate;
+        break;
+      }
+      if (Date.now() - waitStarted >= maxBtnWaitMs) {
+        break;
+      }
+      await new Promise(r => setTimeout(r, pollStepMs));
+    }
+    const waitedMs = Date.now() - waitStarted;
+
+    let sendMethod = 'enter';
     if (sendBtn && !isStopButton(sendBtn)) {
       sendBtn.click();
+      sendMethod = 'button';
     } else {
       ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
     }
+
+    // 送信直後にも非奪取 focus イベントを1回送出し、フォーカス待ち滞留の軽減を検証 (Issue #113 段階1)
+    try {
+      window.dispatchEvent(new Event('focus'));
+    } catch (_) {}
 
     // §4 失敗検知: 送信後に入力欄がクリアされたか、メッセージ数が増えたかを確認
     for (let i = 0; i < 10; i++) {
@@ -1427,7 +1611,14 @@ const museAdapter = {
       const afterCount = queryAllFirst(SELECTORS.messageItems).list.length;
       const currentVal = (ta.value || '').trim();
       if (afterCount > beforeCount || currentVal === '') {
-        return { success: true, verified: true, textSent: text };
+        return {
+          success: true,
+          verified: true,
+          textSent: text,
+          textLength: text.length,
+          sendMethod,
+          waitedMs
+        };
       }
     }
 
