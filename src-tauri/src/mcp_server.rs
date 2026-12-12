@@ -1,10 +1,12 @@
 use crate::{
-    ensure_session_window, evaluate_challenge_from_bridge_value, load_config_internal, provider,
-    run_bridge_action, safety, update_config_internal,
+    ensure_session_window, evaluate_challenge_from_bridge_value, load_config_internal,
+    prepare_session_before_bridge_send, provider, run_bridge_action, safety,
+    send_message_via_bridge, update_config_internal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -175,6 +177,30 @@ pub fn should_skip_mcp_rebind(
 static SERVER_RUNTIME: OnceLock<Mutex<ServerRuntime>> = OnceLock::new();
 static JOB_STORE: OnceLock<Mutex<JobStore>> = OnceLock::new();
 static LIFECYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static MCP_SEND_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const MCP_SEND_IN_FLIGHT_ERROR: &str =
+    "[NOT_SENT:SEND_IN_FLIGHT] 別の MCP メッセージを送信処理中です。このメッセージは未送信のため、少し待ってから安全に再送できます。";
+
+/// MCP 送信（送信前リカバリ〜ブリッジ送信〜ジョブ登録）の並行実行を防ぐ RAII ガード (Issue #93)。
+/// 正常終了・早期 return・エラー伝播（`?`）いずれの経路でも Drop で確実に解放される。
+pub(crate) struct McpSendInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> McpSendInFlightGuard<'a> {
+    pub(crate) fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for McpSendInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
 
 fn runtime_mutex() -> &'static Mutex<ServerRuntime> {
     SERVER_RUNTIME.get_or_init(|| Mutex::new(ServerRuntime::default()))
@@ -1094,6 +1120,11 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     let provider_name = spec.display_name;
     let get_reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
 
+    // 並行 MCP 送信を入口で非ブロッキング排他し、ジョブ登録前の二重送信レースを防ぐ (Issue #93)
+    let Some(_in_flight_guard) = McpSendInFlightGuard::try_acquire(&MCP_SEND_IN_FLIGHT) else {
+        return jsonrpc_tool_text(id, MCP_SEND_IN_FLIGHT_ERROR.to_string(), true);
+    };
+
     if let Ok(mut store) = job_store_mutex().lock() {
         if let Some(pending_id) = store.active_pending_job_id() {
             return jsonrpc_tool_text(
@@ -1117,6 +1148,13 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             );
         }
     };
+
+    // 0.5. 送信前リカバリ（進行中リロード完了待ち・スリープ復帰保留リカバリ回収）を入力バー送信と統一 (Issue #93)
+    // check_health・レート制限消費・ベースライン取得の前に実行し、待機上限超過時は未送信エラーで安全に打ち切る。
+    let pre_send = prepare_session_before_bridge_send(app, &session, "mcp_send_message").await;
+    if let Some(err_msg) = pre_send.not_sent_retryable_error() {
+        return jsonrpc_tool_text(id, err_msg.to_string(), true);
+    }
 
     // 1. 入力欄・ログイン・チャレンジ確認
     match run_bridge_action(&session, "check_health", &json!({}), 5000).await {
@@ -1231,10 +1269,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     };
 
-    // 4. メッセージ送信
-    if let Err(e) =
-        run_bridge_action(&session, "send_message", &json!({ "text": text }), 8000).await
-    {
+    // 4. メッセージ送信（入力バー送信と共通のブリッジ送信ヘルパーを経由, Issue #93）
+    if let Err(e) = send_message_via_bridge(app, &session, text, "mcp_send_message").await {
         return jsonrpc_tool_text(
             id,
             format!("{} へのメッセージ送信に失敗しました: {}", provider_name, e),
@@ -1913,5 +1949,93 @@ mod tests {
             let rebind = TcpListener::bind(format!("127.0.0.1:{}", bound_port)).await;
             assert!(rebind.is_ok(), "rebind after stop failed: {:?}", rebind.err());
         });
+    }
+
+    #[test]
+    fn test_mcp_send_in_flight_guard_raii_drop_paths() {
+        assert!(MCP_SEND_IN_FLIGHT_ERROR.contains("[NOT_SENT:SEND_IN_FLIGHT]"));
+        assert!(MCP_SEND_IN_FLIGHT_ERROR.contains("未送信"));
+
+        let flag = AtomicBool::new(false);
+
+        // 1. 取得中は並行リクエストを非ブロッキングで拒否し、スコープ抜出（正常終了）で解放される
+        {
+            let guard = McpSendInFlightGuard::try_acquire(&flag);
+            assert!(guard.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            assert!(McpSendInFlightGuard::try_acquire(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 2. 早期 return 経路でも Drop により必ず解放される
+        fn early_return_path(f: &AtomicBool) -> bool {
+            let Some(_guard) = McpSendInFlightGuard::try_acquire(f) else {
+                return false;
+            };
+            assert!(f.load(Ordering::Acquire));
+            if true {
+                return true;
+            }
+            false
+        }
+        assert!(early_return_path(&flag));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 3. `?` 演算子によるエラー伝播経路でも Drop により必ず解放される
+        fn question_mark_err_path(f: &AtomicBool) -> Result<(), &'static str> {
+            let _guard = McpSendInFlightGuard::try_acquire(f).ok_or("already_in_flight")?;
+            assert!(f.load(Ordering::Acquire));
+            let failing: Result<(), &'static str> = Err("bridge_failed");
+            failing?;
+            Ok(())
+        }
+        assert_eq!(question_mark_err_path(&flag), Err("bridge_failed"));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 解放後に再取得できること
+        let reacquired = McpSendInFlightGuard::try_acquire(&flag);
+        assert!(reacquired.is_some());
+        drop(reacquired);
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_muse_and_gemini_mcp_send_share_unified_pre_send_recovery_path() {
+        // Muse (18765) / Gemini (18766) 双方のプロバイダ定義を確認
+        assert_eq!(crate::provider::MUSE_PROVIDER.default_mcp_port, 18765);
+        assert_eq!(crate::provider::MUSE_PROVIDER.mcp_tool_prefix, "muse");
+        assert_eq!(crate::provider::GEMINI_PROVIDER.default_mcp_port, 18766);
+        assert_eq!(crate::provider::GEMINI_PROVIDER.mcp_tool_prefix, "gemini");
+
+        // handle_send_message_tool が共通の送信前リカバリと統一ブリッジ送信ヘルパーを経由し、
+        // 生の run_bridge_action(&session, "send_message", ...) 直叩きが残っていないことを検証 (Issue #93)
+        let src = include_str!("mcp_server.rs");
+        let fn_start = src
+            .find("async fn handle_send_message_tool(")
+            .expect("handle_send_message_tool must exist");
+        let fn_end = src[fn_start..]
+            .find("\nfn resolve_job_id_in_store_for_spec(")
+            .map(|offset| fn_start + offset)
+            .expect("end of handle_send_message_tool");
+        let send_fn_body = &src[fn_start..fn_end];
+
+        assert!(send_fn_body.contains("McpSendInFlightGuard::try_acquire(&MCP_SEND_IN_FLIGHT)"));
+        assert!(send_fn_body.contains("prepare_session_before_bridge_send(app, &session, \"mcp_send_message\")"));
+        assert!(send_fn_body.contains("send_message_via_bridge(app, &session, text, \"mcp_send_message\")"));
+        assert!(
+            !send_fn_body.contains("run_bridge_action(&session, \"send_message\""),
+            "handle_send_message_tool must not bypass send_message_via_bridge"
+        );
+
+        // prepare_session_before_bridge_send が check_health・レート制限消費・ベースライン取得より前にあること
+        let prep_pos = send_fn_body
+            .find("prepare_session_before_bridge_send(")
+            .unwrap();
+        let health_pos = send_fn_body.find("\"check_health\"").unwrap();
+        let rate_pos = send_fn_body.find("check_and_record_send").unwrap();
+        let meta_pos = send_fn_body.find("\"get_messages_meta\"").unwrap();
+        assert!(prep_pos < health_pos, "pre-send recovery must run before check_health");
+        assert!(prep_pos < rate_pos, "pre-send recovery must run before rate limit check");
+        assert!(prep_pos < meta_pos, "pre-send recovery must run before pre_meta baseline");
     }
 }

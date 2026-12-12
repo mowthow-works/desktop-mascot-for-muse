@@ -373,6 +373,11 @@ describe('main.js UI Logic & Regression Suite', () => {
 
     expect(invokeMock).not.toHaveBeenCalledWith('reload_session', expect.anything());
     expect(logs.some((l) => l.event === 'reload_skipped' && l.detail.includes('guard=session_visible'))).toBe(true);
+    // Issue #93: セッション表示中で自動リロードがスキップされても、Rust 側の保留リカバリフラグは立てておき
+    // 後続の背面/非表示時の入力バー・MCP 送信前で安全に回収できるようにする
+    expect(invokeMock).toHaveBeenCalledWith('mark_pending_post_resume_recovery', {
+      reason: 'frontend_heartbeat_sleep_resume',
+    });
 
     // ケース5: メインチャット入力欄 (#chat-input) に未送信の下書きがある場合
     eventListeners['session-visibility-changed']({ payload: false });

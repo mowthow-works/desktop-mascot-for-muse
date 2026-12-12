@@ -49,10 +49,15 @@ pub struct AvatarVideoPack {
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CURRENT_DOC_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
 static BRIDGE_BUSY: AtomicBool = AtomicBool::new(false);
+static BRIDGE_SEND_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static SESSION_RELOADING: AtomicBool = AtomicBool::new(false);
 static PENDING_POST_RESUME_RECOVERY: AtomicBool = AtomicBool::new(false);
 static LAST_OS_POWER_RESUME_MS: AtomicU64 = AtomicU64::new(0);
 static POWER_RESUME_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+fn bridge_send_lock() -> &'static tokio::sync::Mutex<()> {
+    BRIDGE_SEND_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 const MAIN_TRAY_ID: &str = "main_tray";
 static TRAY_PROVIDER_HEADER: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
 static LAST_TRAY_WARNING_STATE: AtomicBool = AtomicBool::new(false);
@@ -76,6 +81,46 @@ fn sync_tray_for_challenge_state(app: &AppHandle, state: &safety::ChallengeState
 const OS_POWER_RESUME_DEBOUNCE_MS: u64 = 10_000;
 const OS_POWER_RESUME_RETRY_DELAYS_MS: &[u64] = &[3_000, 4_000, 8_000];
 const OS_POWER_RESUME_STALE_GEN_WAIT_MS: u64 = 15_000;
+// 送信前リカバリ待機上限（Issue #93）:
+// reload_session_internal は最大で inspect(3s) + wait_ready(15s) + url_restore(15s) = 33s、
+// 進行中リロード待機(10s)と合わせて未制限では最悪 43s かかり呼び出し元のタイムアウト再送（二重送信）を招くため、
+// 進行中待機 10s・リカバリ全体総上限 20s で打ち切り未送信エラーを返す。
+const PRE_SEND_RELOAD_WAIT_TIMEOUT_SECS: u64 = 10;
+const PRE_SEND_RECOVERY_TOTAL_TIMEOUT_SECS: u64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreSendPrepareOutcome {
+    Ready,
+    Reloaded,
+    SkippedOrFailed,
+    ReloadStillInProgress,
+    RecoveryTimedOut,
+}
+
+impl PreSendPrepareOutcome {
+    /// 未送信のまま安全に再試行すべきフェイルファスト対象エラー文言を返す。
+    /// Ready / Reloaded / SkippedOrFailed は送信続行可能（None）。
+    pub(crate) fn not_sent_retryable_error(self) -> Option<&'static str> {
+        match self {
+            Self::ReloadStillInProgress => Some(
+                "[NOT_SENT:RELOAD_IN_PROGRESS] セッション画面の再読み込みが完了待ち上限（10秒）を超過したため送信を中断しました。メッセージは未送信のため、少し待ってから安全に再送できます。",
+            ),
+            Self::RecoveryTimedOut => Some(
+                "[NOT_SENT:RECOVERY_TIMEOUT] スリープ復帰後の送信前リカバリが待機上限（20秒）を超過したため送信を中断しました。メッセージは未送信のため、少し待ってから安全に再送できます。",
+            ),
+            Self::Ready | Self::Reloaded | Self::SkippedOrFailed => None,
+        }
+    }
+}
+
+fn should_run_pre_send_resume_recovery(
+    pending_recovery: bool,
+    is_visible: bool,
+    is_minimized: bool,
+    is_focused: bool,
+) -> bool {
+    pending_recovery && !is_session_foreground_active(is_visible, is_minimized, is_focused, false)
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -1743,6 +1788,10 @@ async fn send_live_quotes_wake(
         return Err(rej.reason);
     }
     let session = ensure_session_window(&app)?;
+    let pre_send = prepare_session_before_bridge_send(&app, &session, "send_live_quotes_wake").await;
+    if let Some(err_msg) = pre_send.not_sent_retryable_error() {
+        return Err(err_msg.to_string());
+    }
     if let Some(ref url_str) = chat_url {
         let trimmed = url_str.trim();
         if trimmed.starts_with("https://") {
@@ -1774,13 +1823,7 @@ async fn send_live_quotes_wake(
     .ok();
     let pre_wake_assistant = pre_msgs.as_ref().and_then(extract_latest_assistant_text);
 
-    let send_res = run_bridge_action(
-        &session,
-        "send_message",
-        &serde_json::json!({ "text": text }),
-        8000,
-    )
-    .await?;
+    let send_res = send_message_via_bridge(&app, &session, &text, "send_live_quotes_wake").await?;
 
     Ok(serde_json::json!({
         "sendResult": send_res,
@@ -2283,44 +2326,114 @@ async fn inspect_latest_message(app: AppHandle) -> Result<serde_json::Value, Str
     }
 }
 
-async fn prepare_session_before_bridge_send(app: &AppHandle, session: &WebviewWindow) {
-    // 1. OS 復帰リロードが進行中であれば完了を最大 10 秒待機して衝突を防ぐ (Issue #92)
-    if SESSION_RELOADING.load(Ordering::Acquire) {
-        let start = Instant::now();
-        while SESSION_RELOADING.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
+pub(crate) async fn prepare_session_before_bridge_send(
+    app: &AppHandle,
+    session: &WebviewWindow,
+    trigger: &str,
+) -> PreSendPrepareOutcome {
+    let total_limit = Duration::from_secs(PRE_SEND_RECOVERY_TOTAL_TIMEOUT_SECS);
+    let reload_wait_limit = Duration::from_secs(PRE_SEND_RELOAD_WAIT_TIMEOUT_SECS);
 
-    // 2. スリープ復帰後の保留リカバリが残っており、セッションがフォアグラウンドでフォーカスを持っていない
-    //    （非表示・最小化・他ウィンドウの裏側）なら送信直前に安全リロードを回収
-    if PENDING_POST_RESUME_RECOVERY.load(Ordering::Acquire) {
+    let fut = async {
+        // 1. OS 復帰リロードが進行中であれば完了を最大 10 秒待機して衝突を防ぐ (Issue #92, #93)
+        if SESSION_RELOADING.load(Ordering::Acquire) {
+            let start = Instant::now();
+            while SESSION_RELOADING.load(Ordering::Acquire) && start.elapsed() < reload_wait_limit {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if SESSION_RELOADING.load(Ordering::Acquire) {
+                append_recovery_log(
+                    app,
+                    "pre_send_resume_recovery_timeout",
+                    &format!(
+                        "trigger={}, phase=wait_reloading, limit_secs={}, total_limit_secs={}, unbounded_worst_case_secs=43",
+                        trigger, PRE_SEND_RELOAD_WAIT_TIMEOUT_SECS, PRE_SEND_RECOVERY_TOTAL_TIMEOUT_SECS
+                    ),
+                );
+                return PreSendPrepareOutcome::ReloadStillInProgress;
+            }
+        }
+
+        // 2. スリープ復帰後の保留リカバリが残っており、セッションがフォアグラウンドでフォーカスを持っていない
+        //    （非表示・最小化・他ウィンドウの裏側）なら送信直前に安全リロードを回収
+        let pending = PENDING_POST_RESUME_RECOVERY.load(Ordering::Acquire);
         let is_visible = session.is_visible().unwrap_or(false);
         let is_minimized = session.is_minimized().unwrap_or(false);
         let is_focused = session.is_focused().unwrap_or(false);
-        if !is_session_foreground_active(is_visible, is_minimized, is_focused, false) {
+        if should_run_pre_send_resume_recovery(pending, is_visible, is_minimized, is_focused) {
             append_recovery_log(
                 app,
                 "pre_send_resume_recovery",
                 &format!(
-                    "trigger=send_chat_message, visible={}, minimized={}, focused={}",
-                    is_visible, is_minimized, is_focused
+                    "trigger={}, visible={}, minimized={}, focused={}, total_limit_secs={}",
+                    trigger, is_visible, is_minimized, is_focused, PRE_SEND_RECOVERY_TOTAL_TIMEOUT_SECS
                 ),
             );
-            if let Ok(res) = reload_session_internal(
+            match reload_session_internal(
                 app.clone(),
-                "pre_send_resume_recovery".to_string(),
+                format!("pre_send_resume_recovery({})", trigger),
                 false,
                 false,
             )
             .await
             {
-                if res.success {
+                Ok(res) if res.success => {
                     PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+                    return PreSendPrepareOutcome::Reloaded;
+                }
+                Ok(res) if res.skipped_reason.as_deref() == Some("already_reloading") => {
+                    append_recovery_log(
+                        app,
+                        "pre_send_resume_recovery_timeout",
+                        &format!("trigger={}, phase=already_reloading_race", trigger),
+                    );
+                    return PreSendPrepareOutcome::ReloadStillInProgress;
+                }
+                _ => {
+                    return PreSendPrepareOutcome::SkippedOrFailed;
                 }
             }
         }
+
+        PreSendPrepareOutcome::Ready
+    };
+
+    match tokio::time::timeout(total_limit, fut).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            append_recovery_log(
+                app,
+                "pre_send_resume_recovery_timeout",
+                &format!(
+                    "trigger={}, phase=total_timeout, limit_secs={}, budget_breakdown=wait_reloading(10s)+inspect(3s)+ready(15s)+url_restore(15s)=43s_capped_to_20s",
+                    trigger, PRE_SEND_RECOVERY_TOTAL_TIMEOUT_SECS
+                ),
+            );
+            PreSendPrepareOutcome::RecoveryTimedOut
+        }
     }
+}
+
+/// 入力バー送信・MCP 送信・ライブつぶやきウェイクの 3 経路で共有する単一ブリッジ送信ヘルパー (Issue #93)。
+/// 送信前リカバリと送信直列化ロックを必ず経由させ、経路ごとの抜け漏れやインターリーブを防ぐ。
+pub(crate) async fn send_message_via_bridge(
+    app: &AppHandle,
+    session: &WebviewWindow,
+    text: &str,
+    trigger: &str,
+) -> Result<serde_json::Value, String> {
+    let _send_guard = bridge_send_lock().lock().await;
+    let prep = prepare_session_before_bridge_send(app, session, trigger).await;
+    if let Some(err_msg) = prep.not_sent_retryable_error() {
+        return Err(err_msg.to_string());
+    }
+    run_bridge_action(
+        session,
+        "send_message",
+        &serde_json::json!({ "text": text }),
+        8000,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2334,14 +2447,7 @@ async fn send_chat_message(
     }
     let _ = safety::check_and_record_send(safety::SendChannel::Manual);
     let session = ensure_session_window(&app)?;
-    prepare_session_before_bridge_send(&app, &session).await;
-    run_bridge_action(
-        &session,
-        "send_message",
-        &serde_json::json!({ "text": text }),
-        8000,
-    )
-    .await
+    send_message_via_bridge(&app, &session, &text, "send_chat_message").await
 }
 
 #[tauri::command]
@@ -3414,6 +3520,24 @@ async fn get_session_status(app: AppHandle) -> Result<SessionStatus, String> {
 #[tauri::command]
 fn log_session_recovery_event(app: AppHandle, event: String, detail: String) -> bool {
     append_recovery_log(&app, &event, &detail);
+    true
+}
+
+/// フロントエンドの 3 分心拍ジャンプ経由スリープ検知時に、送信前リカバリ用の保留フラグを立てる (Issue #93)。
+/// OS 電源イベント（WM_POWERBROADCAST 等）を取りこぼした環境でも次回の入力バー／MCP 送信時に安全リカバリを回収する。
+#[tauri::command]
+fn mark_pending_post_resume_recovery(app: AppHandle, reason: Option<String>) -> bool {
+    PENDING_POST_RESUME_RECOVERY.store(true, Ordering::Release);
+    let reason_str = reason
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("frontend_sleep_resume");
+    append_recovery_log(
+        &app,
+        "pending_post_resume_marked",
+        &format!("reason={}", reason_str),
+    );
     true
 }
 
@@ -6178,6 +6302,7 @@ pub fn run() {
             reload_session,
             inspect_session_reload_safety,
             log_session_recovery_event,
+            mark_pending_post_resume_recovery,
             open_mascot_devtools,
             open_session_devtools,
             get_session_status,
@@ -7424,5 +7549,44 @@ mod tests {
             decide_post_login_auto_return(&landed, gem, true, 2),
             PostLoginAutoReturnDecision::LimitReached
         );
+    }
+
+    #[test]
+    fn test_issue93_pre_send_prepare_outcome_and_recovery_predicate() {
+        // タイムアウト定数（進行中リロード待機 10s / リカバリ総上限 20s）
+        assert_eq!(PRE_SEND_RELOAD_WAIT_TIMEOUT_SECS, 10);
+        assert_eq!(PRE_SEND_RECOVERY_TOTAL_TIMEOUT_SECS, 20);
+
+        // Ready / Reloaded / SkippedOrFailed は送信続行可能 (None)
+        assert!(PreSendPrepareOutcome::Ready.not_sent_retryable_error().is_none());
+        assert!(PreSendPrepareOutcome::Reloaded.not_sent_retryable_error().is_none());
+        assert!(PreSendPrepareOutcome::SkippedOrFailed.not_sent_retryable_error().is_none());
+
+        // ReloadStillInProgress / RecoveryTimedOut は「未送信で安全に再送可能」エラーを返す
+        let reload_err = PreSendPrepareOutcome::ReloadStillInProgress
+            .not_sent_retryable_error()
+            .expect("ReloadStillInProgress must return fail-fast error");
+        assert!(reload_err.contains("[NOT_SENT:RELOAD_IN_PROGRESS]"));
+        assert!(reload_err.contains("未送信"));
+
+        let timeout_err = PreSendPrepareOutcome::RecoveryTimedOut
+            .not_sent_retryable_error()
+            .expect("RecoveryTimedOut must return fail-fast error");
+        assert!(timeout_err.contains("[NOT_SENT:RECOVERY_TIMEOUT]"));
+        assert!(timeout_err.contains("未送信"));
+
+        // 保留フラグが false のときは一切リロード対象にしない
+        assert!(!should_run_pre_send_resume_recovery(false, false, false, false));
+        assert!(!should_run_pre_send_resume_recovery(false, true, false, false));
+
+        // 保留フラグが true のとき:
+        // - 非表示 (visible=false) -> 対象
+        assert!(should_run_pre_send_resume_recovery(true, false, false, false));
+        // - 最小化 (visible=true, minimized=true) -> 対象
+        assert!(should_run_pre_send_resume_recovery(true, true, true, false));
+        // - 他ウィンドウ背面遮蔽 (visible=true, minimized=false, focused=false) -> 対象 (Issue #93 の主シナリオ)
+        assert!(should_run_pre_send_resume_recovery(true, true, false, false));
+        // - フォアグラウンド操作中 (visible=true, minimized=false, focused=true) -> 非対象
+        assert!(!should_run_pre_send_resume_recovery(true, true, false, true));
     }
 }

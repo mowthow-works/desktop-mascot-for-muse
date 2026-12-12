@@ -5146,6 +5146,10 @@ window.addEventListener('DOMContentLoaded', async () => {
         event: 'sleep_resume_detected',
         detail: `elapsed_ms=${tickElapsedMs}`
       }).catch(() => {});
+      // OS 電源イベントを取りこぼした環境でも次回の入力バー／MCP 送信前に安全リカバリを回収する (Issue #93)
+      invoke('mark_pending_post_resume_recovery', {
+        reason: 'frontend_heartbeat_sleep_resume'
+      }).catch(() => {});
       if (!isChallengeBlocked) {
         await recoverSessionAndRefetchLimit('sleep_resume');
       }
