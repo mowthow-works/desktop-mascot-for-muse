@@ -2305,6 +2305,23 @@ async fn get_chat_messages(
 }
 
 #[tauri::command]
+async fn get_delivery_status(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    let mut meta = run_bridge_action(
+        &session,
+        "get_messages_meta",
+        &serde_json::json!({ "limit": 2, "includeMessages": false }),
+        5000,
+    )
+    .await?;
+    let is_focused = session.is_focused().unwrap_or(false);
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("session_focused".to_string(), serde_json::json!(is_focused));
+    }
+    Ok(meta)
+}
+
+#[tauri::command]
 async fn inspect_latest_message(app: AppHandle) -> Result<serde_json::Value, String> {
     let session = ensure_session_window(&app)?;
     let res = run_bridge_action(&session, "inspect_latest", &serde_json::json!({}), 20000).await;
@@ -2414,8 +2431,8 @@ pub(crate) async fn prepare_session_before_bridge_send(
     }
 }
 
-/// 入力バー送信・MCP 送信・ライブつぶやきウェイクの 3 経路で共有する単一ブリッジ送信ヘルパー (Issue #93)。
-/// 送信前リカバリと送信直列化ロックを必ず経由させ、経路ごとの抜け漏れやインターリーブを防ぐ。
+/// 入力バー送信・MCP 送信・ライブつぶやきウェイクの 3 経路で共有する単一ブリッジ送信ヘルパー (Issue #93, #113)。
+/// 送信前リカバリと送信直列化ロックを必ず経由させ、経路ごとの抜け漏れ・インターリーブ防止と共通メタログ記録を行う。
 pub(crate) async fn send_message_via_bridge(
     app: &AppHandle,
     session: &WebviewWindow,
@@ -2423,17 +2440,84 @@ pub(crate) async fn send_message_via_bridge(
     trigger: &str,
 ) -> Result<serde_json::Value, String> {
     let _send_guard = bridge_send_lock().lock().await;
+    let chars = text.chars().count();
+    let is_visible = session.is_visible().unwrap_or(false);
+    let is_minimized = session.is_minimized().unwrap_or(false);
+    let is_focused = session.is_focused().unwrap_or(false);
+    let started = Instant::now();
+
+    append_recovery_log(
+        app,
+        "bridge_send_start",
+        &format!(
+            "trigger={}, chars={}, visible={}, minimized={}, focused={}",
+            trigger, chars, is_visible, is_minimized, is_focused
+        ),
+    );
+
     let prep = prepare_session_before_bridge_send(app, session, trigger).await;
     if let Some(err_msg) = prep.not_sent_retryable_error() {
+        append_recovery_log(
+            app,
+            "bridge_send_err",
+            &format!(
+                "trigger={}, chars={}, elapsed_ms={}, phase=pre_send_prepare, error={}",
+                trigger,
+                chars,
+                started.elapsed().as_millis(),
+                err_msg
+            ),
+        );
         return Err(err_msg.to_string());
     }
-    run_bridge_action(
+    let res = run_bridge_action(
         session,
         "send_message",
         &serde_json::json!({ "text": text }),
         8000,
     )
-    .await
+    .await;
+
+    match &res {
+        Ok(val) => {
+            let send_method = val
+                .get("sendMethod")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let waited_ms = val
+                .get("waitedMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            append_recovery_log(
+                app,
+                "bridge_send_ok",
+                &format!(
+                    "trigger={}, chars={}, elapsed_ms={}, waited_ms={}, send_method={}, focused={}",
+                    trigger,
+                    chars,
+                    started.elapsed().as_millis(),
+                    waited_ms,
+                    send_method,
+                    session.is_focused().unwrap_or(false)
+                ),
+            );
+        }
+        Err(err_msg) => {
+            append_recovery_log(
+                app,
+                "bridge_send_err",
+                &format!(
+                    "trigger={}, chars={}, elapsed_ms={}, phase=bridge_action, error={}",
+                    trigger,
+                    chars,
+                    started.elapsed().as_millis(),
+                    err_msg
+                ),
+            );
+        }
+    }
+
+    res
 }
 
 #[tauri::command]
@@ -6279,6 +6363,7 @@ pub fn run() {
             close_settings_window,
             get_avatar_state,
             get_chat_messages,
+            get_delivery_status,
             inspect_latest_message,
             send_chat_message,
             get_usage_limit,

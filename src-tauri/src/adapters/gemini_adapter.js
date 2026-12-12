@@ -1057,6 +1057,55 @@ const geminiAdapter = {
     return messages.slice(-parsedLimit);
   },
 
+  /**
+   * 末尾ユーザーメッセージの配信状態検知（Gemini Web 向け共通契約マッピング, Issue #113）
+   */
+  detectDeliveryStatus(allMessages) {
+    if (!Array.isArray(allMessages) || allMessages.length === 0) {
+      return { delivery_status: 'ok', delivery_detail: null };
+    }
+    const lastMsg = allMessages[allMessages.length - 1];
+    if (!lastMsg || lastMsg.role !== 'user') {
+      return { delivery_status: 'ok', delivery_detail: null };
+    }
+
+    const isInsideConversation = (node) => {
+      if (!node || typeof node.closest !== 'function') return false;
+      return !!node.closest('user-query, model-response');
+    };
+
+    try {
+      const alertEls = Array.from(
+        document.querySelectorAll(
+          '[role="alert"], .mat-mdc-snack-bar-container, .mdc-snackbar__label, .error-message, [data-test-id*="error" i]'
+        )
+      );
+      const failPattern = /(送信できませんでした|送信に失敗|配信が確認されていません|エラーが発生しました|問題が発生しました|ネットワーク.*エラー|failed\s+to\s+send|couldn't\s+send|something\s+went\s+wrong|unable\s+to\s+send|network\s+error)/i;
+      for (const el of alertEls) {
+        if (!el || !isElementVisible(el) || isInsideConversation(el)) continue;
+        const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 200 && failPattern.test(txt)) {
+          return { delivery_status: 'failed', delivery_detail: txt.slice(0, 80) };
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const userQueries = document.querySelectorAll('user-query');
+      const lastUserEl = userQueries.length > 0 ? userQueries[userQueries.length - 1] : null;
+      if (lastUserEl) {
+        if (
+          lastUserEl.getAttribute('aria-busy') === 'true' ||
+          lastUserEl.querySelector('[aria-busy="true"], [data-status="sending"]')
+        ) {
+          return { delivery_status: 'sending', delivery_detail: 'user-query:sending' };
+        }
+      }
+    } catch (_) {}
+
+    return { delivery_status: 'ok', delivery_detail: null };
+  },
+
   async getMessagesMeta(limit = 5, includeMessages = false) {
     const allMessages = this.collectAllMessages();
     const parsedLimit = Number(limit) || 5;
@@ -1081,6 +1130,7 @@ const geminiAdapter = {
 
     const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
     const url = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const delivery = this.detectDeliveryStatus(allMessages);
 
     return {
       total_count: allMessages.length,
@@ -1091,7 +1141,9 @@ const geminiAdapter = {
       latest_assistant: latestAssistant,
       messages: includeMessages ? allMessages.slice(-parsedLimit) : [],
       pathname,
-      url
+      url,
+      delivery_status: delivery.delivery_status,
+      delivery_detail: delivery.delivery_detail
     };
   },
 
@@ -1158,6 +1210,12 @@ const geminiAdapter = {
     try {
       window.dispatchEvent(new Event('online'));
     } catch (_) {}
+    try {
+      window.dispatchEvent(new Event('focus'));
+    } catch (_) {}
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+    } catch (_) {}
 
     const injectMethod = await injectTextIntoGeminiEditor(editor, text);
 
@@ -1177,6 +1235,9 @@ const geminiAdapter = {
     }
 
     window.__GEMINI_LAST_SENT_AT__ = Date.now();
+    try {
+      window.dispatchEvent(new Event('focus'));
+    } catch (_) {}
 
     // 送信反映検証（タイムアウトしても二重送信防止のため絶対に自動再送信しない）
     const verifyIntervalMs = Math.max(10, Number(options?.verifyIntervalMs) || 200);
@@ -1203,6 +1264,8 @@ const geminiAdapter = {
           verified: true,
           injectMethod,
           clickedSend,
+          sendMethod: clickedSend ? 'button' : 'enter',
+          textLength: text.length,
           textSent: text
         };
       }

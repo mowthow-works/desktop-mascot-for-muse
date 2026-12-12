@@ -8,6 +8,16 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
     { role: 'user', text: '今日のタスクを教えて。' },
     { role: 'assistant', text: '承知しました！本日のスケジュールを確認しますね。' }
   ];
+  if (cmd === 'get_delivery_status') return {
+    total_count: 3,
+    assistant_count: 2,
+    user_count: 1,
+    last_user_index: 1,
+    last_assistant_index: 2,
+    delivery_status: 'ok',
+    delivery_detail: null,
+    session_focused: false
+  };
   if (cmd === 'get_usage_limit') return { plan_name: '無料プラン', used_percent: 17, remaining_percent: 83, reset_text: '1週間の上限は11月6日にリセットされます', updated_at: '2026-11-02 21:00' };
   if (cmd === 'check_for_app_update') return {
     update_available: false,
@@ -1637,6 +1647,7 @@ async function handleSelectOption(optionText) {
       await restoreSessionUrlAfterWake();
     }
     await invoke('send_chat_message', { text: optionText });
+    startManualDeliveryMonitor();
   } catch (err) {
     console.error('Failed to send option:', err);
     playLupinTyping(`送信エラー: ${err?.message || err}`);
@@ -2559,6 +2570,7 @@ async function sendMascotQuickMessage() {
     // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
     markEmptyChatBaselineIfUnset();
     await invoke('send_chat_message', { text });
+    startManualDeliveryMonitor();
   } catch (err) {
     console.error('sendMascotQuickMessage error:', err);
     playLupinTyping('送信エラー: ' + err);
@@ -2602,7 +2614,145 @@ function clearUnreadBadge() {
 // Muse のストリーミング返信がすべて完了した瞬間に確定表示するコミット関数
 let lastCommittedAssistantText = null;
 
+// ==========================================
+// 手動送信（クイック入力・選択肢返信）の配信滞留・未確認監視 (Issue #113)
+// ==========================================
+const MANUAL_DELIVERY_EARLY_WARN_MS = 18000;
+const MANUAL_DELIVERY_STALL_FAIL_MS = 60000;
+const MANUAL_DELIVERY_POLL_INTERVAL_MS = 5000;
+let manualDeliveryMonitorTimer = null;
+let manualDeliveryMonitorState = null;
+
+function isBusyAvatarStateValue(state) {
+  return state === 'working' || state === 'making_something' || state === 'thinking' || state === 'waking';
+}
+
+/**
+ * 手動送信後の配信滞留・未確認状態を判定する純粋関数 (Issue #113)
+ * @returns {{ action: 'continue'|'stop'|'warn'|'fail', code?: string, message?: string }}
+ */
+function evaluateManualDeliveryState(monitorState, snapshot, nowMs) {
+  if (!monitorState || !snapshot) return { action: 'continue' };
+
+  const elapsedMs = Math.max(0, nowMs - monitorState.sentAt);
+  const status = String(snapshot.delivery_status || 'ok').toLowerCase();
+  const lastUserIdx = Number(snapshot.last_user_index ?? -1);
+  const lastAsstIdx = Number(snapshot.last_assistant_index ?? -1);
+  const avatarState = String(snapshot.avatar_state || 'idle');
+
+  // 新着返信がすでに末尾へ到達した、またはベースライン本文が変化した -> 正常終了
+  if (snapshot.assistant_changed) {
+    return { action: 'stop' };
+  }
+
+  // 一度でも生成中を観測したら「生成未開始滞留」は発火させない（長考誤爆防止）
+  if (isBusyAvatarStateValue(avatarState)) {
+    monitorState.observedGenerating = true;
+    return { action: 'continue' };
+  }
+
+  // 末尾がユーザーメッセージのときのみ配信ステータス・滞留を評価
+  if (lastUserIdx > lastAsstIdx) {
+    if (status === 'unconfirmed' || status === 'failed') {
+      return {
+        action: 'fail',
+        code: 'DELIVERY_UNCONFIRMED',
+        message: '送信の配信が確認できませんでした。セッション画面を確認してください。'
+      };
+    }
+
+    if (!monitorState.observedGenerating) {
+      if (elapsedMs >= MANUAL_DELIVERY_STALL_FAIL_MS) {
+        return {
+          action: 'fail',
+          code: 'SEND_STALLED_IDLE',
+          message: '送信後 60 秒経過しても応答が開始されませんでした。セッション画面をクリック・確認してください。'
+        };
+      }
+      if (!monitorState.warned && elapsedMs >= MANUAL_DELIVERY_EARLY_WARN_MS) {
+        monitorState.warned = true;
+        return {
+          action: 'warn',
+          code: 'DELIVERY_STALL_WARNING',
+          message: '送信中のまま止まっています（セッション画面をクリックすると進む場合があります）。'
+        };
+      }
+    }
+  } else if (lastAsstIdx > lastUserIdx && elapsedMs >= MANUAL_DELIVERY_EARLY_WARN_MS) {
+    // すでにアシスタントが末尾にいるなら監視終了
+    return { action: 'stop' };
+  }
+
+  if (elapsedMs >= MANUAL_DELIVERY_STALL_FAIL_MS + 10000) {
+    return { action: 'stop' };
+  }
+  return { action: 'continue' };
+}
+
+function stopManualDeliveryMonitor() {
+  if (manualDeliveryMonitorTimer) {
+    clearInterval(manualDeliveryMonitorTimer);
+    manualDeliveryMonitorTimer = null;
+  }
+  manualDeliveryMonitorState = null;
+}
+
+function showDeliveryStallNoticeBubble(message) {
+  if (!message) return;
+  const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+  if (document.body.classList.contains('mode-mascot') && !isInputActive) {
+    playLupinTyping(`⚠️ ${message}`, [], { kind: 'notice', skipTts: true });
+  }
+}
+
+function startManualDeliveryMonitor() {
+  stopManualDeliveryMonitor();
+  manualDeliveryMonitorState = {
+    sentAt: Date.now(),
+    baselineAssistantText: lastSeenAssistantText,
+    warned: false,
+    observedGenerating: false
+  };
+
+  manualDeliveryMonitorTimer = setInterval(async () => {
+    const st = manualDeliveryMonitorState;
+    if (!st) {
+      stopManualDeliveryMonitor();
+      return;
+    }
+    try {
+      const meta = await invoke('get_delivery_status');
+      if (!manualDeliveryMonitorState || manualDeliveryMonitorState !== st) return;
+      const assistantChanged = Boolean(
+        pendingAssistantText ||
+        (lastSeenAssistantText !== null && lastSeenAssistantText !== st.baselineAssistantText)
+      );
+      const decision = evaluateManualDeliveryState(
+        st,
+        {
+          ...(meta || {}),
+          avatar_state: latestMuseSyncedState,
+          assistant_changed: assistantChanged
+        },
+        Date.now()
+      );
+      if (decision.action === 'stop') {
+        stopManualDeliveryMonitor();
+      } else if (decision.action === 'warn') {
+        showDeliveryStallNoticeBubble(decision.message);
+      } else if (decision.action === 'fail') {
+        showDeliveryStallNoticeBubble(decision.message);
+        setAvatarState('idle');
+        stopManualDeliveryMonitor();
+      }
+    } catch (_) {
+      // 未ログイン・一時的なブリッジ失敗時は次回ポーリングへ委ねる
+    }
+  }, MANUAL_DELIVERY_POLL_INTERVAL_MS);
+}
+
 function commitPendingAssistantMessage() {
+  stopManualDeliveryMonitor();
   if (assistantCommitTimer) {
     clearTimeout(assistantCommitTimer);
     assistantCommitTimer = null;
@@ -3914,6 +4064,7 @@ async function loadChatMessages() {
             lastSeenAssistantText = latestAssistant;
           } else if (latestAssistant !== lastSeenAssistantText) {
             // 新着、またはストリーミング途中のメッセージを受信！
+            stopManualDeliveryMonitor();
             cancelPendingTtsDebounce();
             pendingAssistantText = latestAssistant;
             const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(latestAssistant);
@@ -4037,6 +4188,7 @@ async function handleSendMessage() {
     // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
     markEmptyChatBaselineIfUnset();
     await invoke('send_chat_message', { text });
+    startManualDeliveryMonitor();
 
     // Muse の返信反映のため、1.5 秒後と 4 秒後に再取得
     setTimeout(loadChatMessages, 1500);
@@ -5061,6 +5213,13 @@ window.addEventListener('DOMContentLoaded', async () => {
       const msg = event?.payload?.message;
       if (msg && document.body.classList.contains('mode-mascot')) {
         playLupinTyping(`⚠️ ${msg}`, [], { kind: 'notice', skipTts: true });
+      }
+    });
+    // MCP 送信の「送信中」滞留・配信未確認通知 (Issue #113)
+    window.__TAURI__.event.listen('delivery-stall-notice', (event) => {
+      const msg = event?.payload?.message;
+      if (msg) {
+        showDeliveryStallNoticeBubble(msg);
       }
     });
     // 手動アバター名変更イベント（Gemini 等）(Stage 3)
