@@ -696,6 +696,47 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await expect(page.locator('#status-message')).toContainText('eye_close.png');
   });
 
+  test('Issue #99: STEP 2 の専用プロンプトコピーで全 5 パーツ分の Nanobanana 3 対応プロンプトがクリップボードへ出力されること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__COPIED_PROMPTS__ = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text) => {
+            window.__COPIED_PROMPTS__.push(text);
+          },
+        },
+      });
+    });
+
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+    await expect(page.locator('#lipsync-part-cutout-card')).toContainText('Nanobanana 3');
+
+    const expectations = [
+      ['mouth_small.png', '小さく開けた形（い）', '口元以外は一切変更しないでください'],
+      ['mouth_mid.png', '中くらいに開けた形（え・お）', '口元以外は一切変更しないでください'],
+      ['mouth_open.png', '大きく開けた形（あ）', '口元以外は一切変更しないでください'],
+      ['eye_half.png', '自然な半開き（まばたきの途中）', '目元以外は一切変更しないでください'],
+      ['eye_close.png', '自然なまばたきの穏やかな閉じ目', '目元以外は一切変更しないでください'],
+    ];
+
+    for (const [target, partCue, regionCue] of expectations) {
+      await page.locator('#lipsync-part-target').selectOption(target);
+      await page.locator('#btn-copy-part-prompt').click();
+      await expect(page.locator('#status-message')).toContainText(target);
+      const copied = await page.evaluate(() => window.__COPIED_PROMPTS__[window.__COPIED_PROMPTS__.length - 1]);
+      expect(copied).toContain(partCue);
+      expect(copied).toContain(regionCue);
+      expect(copied).toContain('ピクセル単位で元画像と完全一致させてください');
+      expect(copied).toContain('編集後の画像を1枚だけ出力してください');
+    }
+
+    const totalCopied = await page.evaluate(() => window.__COPIED_PROMPTS__.length);
+    expect(totalCopied).toBe(5);
+  });
+
   test('Issue #86: 設定画面で MCP サーバー連携を有効化・ポート変更・保存・トークン再生成・スニペットコピーができること', async ({ page }) => {
     await page.setViewportSize({ width: 640, height: 820 });
     await page.goto('/settings.html');
