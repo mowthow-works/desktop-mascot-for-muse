@@ -58,6 +58,9 @@
       <!-- マスコットモード専用: クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68) -->
       <div class="mascot-input-bar hidden" id="mascot-input-bar">
         <div class="mascot-input-tail"></div>
+        <div class="mascot-input-chat-header hidden" id="mascot-input-chat-header">
+          <span class="mascot-input-chat-label" id="mascot-input-chat-name"></span>
+        </div>
         <div class="mascot-input-row">
           <span class="mascot-input-icon">💬</span>
           <input type="text" class="mascot-input-field" id="mascot-input-field" placeholder="Museに質問... (Enterで送信 / Escで閉じる)" autocomplete="off" />
@@ -80,6 +83,7 @@
         <div class="mascot-bubble-tail"></div>
         <div class="mascot-bubble-header">
           <span class="mascot-bubble-title">Muse</span>
+          <span class="mascot-bubble-chat-name hidden" id="mascot-bubble-chat-name"></span>
           <button type="button" class="mascot-tts-status hidden" id="mascot-tts-status" title="音声読み上げ状態">
             <span class="mascot-tts-icon-circle" aria-hidden="true">
               <svg class="mascot-tts-svg" viewBox="0 0 24 24" width="13" height="13" fill="none">

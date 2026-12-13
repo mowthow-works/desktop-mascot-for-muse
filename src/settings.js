@@ -112,10 +112,41 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
       mouth_open: null
     };
   }
+  if (cmd === 'get_avatar_dir_info') {
+    return {
+      provider_key: 'muse',
+      provider_display_name: 'Muse',
+      avatars_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars',
+      plugin_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\plugin',
+      lipsync_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\lipsync',
+      legacy_fallback_dir: null,
+      legacy_fallback_has_videos: false
+    };
+  }
   return true;
 };
 
 // 状態保持
+let activeProviderInfo = {
+  key: 'muse',
+  display_name: 'Muse',
+  window_title: 'Desktop Mascot for Muse',
+  settings_window_title: 'Desktop Mascot for Muse - 設定',
+  default_avatar_name: 'ラッキー',
+  default_session_url: 'https://muse.ai/?__pwa=1',
+  default_hotkey: 'Ctrl+Shift+M',
+  default_mcp_port: 18765,
+  mcp_server_name: 'desktop-mascot-for-muse',
+  mcp_tool_prefix: 'muse',
+  capabilities: {
+    supports_usage_limit: true,
+    supports_model_name_badge: false,
+    syncs_avatar_name_from_session: true,
+    supports_remote_avatar_video: true,
+    supports_custom_session_url: false,
+    supports_live_quotes: true
+  }
+};
 let currentSetting = {};
 let currentQuotes = {
   touch_reactions: [],
@@ -127,7 +158,12 @@ let currentQuotes = {
 const tabs = document.querySelectorAll('.tab-btn');
 const tabPanes = document.querySelectorAll('.tab-pane');
 
+const settingsHeaderTitle = document.getElementById('settings-header-title');
 const inputAvatarName = document.getElementById('input-avatar-name');
+const inputAvatarNameManual = document.getElementById('input-avatar-name-manual');
+const inputDefaultSessionUrl = document.getElementById('input-default-session-url');
+const btnFillCurrentSessionUrl = document.getElementById('btn-fill-current-session-url');
+const mcpPortHint = document.getElementById('mcp-port-hint');
 const inputIdleThreshold = document.getElementById('input-idle-threshold');
 const inputActionInterval = document.getElementById('input-action-interval');
 const inputDefaultDuration = document.getElementById('input-default-duration');
@@ -256,6 +292,11 @@ const videoSettingsList = document.getElementById('video-settings-list');
 const btnAddVideo = document.getElementById('btn-add-video');
 const btnOpenAvatarsDir = document.getElementById('btn-open-avatars-dir');
 const btnOpenPluginDir = document.getElementById('btn-open-plugin-dir');
+const avatarFoldersProfileBadge = document.getElementById('avatar-folders-profile-badge');
+const avatarsDirPathEl = document.getElementById('avatars-dir-path');
+const pluginDirPathEl = document.getElementById('plugin-dir-path');
+const legacyFallbackDirNotice = document.getElementById('legacy-fallback-dir-notice');
+const legacyFallbackDirPathEl = document.getElementById('legacy-fallback-dir-path');
 const btnResetDefaults = document.getElementById('btn-reset-defaults');
 
 // リップシンク基準画像（close.png）作成要素 (Issue #79)
@@ -501,18 +542,51 @@ async function loadConfigs() {
     if (toggleTtsCoordination) toggleTtsCoordination.checked = ttsCfg.coordination_enabled !== false;
     if (toggleMonologueCooldown) toggleMonologueCooldown.checked = currentSetting.monologue_cooldown_enabled !== false;
 
-    // プロバイダ capability に基づく設定カードの表示切替 (Stage 2)
+    // プロバイダ capability に基づく設定カードの表示切替 (Stage 2 / Stage 3)
     try {
       const pInfo = await invoke('get_provider_info');
-      if (pInfo && pInfo.capabilities) {
-        document.querySelectorAll('[data-capability]').forEach((el) => {
-          const capKey = el.getAttribute('data-capability');
-          if (capKey && Object.prototype.hasOwnProperty.call(pInfo.capabilities, capKey)) {
-            el.style.display = pInfo.capabilities[capKey] ? '' : 'none';
+      if (pInfo && typeof pInfo === 'object' && pInfo.key) {
+        activeProviderInfo = {
+          ...activeProviderInfo,
+          ...pInfo,
+          capabilities: {
+            ...activeProviderInfo.capabilities,
+            ...(pInfo.capabilities || {})
           }
-        });
+        };
       }
     } catch (_) {}
+    if (activeProviderInfo.settings_window_title) {
+      document.title = activeProviderInfo.settings_window_title;
+    }
+    if (settingsHeaderTitle && activeProviderInfo.display_name) {
+      settingsHeaderTitle.textContent = `Desktop Mascot for ${activeProviderInfo.display_name} 設定`;
+    }
+    const ttsReadingHint = document.getElementById('tts-reading-hint');
+    if (ttsReadingHint && activeProviderInfo.display_name) {
+      ttsReadingHint.textContent = `ひとりごと・タッチ反応・${activeProviderInfo.display_name}返信を文単位で読み上げます（コード・URL・1000文字超は除外）`;
+    }
+    const mcpCardDesc = document.getElementById('mcp-card-desc');
+    if (mcpCardDesc && activeProviderInfo.display_name) {
+      mcpCardDesc.textContent = `Antigravity などの外部 MCP クライアントから、ログイン済み ${activeProviderInfo.display_name} チャットへ直接メッセージ送信・返信取得を行えるローカル HTTP サーバーを内蔵します（127.0.0.1 固定・Bearer 認証必須）。アカウント安全のため、MCP 送信には共通レート上限（最小 10 秒間隔 / 最大 3 件/分 / 最大 30 件/時）が自動適用されます。`;
+    }
+    if (mcpPortHint && activeProviderInfo.default_mcp_port) {
+      mcpPortHint.textContent = `既定は ${activeProviderInfo.default_mcp_port} です。他アプリと競合する場合は変更してください。`;
+    }
+    if (activeProviderInfo.capabilities) {
+      document.querySelectorAll('[data-capability]').forEach((el) => {
+        const capKey = el.getAttribute('data-capability');
+        if (capKey && Object.prototype.hasOwnProperty.call(activeProviderInfo.capabilities, capKey)) {
+          el.style.display = activeProviderInfo.capabilities[capKey] ? '' : 'none';
+        }
+      });
+      document.querySelectorAll('[data-capability-not]').forEach((el) => {
+        const capKey = el.getAttribute('data-capability-not');
+        if (capKey && Object.prototype.hasOwnProperty.call(activeProviderInfo.capabilities, capKey)) {
+          el.style.display = activeProviderInfo.capabilities[capKey] ? 'none' : '';
+        }
+      });
+    }
     // 設定画面を開いたときに自動検出を実行（常時ポーリングはしない）
     runTtsHealthCheck({ silent: true });
 
@@ -546,6 +620,12 @@ async function loadConfigs() {
     try {
       const gConfig = await invoke('get_gadget_config');
       if (gConfig) {
+        if (inputAvatarNameManual) {
+          inputAvatarNameManual.value = (gConfig.avatar_name || activeProviderInfo.default_avatar_name || 'Gemini').trim();
+        }
+        if (inputDefaultSessionUrl) {
+          inputDefaultSessionUrl.value = typeof gConfig.default_session_url === 'string' ? gConfig.default_session_url : '';
+        }
         if (gConfig.mascot_scale) {
           const targetRadio = document.querySelector(`input[name="mascot-scale"][value="${gConfig.mascot_scale}"]`);
           if (targetRadio) targetRadio.checked = true;
@@ -1336,6 +1416,38 @@ scaleRadios.forEach(radio => {
   });
 });
 
+// プロファイル別アバター動画フォルダパスの取得・表示 (Issue #115)
+async function loadAvatarDirInfo() {
+  try {
+    const info = await invoke('get_avatar_dir_info');
+    if (!info || typeof info !== 'object') return;
+
+    if (avatarFoldersProfileBadge && info.provider_display_name) {
+      avatarFoldersProfileBadge.textContent = `${info.provider_display_name} プロファイル`;
+    }
+    if (avatarsDirPathEl && typeof info.avatars_dir === 'string') {
+      avatarsDirPathEl.textContent = info.avatars_dir;
+      avatarsDirPathEl.title = info.avatars_dir;
+    }
+    if (pluginDirPathEl && typeof info.plugin_dir === 'string') {
+      pluginDirPathEl.textContent = info.plugin_dir;
+      pluginDirPathEl.title = info.plugin_dir;
+    }
+    if (legacyFallbackDirNotice) {
+      if (info.legacy_fallback_has_videos && info.legacy_fallback_dir) {
+        if (legacyFallbackDirPathEl) {
+          legacyFallbackDirPathEl.textContent = info.legacy_fallback_dir;
+        }
+        legacyFallbackDirNotice.style.display = 'block';
+      } else {
+        legacyFallbackDirNotice.style.display = 'none';
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to load avatar dir info:', err);
+  }
+}
+
 // フォルダを開くボタン
 btnOpenAvatarsDir.addEventListener('click', async () => {
   try {
@@ -1766,17 +1878,21 @@ function isEyePartTarget(target) {
 
 function getPartPromptText(target) {
   const editDescMap = {
-    'mouth_small.png': '口の開き具合だけを「小さく開けた形（い）」に変えてください。口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
-    'mouth_mid.png': '口の開き具合だけを「中くらいに開けた形（え・お）」に変えてください。口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
-    'mouth_open.png': '口の開き具合だけを「大きく開けた形（あ）」に変えてください。口の中心位置と横幅は元のまま変えず、縦の開きだけを変えてください。',
-    'eye_half.png': '両目の開き具合だけを「自然な半開き（まばたきの途中・少し眠そうな目）」に変えてください。黒目の位置や視線は変えないでください。',
-    'eye_close.png': '両目の状態だけを「優しく閉じた目（まばたきで閉じた形）」に変えてください。',
+    'mouth_small.png': '口だけを「小さく開けた形（い）」に変えてください。口の中心位置と横幅は元のまま、唇の間をわずかに開ける程度（歯や口の中がほとんど見えないごく小さな縦の開き）にし、口角や元の表情を保ってください。あごのラインは動かさないでください。',
+    'mouth_mid.png': '口だけを「中くらいに開けた形（え・お）」に変えてください。口の中心位置と横幅は元のまま、自然な会話中の中程度の縦の開き（小さな開きと大きな開きの中間で、上の歯が少し見える程度の楕円形）にしてください。あごのラインは下げないでください。',
+    'mouth_open.png': '口だけを「大きく開けた形（あ）」に変えてください。口の中心位置と横幅は元のまま、はっきり発声している大きめの縦の開き（中くらいに開けた形より明らかに大きく、口の中が自然に見える形）にしてください。あごのラインや頬の輪郭は下げず、元の口位置を中心に開いてください。',
+    'eye_half.png': '両目だけを「自然な半開き（まばたきの途中）」に変えてください。元の穏やかな表情を保ったまま、上まぶただけを約半分下げてください。ジト目や不機嫌・眠そうな表情にせず、黒目の位置・視線・下まぶた・眉の位置と角度は変えないでください。',
+    'eye_close.png': '両目だけを「自然なまばたきの穏やかな閉じ目」に変えてください。上まぶたが自然な弧を描いて優しく閉じた形にし、「＞＜」のように強くつむる目や大笑いする目にはしないでください。眉の位置と角度・頬のラインは変えないでください。',
   };
   const body = editDescMap[target] || editDescMap['mouth_open.png'];
-  const keepNote = isEyePartTarget(target)
-    ? '目元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、口・鼻・輪郭、髪型、服装、背景、画角はすべて元の画像のままにしてください。'
-    : '口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・鼻・輪郭、髪型、服装、背景、画角はすべて元の画像のままにしてください。';
-  return `添付したキャラクター画像を編集して、${body}\n${keepNote}`;
+  const isEye = isEyePartTarget(target);
+  const partRegion = isEye ? '目元' : '口元';
+  const cutoutNote = `あとから${partRegion}だけを透過パーツとして切り出して元画像に重ねるため、変更範囲の外側はピクセル単位で元画像と完全一致させてください。`;
+  const keepNote = isEye
+    ? '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。目元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、眉の位置と角度、口・鼻・頬・輪郭線、前髪・髪型、眼鏡フレームなどの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。'
+    : '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・眉・鼻・あごや輪郭線、前髪・髪型、眼鏡などの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。';
+  const outputNote = '文字・枠線・エフェクト・比較画像・グリッドは追加せず、編集後の画像を1枚だけ出力してください。';
+  return `添付したキャラクター画像を編集して、${body}\n${cutoutNote}\n${keepNote}\n${outputNote}`;
 }
 
 function loadImageElement(src) {
@@ -2659,6 +2775,24 @@ btnSave.addEventListener('click', async () => {
       await invoke('set_update_notify_enabled', { enabled: toggleUpdateNotifyEnabled.checked });
     }
 
+    if (
+      activeProviderInfo.capabilities &&
+      activeProviderInfo.capabilities.syncs_avatar_name_from_session === false &&
+      inputAvatarNameManual
+    ) {
+      const nextAvatarName = inputAvatarNameManual.value.trim();
+      await invoke('set_avatar_name', { name: nextAvatarName });
+    }
+
+    if (
+      activeProviderInfo.capabilities &&
+      activeProviderInfo.capabilities.supports_custom_session_url === true &&
+      inputDefaultSessionUrl
+    ) {
+      const rawDefaultUrl = inputDefaultSessionUrl.value.trim();
+      await invoke('set_default_session_url', { url: rawDefaultUrl });
+    }
+
     if (toggleMcpEnabled && inputMcpPort) {
       const mcpPort = parseInt(inputMcpPort.value, 10);
       if (!Number.isInteger(mcpPort) || mcpPort < 1024 || mcpPort > 65535) {
@@ -2702,13 +2836,15 @@ btnCancel.addEventListener('click', async () => {
 // MCP サーバー連携UIロジック (Issue #86)
 // ==========================================
 function buildMcpConfigSnippet(port, token) {
+  const defaultPort = activeProviderInfo.default_mcp_port || 18765;
+  const serverKey = `${activeProviderInfo.key || 'muse'}-mascot`;
   const safePort = Number.isInteger(Number(port)) && Number(port) >= 1024 && Number(port) <= 65535
     ? Number(port)
-    : 18765;
+    : defaultPort;
   const safeToken = (token && String(token).trim()) ? String(token).trim() : '<保存すると自動生成されます>';
   return JSON.stringify({
     mcpServers: {
-      'muse-mascot': {
+      [serverKey]: {
         serverUrl: `http://127.0.0.1:${safePort}/mcp`,
         headers: {
           Authorization: `Bearer ${safeToken}`
@@ -2719,15 +2855,38 @@ function buildMcpConfigSnippet(port, token) {
 }
 
 function updateMcpSnippetPreview() {
-  const portVal = inputMcpPort ? parseInt(inputMcpPort.value, 10) : 18765;
+  const defaultPort = activeProviderInfo.default_mcp_port || 18765;
+  const portVal = inputMcpPort ? parseInt(inputMcpPort.value, 10) : defaultPort;
   const tokenVal = inputMcpToken ? inputMcpToken.value : '';
-  const safePort = Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535 ? portVal : 18765;
+  const safePort = Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535 ? portVal : defaultPort;
   if (mcpEndpointDisplayEl) {
     mcpEndpointDisplayEl.textContent = `http://127.0.0.1:${safePort}/mcp`;
   }
   if (mcpConfigSnippetEl) {
     mcpConfigSnippetEl.value = buildMcpConfigSnippet(safePort, tokenVal);
   }
+}
+
+if (btnFillCurrentSessionUrl) {
+  btnFillCurrentSessionUrl.addEventListener('click', async () => {
+    try {
+      btnFillCurrentSessionUrl.disabled = true;
+      btnFillCurrentSessionUrl.textContent = '取得中...';
+      const status = await invoke('get_session_status');
+      const curUrl = status && typeof status.url === 'string' ? status.url.trim() : '';
+      if (curUrl && curUrl.startsWith('https://gemini.google.com/')) {
+        if (inputDefaultSessionUrl) inputDefaultSessionUrl.value = curUrl;
+        showStatus('現在開いている Gemini ページ URL を反映しました', 'success');
+      } else {
+        showStatus('有効な Gemini URL（https://gemini.google.com/...）を取得できませんでした', 'error');
+      }
+    } catch (err) {
+      showStatus(`URL 取得エラー: ${err}`, 'error');
+    } finally {
+      btnFillCurrentSessionUrl.disabled = false;
+      btnFillCurrentSessionUrl.textContent = '📍 今開いているページを登録';
+    }
+  });
 }
 
 function renderMcpStatus(status) {
@@ -2843,6 +3002,7 @@ if (btnForceResumeChallenge) {
 // 初期ロード
 document.addEventListener('DOMContentLoaded', () => {
   loadConfigs();
+  loadAvatarDirInfo();
   loadLipsyncSourceVideos();
   refreshLipsyncStatus();
   loadPartCutoutBaseImage();

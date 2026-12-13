@@ -444,10 +444,32 @@ input:checked + .slider:before {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   padding: 12px;
   background: rgba(15, 23, 42, 0.5);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
+}
+
+.folder-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.folder-action-card .btn {
+  flex-shrink: 0;
+}
+
+.folder-profile-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 999px;
 }
 
 .folder-info h4 {
@@ -459,6 +481,39 @@ input:checked + .slider:before {
 .folder-info p {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.folder-info .folder-path-text {
+  margin-top: 6px;
+  padding: 4px 7px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #94a3b8;
+  background: rgba(2, 6, 23, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 4px;
+  word-break: break-all;
+  user-select: text;
+}
+
+.folder-fallback-notice {
+  margin-top: 10px;
+  padding: 9px 11px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: var(--radius-sm);
+  word-break: break-all;
+}
+
+.folder-fallback-notice code {
+  color: #fef3c7;
+  background: rgba(0, 0, 0, 0.3);
+  padding: 1px 4px;
+  border-radius: 3px;
 }
 
 .folder-info code {

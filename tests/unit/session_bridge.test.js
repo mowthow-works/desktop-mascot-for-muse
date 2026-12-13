@@ -933,4 +933,206 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(mfaRes.detected).toBe(true);
     expect(mfaRes.kind).toBe('mfa');
   });
+
+  it('extractChatTitle / getAvatarState / checkHealth (Issue #94): サイドチャット名・メインチャット・非ルート不明・未ログインを正確に判定する', async () => {
+    const origPath = window.location.pathname + window.location.search;
+    try {
+      // 1. サイドチャット画面: 左上の戻るボタン隣接ピルからチャット名を抽出し、本文・アバター名・ステータスを誤抽出しない
+      window.history.replaceState({}, '', '/?__pwa=1');
+      document.body.innerHTML = `
+        <header class="top-bar">
+          <div class="left-nav">
+            <button aria-label="戻る" id="btn-back"><svg></svg></button>
+            <div class="sidechat-pill"><svg></svg><span>撮影用 デモ の サイドチャット</span></div>
+          </div>
+          <div class="avatar-header">
+            <video data-hatch-media-owner="avatar-layer" src=""></video>
+            <span>ラッキー</span>
+            <span>リンク済み</span>
+          </div>
+        </header>
+        <main>
+          <div class="group/msg">
+            <div class="prose"><h1>本文内の見出しはチャット名ではない</h1></div>
+          </div>
+          <textarea placeholder="メッセージを入力"></textarea>
+        </main>
+      `;
+
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('撮影用 デモ の サイドチャット');
+      const sideState = await window.__MASCOT_BRIDGE__.getAvatarState();
+      expect(sideState.chat_title).toBe('撮影用 デモ の サイドチャット');
+      const sideHealth = await window.__MASCOT_BRIDGE__.checkHealth();
+      expect(sideHealth.chat_title).toBe('撮影用 デモ の サイドチャット');
+
+      // 2. メインチャット画面（ルート URL + チャット UI 存在 + サイドチャット見出し無し） -> 'メインチャット'
+      document.body.innerHTML = `
+        <header class="top-bar">
+          <div class="avatar-header">
+            <video data-hatch-media-owner="avatar-layer" src=""></video>
+            <span>ラッキー</span>
+            <span>リンク済み</span>
+          </div>
+        </header>
+        <main>
+          <div class="group/msg"><div class="prose">こんにちは！</div></div>
+          <textarea placeholder="メッセージを入力"></textarea>
+        </main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('メインチャット');
+      const mainState = await window.__MASCOT_BRIDGE__.getAvatarState();
+      expect(mainState.chat_title).toBe('メインチャット');
+
+      // 3. 非ルート URL (/thread/room-42) でアクティブナビ項目があれば抽出（兄弟の非表示/曜日・日時ラベルは除外）、無ければ誤ってメインチャットにせず null
+      window.history.replaceState({}, '', '/thread/room-42');
+      document.body.innerHTML = `
+        <aside>
+          <nav>
+            <button aria-current="page">
+              <span class="truncate">設計レビュー用スレッド</span>
+              <span class="text-muted">土</span>
+              <span style="display: none;">非表示メタ</span>
+            </button>
+          </nav>
+        </aside>
+        <main><textarea placeholder="メッセージを入力"></textarea></main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('設計レビュー用スレッド');
+
+      // .truncate が無い構造でも、独立した末尾の曜日/時刻ノードは除去しつつタイトル末尾の文字（「粘土」等）は削らない
+      document.body.innerHTML = `
+        <aside>
+          <nav>
+            <a href="/thread/room-42" aria-current="page">
+              <span>撮影用 デモ の サイドチャット</span>
+              <span>土</span>
+            </a>
+          </nav>
+        </aside>
+        <main><textarea placeholder="メッセージを入力"></textarea></main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('撮影用 デモ の サイドチャット');
+
+      document.body.innerHTML = `
+        <aside>
+          <nav>
+            <a href="/thread/room-42" aria-current="page">粘土</a>
+          </nav>
+        </aside>
+        <main><textarea placeholder="メッセージを入力"></textarea></main>
+      `;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBe('粘土');
+
+      document.body.innerHTML = `<main><textarea placeholder="メッセージを入力"></textarea></main>`;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBeNull();
+
+      // 4. 設定画面 (/settings) または未ログイン（チャット UI なし） -> null
+      window.history.replaceState({}, '', '/settings');
+      document.body.innerHTML = `<main><textarea placeholder="メッセージを入力"></textarea></main>`;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBeNull();
+
+      window.history.replaceState({}, '', '/');
+      document.body.innerHTML = `<main><button>ログイン</button></main>`;
+      expect(window.__MASCOT_BRIDGE__.extractChatTitle()).toBeNull();
+    } finally {
+      window.history.replaceState({}, '', origPath || '/');
+    }
+  });
+
+  it('getMessagesMeta (Issue #113): 吹き出し外フッターの「送信中」「配信が確認されていません」を正確に検知し、本文内の単語では誤爆しない', async () => {
+    // 1. 吹き出し本文に「送信中」「配信が確認されていません」を書いても、フッターが通常時刻なら ok
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg" id="u1">
+          <span class="sr-only">自分:</span>
+          <div class="hatch-chat-groupable-bubble">送信中や配信が確認されていませんの件を相談したい</div>
+          <div class="msg-footer"><span>15:09</span></div>
+        </div>
+      </main>
+    `;
+    const u1Bubble = document.querySelector('#u1 .hatch-chat-groupable-bubble');
+    Object.defineProperty(u1Bubble, 'innerText', {
+      value: '送信中や配信が確認されていませんの件を相談したい',
+      configurable: true,
+    });
+    const metaNormal = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaNormal.delivery_status).toBe('ok');
+    expect(metaNormal.delivery_detail).toBeNull();
+
+    // 2. 吹き出し外フッターに「送信中」がある -> sending
+    document.querySelector('#u1 .msg-footer span').textContent = '送信中';
+    const metaSending = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaSending.delivery_status).toBe('sending');
+    expect(metaSending.delivery_detail).toBe('送信中');
+
+    // 3. フッターが「配信が確認されていません」に遷移 -> unconfirmed
+    document.querySelector('#u1 .msg-footer span').textContent = '配信が確認されていません';
+    const metaUnconfirmed = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaUnconfirmed.delivery_status).toBe('unconfirmed');
+    expect(metaUnconfirmed.delivery_detail).toContain('配信が確認されていません');
+
+    // 4. その後アシスタント返信が末尾に追加されたら ok に戻る
+    const asst = document.createElement('div');
+    asst.className = 'group/msg';
+    asst.innerHTML = `<span class="sr-only">アシスタントメッセージ:</span><div class="prose">返信が届きました！</div>`;
+    Object.defineProperty(asst.querySelector('.prose'), 'innerText', {
+      value: '返信が届きました！',
+      configurable: true,
+    });
+    document.querySelector('main').appendChild(asst);
+    const metaReplied = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaReplied.delivery_status).toBe('ok');
+  });
+
+  it('sendMessage (Issue #113): 長文入力後に sendBtn が遅れて有効化される場合でもポーリング待機してボタン送信し、非奪取イベントを送出する', async () => {
+    document.body.innerHTML = `
+      <main>
+        <textarea placeholder="メッセージを入力"></textarea>
+        <button aria-label="送信" disabled>送信</button>
+      </main>
+    `;
+    const ta = document.querySelector('textarea');
+    const btn = document.querySelector('button[aria-label="送信"]');
+
+    const firedEvents = [];
+    const onOnline = () => firedEvents.push('online');
+    const onFocus = () => firedEvents.push('focus');
+    const onVis = () => firedEvents.push('visibilitychange');
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+
+    let clicked = false;
+    // 長文入力時の React 遅延を模擬（220ms 後に sendBtn が有効化される）
+    ta.addEventListener('input', () => {
+      setTimeout(() => {
+        btn.disabled = false;
+      }, 220);
+    });
+    btn.addEventListener('click', () => {
+      clicked = true;
+      ta.value = '';
+    });
+
+    try {
+      const longText = 'テスト長文。'.repeat(200);
+      const res = await window.__MASCOT_BRIDGE__.sendMessage(longText, {
+        minWaitMs: 30,
+        sendBtnWaitMs: 1000,
+        pollStepMs: 30,
+      });
+      expect(res.success).toBe(true);
+      expect(res.verified).toBe(true);
+      expect(res.sendMethod).toBe('button');
+      expect(res.textLength).toBe(longText.length);
+      expect(clicked).toBe(true);
+      expect(firedEvents).toContain('online');
+      expect(firedEvents).toContain('focus');
+      expect(firedEvents).toContain('visibilitychange');
+    } finally {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    }
+  });
 });

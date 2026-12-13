@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 pub const STT_RECORDING_MUTEX_NAME: &str = "Local\\DesktopMascot_STT_Recording";
 pub const TTS_FALLBACK_MUTEX_NAME: &str = "Local\\DesktopMascot_TTS_Playback";
 pub const MONOLOGUE_BUBBLE_MUTEX_NAME: &str = "Local\\DesktopMascot_Monologue_Bubble";
+pub const UPDATE_CHECK_MUTEX_NAME: &str = "Local\\DesktopMascot_UpdateCheck";
 
 pub const STT_BLOCKED_MESSAGE: &str =
     "もう片方のマスコットが音声入力中です（終了後にもう一度お試しください）";
@@ -90,11 +91,17 @@ mod win_mutex {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, ReleaseMutex, WaitForSingleObject,
+        CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject,
     };
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, FlashWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
@@ -274,6 +281,127 @@ mod win_mutex {
             }
         }
     }
+
+    /// 指定名の Named Mutex が別プロセスにより保持中か非破壊で確認する（Mutex を新規生成しない）。
+    pub fn is_named_mutex_held_by_other(mutex_name: &str) -> bool {
+        let wide_name = to_wide_null(mutex_name);
+        unsafe {
+            let handle = OpenMutexW(SYNCHRONIZE, 0, wide_name.as_ptr());
+            if handle.is_null() {
+                return false;
+            }
+            let wait = WaitForSingleObject(handle, 0);
+            if wait == WAIT_TIMEOUT {
+                let _ = CloseHandle(handle);
+                return true;
+            }
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                let _ = ReleaseMutex(handle);
+            }
+            let _ = CloseHandle(handle);
+            false
+        }
+    }
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+    /// プロバイダ固有のスタートアップ自動起動レジストリ値（HKCU\...\Run）の現在のコマンド文字列を取得する。
+    pub fn registry_autostart_read_command(value_name: &str) -> Option<String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let val = to_wide_null(value_name);
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut value_type: u32 = 0;
+            let mut data_len: u32 = 0;
+            let status = RegQueryValueExW(
+                hkey,
+                val.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut data_len,
+            );
+            if status != ERROR_SUCCESS || data_len == 0 {
+                let _ = RegCloseKey(hkey);
+                return None;
+            }
+            let u16_len = (data_len as usize).div_ceil(2);
+            let mut buf = vec![0u16; u16_len];
+            let mut actual_len = data_len;
+            let status2 = RegQueryValueExW(
+                hkey,
+                val.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual_len,
+            );
+            let _ = RegCloseKey(hkey);
+            if status2 != ERROR_SUCCESS {
+                return None;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+
+    pub fn registry_autostart_is_enabled(value_name: &str) -> bool {
+        registry_autostart_read_command(value_name)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// プロバイダ固有のスタートアップ自動起動レジストリ値を安全に登録・削除する（他プロバイダのエントリは一切触らない）。
+    pub fn registry_autostart_set_enabled(
+        value_name: &str,
+        command_line: Option<&str>,
+    ) -> Result<(), String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let val = to_wide_null(value_name);
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            let open_status =
+                RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+            if open_status != ERROR_SUCCESS {
+                return Err(format!("RegOpenKeyExW failed: {}", open_status));
+            }
+            let res = match command_line {
+                Some(cmd) => {
+                    let wide_cmd = to_wide_null(cmd);
+                    let byte_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as u32;
+                    let status = RegSetValueExW(
+                        hkey,
+                        val.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide_cmd.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                    if status == ERROR_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(format!("RegSetValueExW failed: {}", status))
+                    }
+                }
+                None => {
+                    let status = RegDeleteValueW(hkey, val.as_ptr());
+                    // 既に存在しない場合 (ERROR_FILE_NOT_FOUND = 2) も削除成功扱い
+                    if status == ERROR_SUCCESS || status == 2 {
+                        Ok(())
+                    } else {
+                        Err(format!("RegDeleteValueW failed: {}", status))
+                    }
+                }
+            };
+            let _ = RegCloseKey(hkey);
+            res
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -297,6 +425,25 @@ mod win_mutex {
         _timeout_ms: u32,
     ) -> Option<ScopedMutexHandle> {
         Some(ScopedMutexHandle)
+    }
+
+    pub fn is_named_mutex_held_by_other(_mutex_name: &str) -> bool {
+        false
+    }
+
+    pub fn registry_autostart_read_command(_value_name: &str) -> Option<String> {
+        None
+    }
+
+    pub fn registry_autostart_is_enabled(_value_name: &str) -> bool {
+        false
+    }
+
+    pub fn registry_autostart_set_enabled(
+        _value_name: &str,
+        _command_line: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -383,6 +530,82 @@ pub fn try_claim_monologue_bubble_turn(
     evaluate_monologue_turn_file(&monologue_turn_file_path(), provider_key, now_ms, display_ms, cd)
 }
 
+/// 指定プロバイダのインスタンスが現在別プロセスとして稼働中か非破壊で確認する（更新チェック代表制等で使用）。
+pub fn is_provider_instance_running(provider_key: &str) -> bool {
+    let name = instance_mutex_name(provider_key);
+    win_mutex::is_named_mutex_held_by_other(&name)
+}
+
+/// 2プロセス間での更新チェック同時実行を防ぐ排他ガード。
+pub struct UpdateCheckLockGuard(#[allow(dead_code)] win_mutex::ScopedMutexHandle);
+
+pub fn try_lock_update_check() -> Option<UpdateCheckLockGuard> {
+    win_mutex::try_lock_scoped_named_mutex(UPDATE_CHECK_MUTEX_NAME, 0).map(UpdateCheckLockGuard)
+}
+
+/// 同一実行ファイルを相手側プロバイダ（`--provider=<other>`）で起動する（トレイ相互起動導線）。
+pub fn spawn_other_provider_process(other_provider_key: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe error: {}", e))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(format!("--provider={}", other_provider_key));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("他プロバイダ起動に失敗しました: {}", e))
+}
+
+/// プロバイダ別スタートアップ登録のコマンドライン文字列を生成する（純粋関数・テスト可能）。
+pub fn format_provider_autostart_command(exe_path: &Path, provider_key: &str) -> String {
+    format!(
+        "\"{}\" --provider={} --autostart",
+        exe_path.display(),
+        provider_key
+    )
+}
+
+pub fn provider_autostart_registry_name(provider_key: &str) -> &'static str {
+    match provider_key {
+        "gemini" => "Desktop Mascot for Gemini",
+        _ => "Desktop Mascot for Muse",
+    }
+}
+
+pub fn provider_autostart_is_enabled(provider_key: &str) -> bool {
+    win_mutex::registry_autostart_is_enabled(provider_autostart_registry_name(provider_key))
+}
+
+/// 登録済みコマンドラインの exe パスが移動・再インストールで変化していた場合に現在 exe へ自動追随する。
+pub fn provider_autostart_sync_exe_path_if_enabled(provider_key: &str) -> Result<bool, String> {
+    let value_name = provider_autostart_registry_name(provider_key);
+    let Some(existing_cmd) = win_mutex::registry_autostart_read_command(value_name) else {
+        return Ok(false);
+    };
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe error: {}", e))?;
+    let desired_cmd = format_provider_autostart_command(&exe, provider_key);
+    if existing_cmd.trim() != desired_cmd {
+        win_mutex::registry_autostart_set_enabled(value_name, Some(&desired_cmd))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn provider_autostart_set_enabled(provider_key: &str, enabled: bool) -> Result<(), String> {
+    let value_name = provider_autostart_registry_name(provider_key);
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe error: {}", e))?;
+        let cmd = format_provider_autostart_command(&exe, provider_key);
+        win_mutex::registry_autostart_set_enabled(value_name, Some(&cmd))
+    } else {
+        win_mutex::registry_autostart_set_enabled(value_name, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +690,21 @@ mod tests {
     fn test_instance_mutex_name_format() {
         assert_eq!(instance_mutex_name("muse"), "Local\\DesktopMascot_Instance_muse");
         assert_eq!(instance_mutex_name("gemini"), "Local\\DesktopMascot_Instance_gemini");
+        assert_eq!(provider_autostart_registry_name("muse"), "Desktop Mascot for Muse");
+        assert_eq!(provider_autostart_registry_name("gemini"), "Desktop Mascot for Gemini");
+        let cmd = format_provider_autostart_command(Path::new("C:\\App\\mascot.exe"), "gemini");
+        assert_eq!(cmd, "\"C:\\App\\mascot.exe\" --provider=gemini --autostart");
+    }
+
+    #[test]
+    fn test_is_named_mutex_held_by_other_non_destructive() {
+        let name = format!("Local\\DesktopMascot_Probe_{}", Uuid::new_v4());
+        // 未生成時は false かつ新規生成しない
+        assert!(!win_mutex::is_named_mutex_held_by_other(&name));
+
+        let guard = win_mutex::try_lock_named_mutex(&name, 0).expect("lock should succeed");
+        assert!(win_mutex::is_named_mutex_held_by_other(&name));
+        drop(guard);
+        assert!(!win_mutex::is_named_mutex_held_by_other(&name));
     }
 }

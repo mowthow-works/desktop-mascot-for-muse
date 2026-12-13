@@ -231,6 +231,19 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               }
               return true;
             }
+            if (cmd === 'get_avatar_dir_info') {
+              return (
+                window.__MOCK_AVATAR_DIR_INFO__ || {
+                  provider_key: 'muse',
+                  provider_display_name: 'Muse',
+                  avatars_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars',
+                  plugin_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\plugin',
+                  lipsync_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\lipsync',
+                  legacy_fallback_dir: null,
+                  legacy_fallback_has_videos: false,
+                }
+              );
+            }
             if (cmd === 'sync_mascot_bubble_direction') return true;
             return true;
           },
@@ -696,6 +709,47 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await expect(page.locator('#status-message')).toContainText('eye_close.png');
   });
 
+  test('Issue #99: STEP 2 の専用プロンプトコピーで全 5 パーツ分の Nanobanana 3 対応プロンプトがクリップボードへ出力されること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__COPIED_PROMPTS__ = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text) => {
+            window.__COPIED_PROMPTS__.push(text);
+          },
+        },
+      });
+    });
+
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+    await expect(page.locator('#lipsync-part-cutout-card')).toContainText('Nanobanana 3');
+
+    const expectations = [
+      ['mouth_small.png', '小さく開けた形（い）', '口元以外は一切変更しないでください'],
+      ['mouth_mid.png', '中くらいに開けた形（え・お）', '口元以外は一切変更しないでください'],
+      ['mouth_open.png', '大きく開けた形（あ）', '口元以外は一切変更しないでください'],
+      ['eye_half.png', '自然な半開き（まばたきの途中）', '目元以外は一切変更しないでください'],
+      ['eye_close.png', '自然なまばたきの穏やかな閉じ目', '目元以外は一切変更しないでください'],
+    ];
+
+    for (const [target, partCue, regionCue] of expectations) {
+      await page.locator('#lipsync-part-target').selectOption(target);
+      await page.locator('#btn-copy-part-prompt').click();
+      await expect(page.locator('#status-message')).toContainText(target);
+      const copied = await page.evaluate(() => window.__COPIED_PROMPTS__[window.__COPIED_PROMPTS__.length - 1]);
+      expect(copied).toContain(partCue);
+      expect(copied).toContain(regionCue);
+      expect(copied).toContain('ピクセル単位で元画像と完全一致させてください');
+      expect(copied).toContain('編集後の画像を1枚だけ出力してください');
+    }
+
+    const totalCopied = await page.evaluate(() => window.__COPIED_PROMPTS__.length);
+    expect(totalCopied).toBe(5);
+  });
+
   test('Issue #86: 設定画面で MCP サーバー連携を有効化・ポート変更・保存・トークン再生成・スニペットコピーができること', async ({ page }) => {
     await page.setViewportSize({ width: 640, height: 820 });
     await page.goto('/settings.html');
@@ -1146,5 +1200,350 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     // 4. 設定画面でもトグルと一致すること
     await page.goto('/settings.html');
     await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
+  });
+
+  test('Stage 3 (Issue #97): Gemini capability 時の設定画面出し分け（手動アバター名・専用 Gem URL・MCP 18766・ライブつぶやき非表示）と保存が機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__TAURI_INVOKED__ = [];
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_provider_info') {
+              return {
+                id: 'gemini',
+                key: 'gemini',
+                display_name: 'Gemini',
+                settings_window_title: 'Desktop Mascot for Gemini - 設定',
+                default_avatar_name: 'Gemini',
+                default_session_url: 'https://gemini.google.com/app',
+                default_hotkey: 'Ctrl+Shift+G',
+                default_mcp_port: 18766,
+                mcp_server_name: 'desktop-mascot-for-gemini',
+                mcp_tool_prefix: 'gemini',
+                capabilities: {
+                  supports_usage_limit: false,
+                  supports_model_name_badge: true,
+                  syncs_avatar_name_from_session: false,
+                  supports_remote_avatar_video: false,
+                  supports_custom_session_url: true,
+                  supports_live_quotes: false,
+                },
+              };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return {
+                setting: {
+                  idle_threshold_sec: 180,
+                  action_interval_sec: 180,
+                  tts: { enabled: true, endpoint_url: 'http://127.0.0.1:8080/tts', volume: 80, timeout_sec: 30, voice: 'none', caption: '', speaker: 3, coordination_enabled: true },
+                },
+                quotes: { touch_reactions: ['はーい'], default_idle_quotes: ['待機中'], videos: {} },
+              };
+            }
+            if (cmd === 'get_gadget_config') {
+              return { mascot_scale: 'standard', update_notify_enabled: true, avatar_name: 'Gemini', default_session_url: '' };
+            }
+            if (cmd === 'get_mcp_status' || cmd === 'update_mcp_config') {
+              return { enabled: true, running: true, port: args?.port || 18766, endpoint_url: `http://127.0.0.1:${args?.port || 18766}/mcp`, auth_token: 'tok-gem', last_error: null };
+            }
+            if (cmd === 'get_challenge_status') return { blocked: false, kind: 'none', reason: '' };
+            if (cmd === 'check_tts_bridge_health') return { online: true, engine: 'irodori', ready: true, detail: 'OK' };
+            if (cmd === 'check_stt_bridge_health') return { online: false, detail: 'offline' };
+            if (cmd === 'get_lipsync_status' || cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+            if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [] };
+            return true;
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+    });
+
+    await page.goto('/settings.html');
+    await expect(page.locator('#settings-header-title')).toHaveText('Desktop Mascot for Gemini 設定');
+    // Muse 読取専用アバターカードは非表示、Gemini 手動入力カード＆専用 Gem URL カードが表示
+    await expect(page.locator('#input-avatar-name')).toBeHidden();
+    await expect(page.locator('#input-avatar-name-manual')).toBeVisible();
+    await expect(page.locator('#input-default-session-url')).toBeVisible();
+    // MCP スニペットが gemini-mascot / 18766 であること
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/"gemini-mascot"/);
+    await expect(page.locator('#mcp-config-snippet')).toHaveValue(/18766/);
+    // Issue #102: 設定画面の TTS ヒント・MCP 説明文が Gemini 向けに動的化されていること
+    await expect(page.locator('#tts-reading-hint')).toContainText('Gemini返信');
+    await expect(page.locator('#tts-reading-hint')).not.toContainText('Muse返信');
+    await expect(page.locator('#mcp-card-desc')).toContainText('ログイン済み Gemini チャット');
+    await expect(page.locator('#mcp-card-desc')).not.toContainText('Muse チャット');
+    // タブ2 のライブつぶやきカードが非表示であること
+    await page.locator('.tab-btn[data-tab="tab-quotes"]').click();
+    await expect(page.locator('#live-quotes-enabled')).toBeHidden();
+
+    // タブ1へ戻って手動アバター名と専用 Gem URL を保存
+    await page.locator('.tab-btn[data-tab="tab-timers"]').click();
+    await page.locator('#input-avatar-name-manual').fill('ジェミニ秘書');
+    await page.locator('#input-default-session-url').fill('https://gemini.google.com/gem/my-gem-1');
+    await page.locator('#btn-save').click();
+
+    const invoked = await page.evaluate(() => window.__TAURI_INVOKED__);
+    expect(invoked.find((c) => c.cmd === 'set_avatar_name' && c.args?.name === 'ジェミニ秘書')).toBeTruthy();
+    expect(invoked.find((c) => c.cmd === 'set_default_session_url' && c.args?.url === 'https://gemini.google.com/gem/my-gem-1')).toBeTruthy();
+    const savePlugin = invoked.find((c) => c.cmd === 'save_plugin_configs');
+    expect(savePlugin.args.setting.tts.voice).toBe('none');
+    expect(savePlugin.args.setting.tts.caption).toBe('');
+    expect(savePlugin.args.setting.tts.speaker).toBe(3);
+  });
+
+  test('Issue #98, #102: Gemini マスコット画面で平常時灰色枠・生成中黄枠・未ログイン赤枠と Gemini 向けおまかせショートカット／プレースホルダーが表示されること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__GEMINI_E2E_STATE__ = { state: 'idle', statusText: '待機中', session_state: 'ready', model_name: 'Pro' };
+      window.__TAURI_LISTENERS__ = {};
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === 'get_provider_info') {
+              return {
+                id: 'gemini',
+                key: 'gemini',
+                display_name: 'Gemini',
+                window_title: 'Desktop Mascot for Gemini',
+                default_avatar_name: 'ハッピー',
+                default_hotkey: 'Ctrl+Shift+G',
+                default_mcp_port: 18766,
+                capabilities: {
+                  supports_usage_limit: false,
+                  supports_model_name_badge: true,
+                  syncs_avatar_name_from_session: false,
+                  supports_remote_avatar_video: false,
+                  supports_custom_session_url: true,
+                  supports_live_quotes: false,
+                },
+              };
+            }
+            if (cmd === 'get_gadget_config') {
+              return { size_mode: 'mascot', mascot_scale: 'standard', avatar_name: 'ハッピー', message_limit: 5 };
+            }
+            if (cmd === 'get_challenge_status') {
+              return { blocked: false, origin: '', kind: 'none', reason: '' };
+            }
+            if (cmd === 'get_avatar_state') {
+              return window.__GEMINI_E2E_STATE__;
+            }
+            if (cmd === 'get_usage_limit') {
+              return { plan_name: 'Pro', model_name: 'Pro', session_state: window.__GEMINI_E2E_STATE__.session_state, used_percent: null, remaining_percent: null, reset_text: '' };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return { setting: { sound_enabled: false, stt: { enabled: false } }, quotes: { touch_reactions: ['はーい'] } };
+            }
+            if (cmd === 'get_avatar_video_pack') return { idle: '', plugins: [], setting: {}, quotes: {} };
+            if (cmd === 'get_lipsync_pack') return { ready_mode: 'incomplete' };
+            if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: 'こんにちは！' }];
+            if (cmd === 'check_bridge_health') return { r1_avatar: { ok: false }, r2_messages: { ok: true }, r3_input: { ok: true }, r5_limit: { ok: true } };
+            return {};
+          },
+        },
+        event: {
+          listen: async (name, cb) => {
+            window.__TAURI_LISTENERS__[name] = cb;
+            return () => {};
+          },
+        },
+      };
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    // 1. Issue #98: 平常時は灰色枠 (limit-neutral) かつ緑枠 (limit-safe) ではないこと
+    const avatar = page.locator('#avatar-container');
+    await expect(avatar).toHaveClass(/limit-neutral/);
+    await expect(avatar).not.toHaveClass(/limit-safe/);
+    await expect(page.locator('#avatar-limit-badge')).toHaveText('Pro');
+    await expect(page.locator('#avatar-limit-badge')).toHaveClass(/limit-neutral/);
+
+    // 2. Issue #102: クイック入力バーを展開し、Gemini 向けショートカット4件・注記・プレースホルダーを確認
+    await avatar.click({ button: 'right' });
+    await expect(page.locator('#mascot-input-bar')).toBeVisible();
+    await expect(page.locator('#mascot-input-field')).toHaveAttribute('placeholder', /Gemini に質問/);
+    await expect(page.locator('#mascot-shortcut-note')).toContainText('手動送信');
+    await expect(page.locator('#mascot-shortcut-note')).not.toContainText('1ターン消費');
+
+    const chips = page.locator('#mascot-shortcut-chips .mascot-shortcut-chip');
+    await expect(chips).toHaveCount(4);
+    await expect(chips.nth(0)).toHaveText('ここまでの前提を整理して');
+    await expect(chips.nth(2)).toHaveText('便利な使い方を教えて');
+    await expect(chips.nth(3)).toHaveText('この会話をまとめて');
+
+    await chips.nth(2).click();
+    await expect(page.locator('#mascot-input-field')).toHaveValue(/Gemini の便利な使い方/);
+    await expect(page.locator('#mascot-input-field')).not.toHaveValue(/Muse/);
+  });
+
+  test('Issue #94: マスコット状態の吹き出しヘッダーと入力バー上部にチャット名が表示され、長文名でもレイアウト崩れ・アバター位置ブレなく省略表示されること', async ({ page }) => {
+    const longChatTitle =
+      '撮影用 デモ の サイドチャット（非常に長いスレッドタイトルが設定された場合の省略表示レイアウト検証テストケース）';
+    const nextChatTitle = 'デザインレビュー用 サイドチャット';
+
+    await page.addInitScript((initialTitle) => {
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: 'リンク済み',
+        chat_title: initialTitle,
+      };
+    }, longChatTitle);
+
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    const avatarBoxBefore = await page.locator('#avatar-container').boundingBox();
+    expect(avatarBoxBefore).not.toBeNull();
+
+    // 1. 新着メッセージ配信 -> 吹き出しヘッダーに長いチャット名が省略表示され、ヘッダー崩れ・アバターブレがないこと
+    await page.evaluate(async () => {
+      await syncAvatarStateWithMuse();
+      await loadChatMessages();
+      window.__MOCK_MESSAGES__ = [
+        { role: 'assistant', text: 'こんにちは！何かお手伝いしましょうか？' },
+        { role: 'assistant', text: '長いチャット名の吹き出しテストです。' },
+      ];
+      await loadChatMessages();
+    });
+
+    const bubble = page.locator('#mascot-bubble');
+    const bubbleChatName = page.locator('#mascot-bubble-chat-name');
+    await expect(bubble).toBeVisible();
+    await expect(bubbleChatName).toBeVisible();
+    await expect(bubbleChatName).toHaveText(longChatTitle);
+    await expect(bubbleChatName).toHaveAttribute('title', longChatTitle);
+    await expect(bubble.locator('.mascot-bubble-title')).toHaveText('Muse');
+
+    const bubbleMetrics = await page.evaluate(() => {
+      const bRect = document.getElementById('mascot-bubble').getBoundingClientRect();
+      const cEl = document.getElementById('mascot-bubble-chat-name');
+      const cRect = cEl.getBoundingClientRect();
+      const closeRect = document.getElementById('btn-bubble-close').getBoundingClientRect();
+      const style = window.getComputedStyle(cEl);
+      return {
+        scrollWidth: cEl.scrollWidth,
+        clientWidth: cEl.clientWidth,
+        height: cRect.height,
+        rightOverflow: cRect.right - bRect.right,
+        closeRightOverflow: closeRect.right - bRect.right,
+        textOverflow: style.textOverflow,
+        whiteSpace: style.whiteSpace,
+      };
+    });
+    expect(bubbleMetrics.textOverflow).toBe('ellipsis');
+    expect(bubbleMetrics.whiteSpace).toBe('nowrap');
+    expect(bubbleMetrics.scrollWidth).toBeGreaterThan(bubbleMetrics.clientWidth);
+    expect(bubbleMetrics.height).toBeLessThanOrEqual(24);
+    expect(bubbleMetrics.rightOverflow).toBeLessThanOrEqual(1);
+    expect(bubbleMetrics.closeRightOverflow).toBeLessThanOrEqual(1);
+
+    const avatarBoxWithBubble = await page.locator('#avatar-container').boundingBox();
+    expect(Math.round(avatarBoxWithBubble.x)).toBe(Math.round(avatarBoxBefore.x));
+    expect(Math.round(avatarBoxWithBubble.y)).toBe(Math.round(avatarBoxBefore.y));
+
+    // 2. 吹き出し表示中にチャットが切り替わっても、開いている吹き出しのスナップショットは変わらないこと
+    await page.evaluate(async (switchedTitle) => {
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: 'リンク済み',
+        chat_title: switchedTitle,
+      };
+      await syncAvatarStateWithMuse();
+    }, nextChatTitle);
+    await expect(bubbleChatName).toHaveText(longChatTitle);
+
+    // 3. クイック入力バーを展開すると切り替え後のチャット名が表示され、さらに切り替えるとライブ追随すること
+    await page.locator('#avatar-container').click({ button: 'right' });
+    const inputBar = page.locator('#mascot-input-bar');
+    const inputChatHeader = page.locator('#mascot-input-chat-header');
+    const inputChatName = page.locator('#mascot-input-chat-name');
+    await expect(inputBar).toBeVisible();
+    await expect(inputChatHeader).toBeVisible();
+    await expect(inputChatName).toHaveText(nextChatTitle);
+
+    // scale-small でも長文タイトルが入力バーからはみ出さず1行省略されること
+    await page.evaluate(async (title) => {
+      window.__TAURI_LISTENERS__['mascot-scale-changed']({ payload: 'small' });
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: 'リンク済み',
+        chat_title: title,
+      };
+      await syncAvatarStateWithMuse();
+    }, longChatTitle);
+
+    await expect(inputChatName).toHaveText(longChatTitle);
+    const inputMetrics = await page.evaluate(() => {
+      const barRect = document.getElementById('mascot-input-bar').getBoundingClientRect();
+      const labelEl = document.getElementById('mascot-input-chat-name');
+      const labelRect = labelEl.getBoundingClientRect();
+      return {
+        scrollWidth: labelEl.scrollWidth,
+        clientWidth: labelEl.clientWidth,
+        height: labelRect.height,
+        rightOverflow: labelRect.right - barRect.right,
+      };
+    });
+    expect(inputMetrics.scrollWidth).toBeGreaterThan(inputMetrics.clientWidth);
+    expect(inputMetrics.height).toBeLessThanOrEqual(24);
+    expect(inputMetrics.rightOverflow).toBeLessThanOrEqual(1);
+  });
+
+  test('Issue #115: 設定画面のフォルダ・データタブにプロファイル別パスとMuse旧フォルダ注記が表示されること', async ({ page }) => {
+    // 1. Gemini プロファイル（旧フォルダ参照なし）
+    await page.addInitScript(() => {
+      window.__MOCK_AVATAR_DIR_INFO__ = {
+        provider_key: 'gemini',
+        provider_display_name: 'Gemini',
+        avatars_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars',
+        plugin_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars\\plugin',
+        lipsync_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars\\lipsync',
+        legacy_fallback_dir: null,
+        legacy_fallback_has_videos: false,
+      };
+    });
+    await page.setViewportSize({ width: 640, height: 820 });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+
+    await expect(page.locator('#avatar-folders-profile-badge')).toHaveText('Gemini プロファイル');
+    await expect(page.locator('#avatars-dir-path')).toHaveText(
+      'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars'
+    );
+    await expect(page.locator('#plugin-dir-path')).toHaveText(
+      'C:\\Users\\test\\AppData\\Local\\works.mowthow.gemini.gadgets\\avatars\\plugin'
+    );
+    await expect(page.locator('#legacy-fallback-dir-notice')).toBeHidden();
+
+    // フォルダを開くボタンが open_avatar_dir を呼ぶこと
+    await page.locator('#btn-open-avatars-dir').click();
+    await page.locator('#btn-open-plugin-dir').click();
+    const openCalls = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'open_avatar_dir').map((c) => c.args?.target)
+    );
+    expect(openCalls).toEqual(['avatars', 'plugin']);
+
+    // 2. Muse プロファイル（旧共通フォルダに動画あり → 互換注記が表示されること）
+    await page.addInitScript(() => {
+      window.__MOCK_AVATAR_DIR_INFO__ = {
+        provider_key: 'muse',
+        provider_display_name: 'Muse',
+        avatars_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars',
+        plugin_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\plugin',
+        lipsync_dir: 'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars\\lipsync',
+        legacy_fallback_dir: 'E:\\Apps\\DesktopMascot\\avatars',
+        legacy_fallback_has_videos: true,
+      };
+    });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+
+    await expect(page.locator('#avatar-folders-profile-badge')).toHaveText('Muse プロファイル');
+    await expect(page.locator('#avatars-dir-path')).toHaveText(
+      'C:\\Users\\test\\AppData\\Local\\works.mowthow.muse.gadgets\\avatars'
+    );
+    await expect(page.locator('#legacy-fallback-dir-notice')).toBeVisible();
+    await expect(page.locator('#legacy-fallback-dir-path')).toHaveText('E:\\Apps\\DesktopMascot\\avatars');
   });
 });
