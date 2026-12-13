@@ -174,16 +174,32 @@ impl SpeechCoordinator {
             )
         };
 
-        let (pref_device, cur_model) = self
+        let (pref_device, cur_model, worker_ready) = self
             .state
             .lock()
-            .map(|st| (st.preferred_device.clone(), st.model.clone()))
-            .unwrap_or_else(|_| (None, DEFAULT_SPEECH_MODEL.to_string()));
+            .map(|st| {
+                (
+                    st.preferred_device.clone(),
+                    st.model.clone(),
+                    st.worker_state == "ready",
+                )
+            })
+            .unwrap_or_else(|_| (None, DEFAULT_SPEECH_MODEL.to_string(), false));
         let selected_dev = select_best_speech_device(&devices, pref_device.as_deref());
         let (vram_free_mib, vram_total_mib) = query_live_gpu_vram_mib(selected_dev.as_ref());
         let bridge_running = is_local_tts_bridge_running();
-        let vram_warning =
-            evaluate_speech_vram_warning(&cur_model, vram_free_mib, vram_total_mib, bridge_running);
+        let loaded_model = if worker_ready {
+            Some(cur_model.as_str())
+        } else {
+            None
+        };
+        let vram_warning = evaluate_speech_vram_warning(
+            &cur_model,
+            vram_free_mib,
+            vram_total_mib,
+            bridge_running,
+            loaded_model,
+        );
 
         if let Ok(mut st) = self.state.lock() {
             let selected = selected_dev.map(|d| d.name);

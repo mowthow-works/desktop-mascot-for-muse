@@ -1038,7 +1038,10 @@ function renderSpeechCppEnvironment(env, { silent = false } = {}) {
     }
   }
 
-  const effectiveVramWarning = env?.vram_warning || env?.host_status?.vram_warning || null;
+  const effectiveVramWarning =
+    env && Object.prototype.hasOwnProperty.call(env, 'vram_warning')
+      ? env.vram_warning || null
+      : env?.host_status?.vram_warning || null;
   if (speechCppVramWarning && speechCppVramWarningText) {
     if (effectiveVramWarning && !env?.vulkan_warning) {
       speechCppVramWarningText.textContent = `⚠️ ${effectiveVramWarning}`;
@@ -1077,9 +1080,11 @@ function renderSpeechCppEnvironment(env, { silent = false } = {}) {
       : (vulkanOk ? '推奨 GPU: 導入後に自動検出' : '推奨 GPU: 未検出');
     const vramFree = typeof env?.vram_free_mib === 'number' ? env.vram_free_mib : env?.host_status?.vram_free_mib;
     const vramTotal = typeof env?.vram_total_mib === 'number' ? env.vram_total_mib : env?.host_status?.vram_total_mib;
+    const workerLoaded = env?.host_status?.worker_state === 'ready';
+    const vramSuffix = workerLoaded ? '（共有ホスト確保済み）' : '';
     const vramText =
       typeof vramFree === 'number' && typeof vramTotal === 'number' && vramTotal > 0
-        ? ` ／ 空き VRAM: ${vramFree} / ${vramTotal} MiB`
+        ? ` ／ 空き VRAM: ${vramFree} / ${vramTotal} MiB${vramSuffix}`
         : '';
     speechCppEnvSummary.textContent = `${binText} ／ ${modelText} ／ ${devText}${vramText}`;
   }

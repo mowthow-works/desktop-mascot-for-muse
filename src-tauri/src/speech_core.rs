@@ -54,6 +54,14 @@ pub const WORKER_SYNTH_IDLE_TIMEOUT_SEC: u64 = 45;
 pub const WORKER_CANCEL_GRACE_MS: u64 = 3000;
 pub const VRAM_REQUIRED_MIB_Q8_0: u64 = 2200;
 pub const VRAM_REQUIRED_MIB_F16: u64 = 3800;
+/// 共有ワーカー（speech.exe）がすでに VRAM へモデルをロード済み（worker_state == "ready"）のときの
+/// 残余ヘッドルーム逼迫判定閾値（MiB）。
+/// GTX 1650 (4096 MiB) 実機では q8_0 ロード後の通常空き VRAM は約 1732 MiB あり、
+/// 300 MiB 未満は他 GPU アプリによる顕著な圧迫・Shared RAM スピル直前の危険域とみなす。
+pub const VRAM_LOADED_HEADROOM_MIN_MIB: u64 = 300;
+/// ロード済みモデルの概算 VRAM 占有量（MiB）。上位モデル切替時の追加必要分算出に使用。
+pub const VRAM_LOADED_FOOTPRINT_MIB_Q8_0: u64 = 1900;
+pub const VRAM_LOADED_FOOTPRINT_MIB_F16: u64 = 3500;
 
 // ==========================================
 // モデル検証（Q4_K 禁止・許可モデル固定）
@@ -1566,14 +1574,67 @@ pub fn is_local_tts_bridge_running() -> bool {
         && (resp.contains("localttsbridge") || resp.contains("irodori") || resp.contains("voicevox"))
 }
 
-/// GPU 空き VRAM および LocalTTSBridge 同時起動状況から警告文を評価する。
+/// ロード済みモデルの概算 VRAM 占有量（MiB）を返す。
+pub fn loaded_vram_footprint_mib_for_model(model: &str) -> u64 {
+    if model.eq_ignore_ascii_case(SPEECH_MODEL_F16) {
+        VRAM_LOADED_FOOTPRINT_MIB_F16
+    } else {
+        VRAM_LOADED_FOOTPRINT_MIB_Q8_0
+    }
+}
+
+/// GPU 空き VRAM・LocalTTSBridge 同時起動状況・共有ワーカーのモデルロード状態から警告文を評価する。
+///
+/// - `loaded_model == None`（ワーカー未ロード時）：起動前基準（q8_0: 2200 / f16: 3800 MiB）で判定
+/// - `loaded_model == Some(active)` かつ同一モデル：自プロセス占有分に対する誤警告を抑止し、
+///   残余ヘッドルーム逼迫（`VRAM_LOADED_HEADROOM_MIN_MIB` 未満）およびブリッジ競合のみ警告
+/// - `loaded_model == Some(active)` かつ別モデル選択中：上位モデル切替時の追加必要分を評価
 pub fn evaluate_speech_vram_warning(
     model: &str,
     vram_free_mib: Option<u64>,
     vram_total_mib: Option<u64>,
     local_tts_bridge_running: bool,
+    loaded_model: Option<&str>,
 ) -> Option<String> {
     let required_mib = required_vram_mib_for_model(model);
+    let low_vram_gpu = vram_total_mib.map(|t| t <= 6144).unwrap_or(true);
+
+    if let Some(active_model) = loaded_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(free_mib) = vram_free_mib {
+            // 上位モデルへ切替選択中（例: q8_0 稼働中に f16 を選択）は追加必要分を評価
+            if !active_model.eq_ignore_ascii_case(model) {
+                let additional_required =
+                    required_mib.saturating_sub(loaded_vram_footprint_mib_for_model(active_model));
+                if additional_required > 0 && free_mib < additional_required {
+                    return Some(format!(
+                        "{} へ切り替えると GPU の空き VRAM が不足する可能性があります（現在空き {} MiB / 切替時の追加必要目安 {} MiB 以上）。現在のモデル（{}）のまま使用するか、他の GPU アプリを終了してください。",
+                        model, free_mib, additional_required, active_model
+                    ));
+                }
+            }
+            // ロード済み状態での残余ヘッドルーム逼迫チェック
+            if free_mib < VRAM_LOADED_HEADROOM_MIN_MIB {
+                if local_tts_bridge_running {
+                    return Some(format!(
+                        "共有ホスト稼働中ですが、残り空き VRAM が逼迫しています（空き {} MiB / 推奨残余 {} MiB 以上）。LocalTTSBridge が同時起動しているため VRAM が競合し、音声合成が大幅に低速化する可能性があります。",
+                        free_mib, VRAM_LOADED_HEADROOM_MIN_MIB
+                    ));
+                }
+                return Some(format!(
+                    "共有ホスト稼働中ですが、残り空き VRAM が逼迫しています（空き {} MiB / 推奨残余 {} MiB 以上）。他の GPU アプリ（ゲーム・動画編集・ローカル AI 等）と競合し、音声合成が遅くなる可能性があります。",
+                    free_mib, VRAM_LOADED_HEADROOM_MIN_MIB
+                ));
+            }
+        }
+        if local_tts_bridge_running && low_vram_gpu {
+            return Some(
+                "LocalTTSBridge が同時起動中です。VRAM 6GB 以下の GPU では内蔵 speech.cpp と VRAM が競合して音声合成が大幅に遅くなる恐れがあるため、併用しない場合は LocalTTSBridge を終了することをおすすめします。"
+                    .to_string(),
+            );
+        }
+        return None;
+    }
+
     if let Some(free_mib) = vram_free_mib {
         if free_mib < required_mib {
             if local_tts_bridge_running {
@@ -1588,14 +1649,11 @@ pub fn evaluate_speech_vram_warning(
             ));
         }
     }
-    if local_tts_bridge_running {
-        let low_vram_gpu = vram_total_mib.map(|t| t <= 6144).unwrap_or(true);
-        if low_vram_gpu {
-            return Some(
-                "LocalTTSBridge が同時起動中です。VRAM 6GB 以下の GPU では内蔵 speech.cpp と VRAM が競合して音声合成が大幅に遅くなる恐れがあるため、併用しない場合は LocalTTSBridge を終了することをおすすめします。"
-                    .to_string(),
-            );
-        }
+    if local_tts_bridge_running && low_vram_gpu {
+        return Some(
+            "LocalTTSBridge が同時起動中です。VRAM 6GB 以下の GPU では内蔵 speech.cpp と VRAM が競合して音声合成が大幅に遅くなる恐れがあるため、併用しない場合は LocalTTSBridge を終了することをおすすめします。"
+                .to_string(),
+        );
     }
     None
 }
@@ -2809,27 +2867,74 @@ irodori-tts-v5-mf:q4_k                            q4_k    1.11 GB  yes      synt
         let multi = "512, 2048\n3400, 8192\n";
         assert_eq!(parse_nvidia_smi_vram_csv(multi), Some((3400, 8192)));
 
-        // 1. 空き VRAM 不足＋LocalTTSBridge 稼働中
-        let w1 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(1620), Some(4096), true).unwrap();
+        // 1. 未ロード時：空き VRAM 不足＋LocalTTSBridge 稼働中
+        let w1 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(1620), Some(4096), true, None).unwrap();
         assert!(w1.contains("1620 MiB"));
         assert!(w1.contains("LocalTTSBridge"));
 
-        // 2. 空き VRAM 不足＋他アプリ競合（ブリッジ停止中）
-        let w2 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(1500), Some(4096), false).unwrap();
+        // 2. 未ロード時：空き VRAM 不足＋他アプリ競合（ブリッジ停止中）
+        let w2 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(1500), Some(4096), false, None).unwrap();
         assert!(w2.contains("1500 MiB"));
         assert!(w2.contains("他の GPU アプリ"));
         assert!(!w2.contains("LocalTTSBridge"));
 
-        // 3. 空き VRAM 十分＋6GB 以下 GPU＋LocalTTSBridge 稼働中
-        let w3 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(3200), Some(4096), true).unwrap();
+        // 3. 未ロード時：空き VRAM 十分＋6GB 以下 GPU＋LocalTTSBridge 稼働中
+        let w3 = evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(3200), Some(4096), true, None).unwrap();
         assert!(w3.contains("LocalTTSBridge"));
 
-        // 4. 空き VRAM 十分＋競合なし → q8_0 は警告なし、f16 (推奨 3800 MiB) は警告あり
+        // 4. 未ロード時：空き VRAM 十分＋競合なし → q8_0 は警告なし、f16 (推奨 3800 MiB) は警告あり
         assert_eq!(
-            evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(3500), Some(4096), false),
+            evaluate_speech_vram_warning(SPEECH_MODEL_Q8_0, Some(3500), Some(4096), false, None),
             None
         );
-        let w_f16 = evaluate_speech_vram_warning(SPEECH_MODEL_F16, Some(3500), Some(4096), false).unwrap();
+        let w_f16 = evaluate_speech_vram_warning(SPEECH_MODEL_F16, Some(3500), Some(4096), false, None).unwrap();
         assert!(w_f16.contains("3800 MiB"));
+
+        // 5. Issue #127: 共有ワーカーロード済み（q8_0）・同一モデル選択中・残り 1732 MiB → 誤警告なし
+        assert_eq!(
+            evaluate_speech_vram_warning(
+                SPEECH_MODEL_Q8_0,
+                Some(1732),
+                Some(4096),
+                false,
+                Some(SPEECH_MODEL_Q8_0)
+            ),
+            None
+        );
+
+        // 6. Issue #127: 共有ワーカーロード済み（q8_0）・残り 220 MiB（300 MiB 未満逼迫）→ 警告あり
+        let w_tight = evaluate_speech_vram_warning(
+            SPEECH_MODEL_Q8_0,
+            Some(220),
+            Some(4096),
+            false,
+            Some(SPEECH_MODEL_Q8_0),
+        )
+        .unwrap();
+        assert!(w_tight.contains("共有ホスト稼働中"));
+        assert!(w_tight.contains("220 MiB"));
+
+        // 7. Issue #127: 共有ワーカーロード済み（q8_0）・上位モデル f16 選択中・残り 1732 MiB（追加 1900 MiB 不足）→ 切替警告
+        let w_upgrade = evaluate_speech_vram_warning(
+            SPEECH_MODEL_F16,
+            Some(1732),
+            Some(4096),
+            false,
+            Some(SPEECH_MODEL_Q8_0),
+        )
+        .unwrap();
+        assert!(w_upgrade.contains("f16"));
+        assert!(w_upgrade.contains("1900 MiB"));
+
+        // 8. Issue #127: 共有ワーカーロード済みでも LocalTTSBridge 同時起動（<=6GB GPU）は警告維持
+        let w_bridge_loaded = evaluate_speech_vram_warning(
+            SPEECH_MODEL_Q8_0,
+            Some(1732),
+            Some(4096),
+            true,
+            Some(SPEECH_MODEL_Q8_0),
+        )
+        .unwrap();
+        assert!(w_bridge_loaded.contains("LocalTTSBridge"));
     }
 }
