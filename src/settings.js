@@ -203,6 +203,8 @@ const inputTtsVolume = document.getElementById('input-tts-volume');
 const toggleTtsCoordination = document.getElementById('toggle-tts-coordination');
 const toggleMonologueCooldown = document.getElementById('toggle-monologue-cooldown');
 const ttsVolumeDisplay = document.getElementById('tts-volume-display');
+const inputTtsEmotionIntensity = document.getElementById('input-tts-emotion-intensity');
+const ttsEmotionIntensityDisplay = document.getElementById('tts-emotion-intensity-display');
 const btnTestTts = document.getElementById('btn-test-tts');
 const btnRedetectTtsBridge = document.getElementById('btn-redetect-tts-bridge');
 const btnTestTtsHealth = document.getElementById('btn-test-tts-health');
@@ -602,6 +604,14 @@ async function loadConfigs() {
     const ttsVol = ttsCfg.volume ?? 80;
     if (inputTtsVolume) inputTtsVolume.value = ttsVol;
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${ttsVol}%`;
+    const emoInt =
+      typeof ttsCfg.emotion_expression_intensity === 'number'
+        ? Math.max(0, Math.min(100, Math.round(ttsCfg.emotion_expression_intensity)))
+        : 100;
+    if (inputTtsEmotionIntensity) inputTtsEmotionIntensity.value = emoInt;
+    if (ttsEmotionIntensityDisplay) {
+      ttsEmotionIntensityDisplay.textContent = emoInt === 0 ? '0% (OFF)' : `${emoInt}%`;
+    }
     if (toggleTtsCoordination) toggleTtsCoordination.checked = ttsCfg.coordination_enabled !== false;
     if (toggleMonologueCooldown) toggleMonologueCooldown.checked = currentSetting.monologue_cooldown_enabled !== false;
     updateTtsEngineUiVisibility();
@@ -884,6 +894,14 @@ if (btnTestSound) {
 if (inputTtsVolume) {
   inputTtsVolume.addEventListener('input', (e) => {
     if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = `${e.target.value}%`;
+  });
+}
+if (inputTtsEmotionIntensity) {
+  inputTtsEmotionIntensity.addEventListener('input', (e) => {
+    const v = parseInt(e.target.value, 10) || 0;
+    if (ttsEmotionIntensityDisplay) {
+      ttsEmotionIntensityDisplay.textContent = v === 0 ? '0% (OFF)' : `${v}%`;
+    }
   });
 }
 
@@ -3040,6 +3058,8 @@ btnResetDefaults.addEventListener('click', () => {
   if (toggleTtsCoordination) toggleTtsCoordination.checked = true;
   if (toggleMonologueCooldown) toggleMonologueCooldown.checked = true;
   if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = '80%';
+  if (inputTtsEmotionIntensity) inputTtsEmotionIntensity.value = 100;
+  if (ttsEmotionIntensityDisplay) ttsEmotionIntensityDisplay.textContent = '100%';
   if (toggleSttEnabled) toggleSttEnabled.checked = false;
   if (toggleSttAutoSend) toggleSttAutoSend.checked = false;
   if (toggleSttSilenceAutoStop) toggleSttSilenceAutoStop.checked = false;
@@ -3215,6 +3235,10 @@ btnSave.addEventListener('click', async () => {
       enabled: toggleTtsEnabled ? toggleTtsEnabled.checked : false,
       endpoint_url: (inputTtsEndpointUrl?.value || '').trim() || 'http://127.0.0.1:8080/tts',
       volume: Math.max(0, Math.min(100, parseInt(inputTtsVolume?.value ?? '80', 10))),
+      emotion_expression_intensity: Math.max(
+        0,
+        Math.min(100, parseInt(inputTtsEmotionIntensity?.value ?? '100', 10))
+      ),
       timeout_sec: Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30)),
       voice: inputTtsVoice ? inputTtsVoice.value.trim() : '',
       caption: inputTtsCaption ? inputTtsCaption.value.trim() : '',

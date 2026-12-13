@@ -663,6 +663,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       enabled: true,
       endpoint_url: 'http://127.0.0.1:18080/tts',
       volume: 65,
+      emotion_expression_intensity: 100,
       timeout_sec: 20,
       voice: '',
       caption: '',
