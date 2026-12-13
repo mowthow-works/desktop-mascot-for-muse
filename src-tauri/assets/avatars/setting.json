@@ -9,6 +9,9 @@
   "sound_volume": 30,
   "tts": {
     "enabled": false,
+    "engine": "speech_cpp",
+    "speech_model": "irodori-tts-v5-mf:q8_0",
+    "speech_device": "auto",
     "endpoint_url": "http://127.0.0.1:8080/tts",
     "volume": 80,
     "timeout_sec": 30

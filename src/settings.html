@@ -198,18 +198,122 @@
           </div>
         </div>
 
-        <!-- 外部 TTS ブリッジ読み上げ設定 (Issue #72, #88) -->
+        <!-- 音声読み上げ（TTS）設定 (Issue #72, #88, #117) -->
         <div class="card" id="tts-bridge-card">
           <div class="card-header stt-card-header">
-            <h3>🗣️ 音声読み上げ（外部 TTS ブリッジ）設定</h3>
+            <h3>🗣️ 音声読み上げ（TTS）設定</h3>
             <div class="stt-header-actions">
               <span class="stt-bridge-pill is-unknown" id="tts-bridge-status-pill">未確認</span>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-redetect-tts-bridge">🔄 再検出</button>
             </div>
           </div>
-          <p class="card-desc">外部のローカル TTS ブリッジサーバー（LocalTTSBridge：`POST /tts` → MP3/WAV）へ吹き出しの一言を送信して音声再生します。接続できない環境では自動的に無音で動作します。</p>
+          <p class="card-desc" id="tts-card-desc">吹き出しの一言をローカル音声合成で読み上げます。内蔵 speech.cpp（Irodori-TTS v5・高速）または外部ブリッジ（LocalTTSBridge：VOICEVOX / Irodori v4.1）を選択できます。未準備時は自動的に無音で動作します。</p>
 
-          <!-- 状態に応じた 1 行案内バナー -->
+          <!-- TTS エンジン選択 (Issue #117) -->
+          <div class="tts-engine-selector" id="tts-engine-selector">
+            <label class="tts-engine-option">
+              <input type="radio" name="tts-engine" value="speech_cpp">
+              <span class="tts-engine-card">
+                <span class="tts-engine-title">⚡ 内蔵 speech.cpp（推奨）</span>
+                <span class="tts-engine-sub">Irodori-TTS v5・2体共有ホスト・高速（Vulkan GPU）</span>
+              </span>
+            </label>
+            <label class="tts-engine-option">
+              <input type="radio" name="tts-engine" value="external_bridge" checked>
+              <span class="tts-engine-card">
+                <span class="tts-engine-title">🔌 外部ブリッジ互換（LocalTTSBridge）</span>
+                <span class="tts-engine-sub">VOICEVOX / Irodori v4.1 / CPU 環境向け</span>
+              </span>
+            </label>
+          </div>
+
+          <!-- 内蔵 speech.cpp パネル (Issue #117) -->
+          <div class="speech-cpp-panel" id="speech-cpp-panel" style="display: none;">
+            <!-- プロトコル不一致警告 -->
+            <div class="speech-cpp-alert is-error" id="speech-cpp-protocol-warning" style="display: none;">
+              <span id="speech-cpp-protocol-warning-text"></span>
+            </div>
+
+            <!-- Vulkan 非対応・GPU 未検出時の案内（LocalTTSBridge 誘導付き） -->
+            <div class="speech-cpp-alert is-warn" id="speech-cpp-vulkan-warning" style="display: none;">
+              <div id="speech-cpp-vulkan-warning-text"></div>
+              <div class="speech-cpp-alert-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-switch-to-external-bridge">🔌 外部ブリッジ（LocalTTSBridge）へ切り替える</button>
+              </div>
+            </div>
+
+            <!-- GPU 空き VRAM 不足・LocalTTSBridge 併用競合の警告 (Issue #117 P0-2) -->
+            <div class="speech-cpp-alert is-warn" id="speech-cpp-vram-warning" style="display: none;">
+              <div id="speech-cpp-vram-warning-text"></div>
+            </div>
+
+            <!-- オンデマンド導入＆モデル・GPU選択 -->
+            <div class="speech-cpp-box" id="speech-cpp-setup-box">
+              <div class="speech-cpp-meta" id="speech-cpp-env-summary">speech.cpp の導入状態を確認中...</div>
+              <div class="form-grid" style="margin-top: 10px;">
+                <div class="form-group">
+                  <label for="select-speech-model">
+                    Irodori-TTS v5 モデル
+                    <span class="unit">初回のみ取得</span>
+                  </label>
+                  <select id="select-speech-model">
+                    <option value="irodori-tts-v5-mf:q8_0">q8_0（推奨・1.65 GB / VRAM 1.88 GiB）</option>
+                    <option value="irodori-tts-v5-mf:f16">f16（最高品質・2.73 GB / VRAM 2.89 GiB）</option>
+                  </select>
+                  <p class="form-hint">推奨空きディスク容量：5 GB 以上（f16 は 7 GB 以上）。※品質劣化のある q4_k は無効化しています。</p>
+                </div>
+                <div class="form-group">
+                  <label for="select-speech-device">
+                    推論デバイス（GPU）
+                    <span class="unit">自動推奨</span>
+                  </label>
+                  <select id="select-speech-device">
+                    <option value="auto">自動（ディスクリート GPU を優先）</option>
+                  </select>
+                  <p class="form-hint" id="speech-device-hint">内蔵 GPU よりディスクリート GPU（例：GeForce GTX 1650）を優先選択します。</p>
+                </div>
+              </div>
+
+              <div class="speech-cpp-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-setup-speech-cpp">📦 speech.cpp ＆ モデルをセットアップ</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-speech-setup" style="display: none;">✕ キャンセル</button>
+              </div>
+
+              <div class="speech-setup-progress-wrap" id="speech-setup-progress-wrap" style="display: none;">
+                <div class="speech-setup-progress-track">
+                  <div class="speech-setup-progress-bar" id="speech-setup-progress-bar" style="width: 0%;"></div>
+                </div>
+                <div class="speech-setup-progress-text" id="speech-setup-progress-text">準備中...</div>
+              </div>
+            </div>
+
+            <!-- 参照音声・旧 LocalTTSBridge 移行 -->
+            <div class="speech-cpp-box" id="speech-cpp-voice-box">
+              <div class="form-group full-width">
+                <label for="select-speech-voice-preset">
+                  参照音声（声の登録・移行）
+                  <span class="unit">.voice.gguf / .wav</span>
+                </label>
+                <select id="select-speech-voice-preset">
+                  <option value="">（参照音声なし / ランダム声）</option>
+                </select>
+              </div>
+
+              <div class="speech-cpp-alert is-warn" id="speech-voice-none-warning" style="display: none; margin-top: 8px;">
+                ⚠️ 参照音声が未設定（または <code>none</code>）です。Irodori-TTS v5 はテキストでの声質設計（Voice Design）に非対応のため、参照音声なしでは発話ごとに声色が変わります。安定した声を使うには下のボタンから参照 WAV（5〜15秒）を取り込んでください。
+              </div>
+
+              <div class="speech-cpp-actions" style="margin-top: 8px;">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-import-legacy-voices" style="display: none;">📥 旧 LocalTTSBridge の参照音声を取り込む</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-upload-speech-voice">➕ 参照 WAV を追加</button>
+                <input type="file" id="input-speech-voice-file" accept=".wav,audio/wav" style="display: none;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-open-speech-voices-dir">📂 音声フォルダを開く</button>
+              </div>
+              <p class="form-hint" id="speech-voices-dir-hint" style="margin-top: 6px;">取り込んだ WAV は自動的に高速ロード形式（.voice.gguf）へ変換されます。VOICEVOX を使いたい場合は「外部ブリッジ互換（LocalTTSBridge）」をご利用ください。</p>
+            </div>
+          </div>
+
+          <!-- 状態に応じた 1 行案内バナー（外部ブリッジ用） -->
           <div class="stt-guide-box" id="tts-bridge-guide-box" style="display: none;">
             <span id="tts-bridge-guide-text"></span>
           </div>
@@ -281,10 +385,10 @@
 
             <!-- 詳細設定（折りたたみ） (Issue #88) -->
             <details class="stt-advanced-details" id="tts-advanced-details">
-              <summary class="stt-advanced-summary">⚙️ 詳細設定（接続先 URL・タイムアウト・接続テスト）</summary>
+              <summary class="stt-advanced-summary">⚙️ 詳細設定（参照音声・話し方指示・接続先・調停）</summary>
               <div class="stt-advanced-body">
                 <div class="form-grid">
-                  <div class="form-group full-width">
+                  <div class="form-group full-width" id="tts-external-url-group">
                     <label for="input-tts-endpoint-url">
                       TTS エンドポイント URL
                       <span class="unit">http://...</span>
@@ -298,11 +402,11 @@
                       参照音声名（Irodori-TTS）
                       <span class="unit">任意 / none で無効化</span>
                     </label>
-                    <input type="text" id="input-tts-voice" value="" placeholder="空欄=ブリッジ既定 / none=参照音声なし">
-                    <p class="form-hint">空欄でブリッジ既定値を使用。<code>none</code> で参照音声を明示的に無効化します。</p>
+                    <input type="text" id="input-tts-voice" value="" placeholder="空欄=既定 / none=参照音声なし">
+                    <p class="form-hint" id="tts-voice-input-hint">空欄で既定値を使用。<code>none</code> で参照音声を明示的に無効化します。</p>
                   </div>
 
-                  <div class="form-group">
+                  <div class="form-group" id="tts-external-speaker-group">
                     <label for="input-tts-speaker">
                       VOICEVOX 話者 ID
                       <span class="unit">任意（整数）</span>
@@ -312,12 +416,12 @@
                   </div>
 
                   <div class="form-group full-width">
-                    <label for="input-tts-caption">
+                    <label for="input-tts-caption" id="label-tts-caption">
                       声質説明文 caption（Irodori-TTS）
                       <span class="unit">任意 / none で無効化</span>
                     </label>
-                    <input type="text" id="input-tts-caption" value="" placeholder="空欄=ブリッジ既定 / none=caption なし">
-                    <p class="form-hint">空欄でブリッジ既定値を使用。<code>none</code> で caption を明示的にクリアします。</p>
+                    <input type="text" id="input-tts-caption" value="" placeholder="空欄=既定 / none=指定なし">
+                    <p class="form-hint" id="hint-tts-caption">空欄で既定値を使用。<code>none</code> で明示的にクリアします。</p>
                   </div>
 
                   <div class="form-group">
@@ -333,7 +437,7 @@
                 <div class="sound-toggle-row" style="margin-top: 10px;">
                   <div class="sound-label-area">
                     <span class="sound-title">マルチマスコット TTS 優先度・再生ターン調停を有効にする</span>
-                    <span class="form-hint">複数マスコット同時起動時に声が重ならないよう直列調停します（OFF で v1.5.0 相当の単純送信へ戻せます）</span>
+                    <span class="form-hint">複数マスコット同時起動時に声が重ならないよう直列調停します（OFF で単純送信へ戻せます）</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="toggle-tts-coordination" checked>
@@ -352,7 +456,7 @@
                   </label>
                 </div>
 
-                <div class="stt-test-actions">
+                <div class="stt-test-actions" id="tts-external-test-actions">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-test-tts-health">🔍 接続テスト</button>
                   <span class="stt-test-result" id="tts-test-result">接続未確認</span>
                 </div>

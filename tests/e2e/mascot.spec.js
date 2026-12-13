@@ -111,6 +111,45 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
                 message: '稼働中 (backend: voicevox)',
               };
             }
+            if (cmd === 'get_speech_cpp_environment') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) return window.__MOCK_SPEECH_CPP_ENV__;
+              return {
+                binary_installed: true,
+                binary_path: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.desktop-mascot\\speech_runtime\\v0.17.0\\speech.exe',
+                binary_version: 'speech.cpp 0.17.0',
+                pinned_version: '0.17.0',
+                vulkan_available: true,
+                devices: [
+                  { name: 'Vulkan0', description: 'Intel(R) UHD Graphics 630', kind: 'igpu', memory_total: 17179869184, memory_free: 17179869184 },
+                  { name: 'Vulkan1', description: 'NVIDIA GeForce GTX 1650', kind: 'gpu', memory_total: 4294967296, memory_free: 4100000000 },
+                ],
+                recommended_device: 'Vulkan1',
+                fetched_models: ['irodori-tts-v5-mf:q8_0'],
+                voices: ['lucky'],
+                voices_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.desktop-mascot\\voices',
+                legacy_voices: ['happy'],
+                host_running: false,
+                host_status: null,
+                protocol_mismatch_error: null,
+                vulkan_warning: null,
+              };
+            }
+            if (cmd === 'setup_speech_cpp') {
+              return {
+                ok: true,
+                binary_path: 'C:\\mock\\speech.exe',
+                model: args?.model || 'irodori-tts-v5-mf:q8_0',
+                devices: [],
+                recommended_device: 'Vulkan1',
+                message: 'speech.cpp のセットアップが完了しました',
+              };
+            }
+            if (cmd === 'import_legacy_tts_voices') {
+              return { imported: ['happy'], skipped: [], failed: [] };
+            }
+            if (cmd === 'reconfigure_speech_host') {
+              return null;
+            }
             if (cmd === 'check_stt_bridge_health') {
               if (window.__MOCK_STT_HEALTH__) return window.__MOCK_STT_HEALTH__;
               return {
@@ -1545,5 +1584,103 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     );
     await expect(page.locator('#legacy-fallback-dir-notice')).toBeVisible();
     await expect(page.locator('#legacy-fallback-dir-path')).toHaveText('E:\\Apps\\DesktopMascot\\avatars');
+  });
+
+  test('Issue #117: 設定画面で内蔵 speech.cpp 切替・GPU選択・q4_k非表示・参照音声未設定警告・Vulkan非対応時のLocalTTSBridge誘導・保存が機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 900 });
+    await page.goto('/settings.html');
+
+    // 1. 内蔵 speech.cpp へ切り替え
+    await page.locator('label.tts-engine-option:has(input[value="speech_cpp"])').click();
+    await expect(page.locator('#speech-cpp-panel')).toBeVisible();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('準備完了');
+
+    // モデル選択肢に q8_0 / f16 のみ含まれ、q4_k が存在しないこと
+    const modelValues = await page.locator('#select-speech-model option').evaluateAll((opts) => opts.map((o) => o.value));
+    expect(modelValues).toEqual(['irodori-tts-v5-mf:q8_0', 'irodori-tts-v5-mf:f16']);
+    expect(modelValues.some((v) => v.includes('q4'))).toBe(false);
+
+    // GPU デバイス一覧に GTX 1650 (Vulkan1) が表示され選択できること
+    await expect(page.locator('#speech-device-hint')).toContainText('Vulkan1');
+    await page.locator('#select-speech-device').selectOption('Vulkan1');
+
+    // 参照音声未設定時は声色変化の警告バナーが表示され、音声選択で消えること
+    await expect(page.locator('#speech-voice-none-warning')).toBeVisible();
+    await page.locator('#select-speech-voice-preset').selectOption('lucky');
+    await expect(page.locator('#speech-voice-none-warning')).toBeHidden();
+
+    // 旧 LocalTTSBridge 参照音声の取り込みボタンが表示・動作すること
+    await expect(page.locator('#btn-import-legacy-voices')).toBeVisible();
+    await page.locator('#btn-import-legacy-voices').click();
+    const importCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'import_legacy_tts_voices')
+    );
+    expect(importCall).toBeTruthy();
+
+    // 設定を保存すると engine: speech_cpp / speech_model / speech_device が保存され reconfigure_speech_host が呼ばれること
+    await page.locator('#btn-save').click();
+    const savedCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_plugin_configs')
+    );
+    expect(savedCall.args.setting.tts.engine).toBe('speech_cpp');
+    expect(savedCall.args.setting.tts.speech_model).toBe('irodori-tts-v5-mf:q8_0');
+    expect(savedCall.args.setting.tts.speech_device).toBe('Vulkan1');
+    expect(savedCall.args.setting.tts.voice).toBe('lucky');
+
+    const reconfCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'reconfigure_speech_host')
+    );
+    expect(reconfCall).toBeTruthy();
+    expect(reconfCall.args).toEqual({ model: 'irodori-tts-v5-mf:q8_0', device: 'Vulkan1' });
+
+    // 1.5. GPU 空き VRAM 不足・LocalTTSBridge 併用警告が #speech-cpp-vram-warning に表示されること (P0-2)
+    await page.evaluate(() => {
+      window.__MOCK_SPEECH_CPP_ENV__ = {
+        ...window.__MOCK_SPEECH_CPP_ENV__,
+        vulkan_available: true,
+        vulkan_warning: null,
+        vram_free_mib: 1620,
+        vram_total_mib: 4096,
+        vram_required_mib: 2200,
+        local_tts_bridge_running: true,
+        vram_warning: 'GPU の空き VRAM が不足しています（空き 1620 MiB / 推奨 2200 MiB 以上）。LocalTTSBridge が同時起動しているため終了をおすすめします。',
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    await expect(page.locator('#speech-cpp-vram-warning')).toBeVisible();
+    await expect(page.locator('#speech-cpp-vram-warning-text')).toContainText('1620 MiB');
+    await expect(page.locator('#speech-cpp-vram-warning-text')).toContainText('LocalTTSBridge');
+    await expect(page.locator('#speech-cpp-env-summary')).toContainText('空き VRAM: 1620 / 4096 MiB');
+
+    // 2. Vulkan 非対応時は LocalTTSBridge 誘導警告と切替ボタンが表示され、クリックで外部ブリッジへ切替できること
+    await page.evaluate(() => {
+      window.__MOCK_SPEECH_CPP_ENV__ = {
+        binary_installed: false,
+        binary_path: null,
+        binary_version: null,
+        pinned_version: '0.17.0',
+        vulkan_available: false,
+        devices: [],
+        recommended_device: null,
+        fetched_models: [],
+        voices: [],
+        voices_dir: 'C:\\mock\\voices',
+        legacy_voices: [],
+        host_running: false,
+        host_status: null,
+        protocol_mismatch_error: null,
+        vulkan_warning: 'Vulkan ランタイム（vulkan-1.dll）が見つかりません。外部ブリッジ互換（LocalTTSBridge）へ切り替えてご利用ください。',
+        vram_warning: null,
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('Vulkan非対応');
+    await expect(page.locator('#speech-cpp-vulkan-warning')).toBeVisible();
+    await expect(page.locator('#speech-cpp-vram-warning')).toBeHidden();
+    await expect(page.locator('#speech-cpp-vulkan-warning-text')).toContainText('LocalTTSBridge');
+
+    await page.locator('#btn-switch-to-external-bridge').click();
+    await expect(page.locator('#speech-cpp-panel')).toBeHidden();
+    await expect(page.locator('input[name="tts-engine"][value="external_bridge"]')).toBeChecked();
   });
 });

@@ -1390,3 +1390,141 @@ input[type="range"]::-webkit-slider-thumb:hover {
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border-color);
 }
+
+/* 内蔵 speech.cpp エンジン選択・導入 UI (Issue #117) */
+.tts-engine-selector {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.tts-engine-option {
+  position: relative;
+  cursor: pointer;
+  display: flex;
+}
+
+.tts-engine-option input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.tts-engine-card {
+  width: 100%;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: all 0.2s ease;
+}
+
+.tts-engine-option:hover .tts-engine-card {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.tts-engine-option input[type="radio"]:checked + .tts-engine-card {
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.22);
+}
+
+.tts-engine-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tts-engine-option input[type="radio"]:checked + .tts-engine-card .tts-engine-title {
+  color: var(--accent-blue);
+}
+
+.tts-engine-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.speech-cpp-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.speech-cpp-box {
+  background: rgba(15, 23, 42, 0.42);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+
+.speech-cpp-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.speech-cpp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  align-items: center;
+}
+
+.speech-cpp-alert {
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+}
+
+.speech-cpp-alert.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+
+.speech-cpp-alert.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+}
+
+.speech-cpp-alert-actions {
+  margin-top: 8px;
+}
+
+.speech-setup-progress-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.speech-setup-progress-track {
+  width: 100%;
+  height: 8px;
+  background: rgba(30, 41, 59, 0.9);
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+}
+
+.speech-setup-progress-bar {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  transition: width 0.25s ease;
+}
+
+.speech-setup-progress-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
