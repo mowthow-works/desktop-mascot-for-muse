@@ -23,6 +23,9 @@
       yOffsetPx: 0.0,
       eyeHalfBias: 0.0,
       blinkIntervalMs: Object.freeze([3200, 5600]),
+      eyeBlinkPolicy: 'normal',
+      blushAlpha: 0.0,
+      markType: null,
     }),
     happy: Object.freeze({
       category: 'happy',
@@ -33,6 +36,9 @@
       yOffsetPx: -1.8,
       eyeHalfBias: 0.0,
       blinkIntervalMs: Object.freeze([2400, 4200]),
+      eyeBlinkPolicy: 'suppress_blink',
+      blushAlpha: 0.35,
+      markType: 'note',
     }),
     gentle: Object.freeze({
       category: 'gentle',
@@ -43,6 +49,9 @@
       yOffsetPx: 0.4,
       eyeHalfBias: 0.38,
       blinkIntervalMs: Object.freeze([3800, 6200]),
+      eyeBlinkPolicy: 'blink_override',
+      blushAlpha: 0.75,
+      markType: null,
     }),
     surprised: Object.freeze({
       category: 'surprised',
@@ -53,6 +62,9 @@
       yOffsetPx: -3.2,
       eyeHalfBias: 0.0,
       blinkIntervalMs: Object.freeze([5500, 8000]),
+      eyeBlinkPolicy: 'blink_override',
+      blushAlpha: 0.12,
+      markType: 'bang',
     }),
     sad: Object.freeze({
       category: 'sad',
@@ -63,6 +75,9 @@
       yOffsetPx: 3.4,
       eyeHalfBias: 0.55,
       blinkIntervalMs: Object.freeze([4500, 7200]),
+      eyeBlinkPolicy: 'blink_override',
+      blushAlpha: 0.0,
+      markType: 'sweat',
     }),
     serious: Object.freeze({
       category: 'serious',
@@ -73,6 +88,9 @@
       yOffsetPx: -0.8,
       eyeHalfBias: 0.08,
       blinkIntervalMs: Object.freeze([4800, 7500]),
+      eyeBlinkPolicy: 'blink_override',
+      blushAlpha: 0.0,
+      markType: 'focus',
     }),
   });
 
@@ -136,12 +154,27 @@
 
   function buildEmotionSlot(category) {
     const cat = EMOTION_PROFILES[category] ? category : 'neutral';
+    const prof = EMOTION_PROFILES[cat] || EMOTION_PROFILES.neutral;
+    const isNeutral = cat === 'neutral';
+    const markType = isNeutral ? null : (prof.markType || null);
     return {
       category: cat,
-      eyeKey: cat === 'neutral' ? null : `emotion_${cat}_eye`,
-      mouthKey: cat === 'neutral' ? null : `emotion_${cat}_mouth`,
-      optionalEyeAsset: cat === 'neutral' ? null : `emotion_${cat}_eye.png`,
-      optionalMouthAsset: cat === 'neutral' ? null : `emotion_${cat}_mouth.png`,
+      baseKey: isNeutral ? null : `emotion_${cat}_base`,
+      browKey: isNeutral ? null : `emotion_${cat}_brow`,
+      eyeKey: isNeutral ? null : `emotion_${cat}_eye`,
+      mouthCloseKey: isNeutral ? null : `emotion_${cat}_mouth_close`,
+      mouthKey: isNeutral ? null : `emotion_${cat}_mouth`,
+      blushKey: isNeutral ? null : `emotion_${cat}_blush`,
+      sharedBlushKey: 'emotion_blush',
+      markType,
+      markKey: markType ? `emotion_mark_${markType}` : null,
+      optionalBaseAsset: isNeutral ? null : `emotion_${cat}_base.png`,
+      optionalBrowAsset: isNeutral ? null : `emotion_${cat}_brow.png`,
+      optionalEyeAsset: isNeutral ? null : `emotion_${cat}_eye.png`,
+      optionalMouthCloseAsset: isNeutral ? null : `emotion_${cat}_mouth_close.png`,
+      optionalMouthAsset: isNeutral ? null : `emotion_${cat}_mouth.png`,
+      optionalBlushAsset: isNeutral ? null : `emotion_${cat}_blush.png`,
+      optionalMarkAsset: markType ? `emotion_mark_${markType}.png` : null,
     };
   }
 

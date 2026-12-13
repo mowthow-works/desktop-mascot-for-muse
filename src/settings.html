@@ -505,10 +505,29 @@
                   感情演出の強さ
                   <span class="unit" id="tts-emotion-intensity-display">100%</span>
                 </label>
-                <span class="form-hint">発話中の枠・光・表情の感情演出の強さを調整します（0% で OFF / 既定 100%）</span>
+                <span class="form-hint">発話中の枠・光・頬赤み・感情符の演出強さを調整します（0% で OFF / 既定 100%）</span>
               </div>
               <div class="volume-slider-wrapper">
                 <input type="range" id="input-tts-emotion-intensity" min="0" max="100" step="5" value="100">
+              </div>
+            </div>
+
+            <div class="emotion-marks-panel" id="emotion-marks-panel">
+              <div class="emotion-marks-toggle-row">
+                <label class="checkbox-inline-label" for="toggle-tts-emotion-marks">
+                  <input type="checkbox" id="toggle-tts-emotion-marks" checked>
+                  <span>感情符（記号：♪ / !! / 💧 / 集中アクセント）を表示する</span>
+                </label>
+                <span class="form-hint">※ 仮置き既定 ON。絵柄に合わない場合は OFF にすると記号のみ非表示になり、頬赤み・枠光・表情パーツはそのまま活きます。</span>
+              </div>
+              <div class="emotion-preview-row" id="emotion-preview-buttons">
+                <span class="emotion-preview-label">実機プレビュー（このマスコットのみ・無音）:</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="neutral">通常</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="happy">嬉しい ♪</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="gentle">穏やか</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="surprised">驚き !!</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="sad">悲しい 💧</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="serious">真剣</button>
               </div>
             </div>
 

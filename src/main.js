@@ -486,15 +486,23 @@ let ttsPcmRecentRtfxSamples = [];
 let activeTtsStreamPlayer = null;
 const ttsPcmStreamHandlers = new Map();
 
-// Stage 3 (Issue #100): 感情演出（案 3 枠と光 ＋ 案 1 下地 ＋ 案 4 スロット予約）
+// Stage 3 (Issue #100) / 案 4 Phase 1a (Issue #128): 感情演出（案 3 枠と光 ＋ 案 1 下地 ＋ 案 4 多層合成・感情符・頬赤み・ハイブリッド遷移）
 const EMOTION_FADE_IN_SEC = 0.25;
 const EMOTION_FADE_OUT_SEC = 0.6;
 const EMOTION_COLOR_LERP_SEC = 0.25;
 const EMOTION_MOUTH_GAIN_LERP_SEC = 0.25;
+const EMOTION_BLINK_TRANSITION_COOLDOWN_MS = 1200;
+const EMOTION_BLINK_TRANSITION_MS = 90;
+const EMOTION_BLINK_SWAP_OFFSET_MS = 45;
+const EMOTION_RETURN_HOLD_FADE_THRESHOLD = 0.35;
 
 let activeEmotionCategory = 'neutral';
 let activeEmotionAppliedTag = null;
 let activeEmotionSlot = null;
+let displayedEmotionCategory = 'neutral';
+let displayedEmotionSlot = null;
+let pendingEmotionSwap = null;
+let lastEmotionBlinkTransitionAt = -999999;
 let activeEmotionEnteredAt = 0;
 let activeEmotionPulse = 0;
 let activeEmotionMouthGain = 1.0;
@@ -503,6 +511,11 @@ let activeEmotionCurRgb = [56, 189, 248];
 let activeEmotionSpeaking = false;
 let emotionFadeOutRafId = null;
 let emotionLastFrameAt = 0;
+let emotionPreviewTimer = null;
+let emotionPreviewRafId = null;
+let emotionPreviewActive = false;
+let emotionPreviewMarksOverride = null;
+let emotionPreviewIntensityOverride = null;
 const emotionSparkles = Array.from({ length: 5 }, (_, i) => ({
   phase: i * 0.21,
   speed: 0.36 + i * 0.06,
@@ -530,7 +543,49 @@ function getEmotionProfile(category) {
     yOffsetPx: 0,
     eyeHalfBias: 0,
     blinkIntervalMs: [3200, 5600],
+    eyeBlinkPolicy: 'normal',
+    blushAlpha: 0,
+    markType: null,
   };
+}
+
+function buildFallbackEmotionSlot(category) {
+  const api = getEmotionTagApi();
+  if (api && typeof api.buildEmotionSlot === 'function') {
+    return api.buildEmotionSlot(category);
+  }
+  const prof = getEmotionProfile(category);
+  const cat = prof.category || 'neutral';
+  const isNeutral = cat === 'neutral';
+  const markType = isNeutral ? null : (prof.markType || null);
+  return {
+    category: cat,
+    baseKey: isNeutral ? null : `emotion_${cat}_base`,
+    browKey: isNeutral ? null : `emotion_${cat}_brow`,
+    eyeKey: isNeutral ? null : `emotion_${cat}_eye`,
+    mouthCloseKey: isNeutral ? null : `emotion_${cat}_mouth_close`,
+    mouthKey: isNeutral ? null : `emotion_${cat}_mouth`,
+    blushKey: isNeutral ? null : `emotion_${cat}_blush`,
+    sharedBlushKey: 'emotion_blush',
+    markType,
+    markKey: markType ? `emotion_mark_${markType}` : null,
+    optionalBaseAsset: isNeutral ? null : `emotion_${cat}_base.png`,
+    optionalBrowAsset: isNeutral ? null : `emotion_${cat}_brow.png`,
+    optionalEyeAsset: isNeutral ? null : `emotion_${cat}_eye.png`,
+    optionalMouthCloseAsset: isNeutral ? null : `emotion_${cat}_mouth_close.png`,
+    optionalMouthAsset: isNeutral ? null : `emotion_${cat}_mouth.png`,
+    optionalBlushAsset: isNeutral ? null : `emotion_${cat}_blush.png`,
+    optionalMarkAsset: markType ? `emotion_mark_${markType}.png` : null,
+  };
+}
+
+function isReducedMotionPreferred() {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      return Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_) {}
+  }
+  return false;
 }
 
 function stripMascotEmotionTagsForDisplay(text) {
@@ -560,24 +615,98 @@ function parseMascotEmotionTags(rawText, options = {}) {
     hasExplicitTag: false,
     mouthGain: 1.0,
     profile: getEmotionProfile('neutral'),
-    emotionSlot: { category: 'neutral', eyeKey: null, mouthKey: null, optionalEyeAsset: null, optionalMouthAsset: null },
+    emotionSlot: buildFallbackEmotionSlot('neutral'),
   };
 }
 
 function resolveEmotionExpressionIntensity() {
+  if (typeof emotionPreviewIntensityOverride === 'number' && Number.isFinite(emotionPreviewIntensityOverride)) {
+    return Math.max(0, Math.min(1, emotionPreviewIntensityOverride));
+  }
   const ttsCfg = pluginSettings && pluginSettings.tts;
   if (ttsCfg && typeof ttsCfg.emotion_expression_intensity === 'number' && Number.isFinite(ttsCfg.emotion_expression_intensity)) {
     return Math.max(0, Math.min(100, ttsCfg.emotion_expression_intensity)) / 100;
   }
   // 明示設定がない場合のみ OS の prefers-reduced-motion: reduce を尊重して既定 OFF
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    try {
-      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        return 0;
-      }
-    } catch (_) {}
+  if (isReducedMotionPreferred()) {
+    return 0;
   }
   return 1.0;
+}
+
+function resolveEmotionMarksEnabled() {
+  if (resolveEmotionExpressionIntensity() <= 0) return false;
+  if (typeof emotionPreviewMarksOverride === 'boolean') {
+    return emotionPreviewMarksOverride;
+  }
+  const ttsCfg = pluginSettings && pluginSettings.tts;
+  // 実機質感判断前の仮置き既定 true（OFF で記号のみ確実に非表示）
+  return ttsCfg ? ttsCfg.emotion_marks_enabled !== false : true;
+}
+
+function requestEmotionDisplayTransition(targetCategory, targetSlot, nowMs) {
+  const cleanCat = targetCategory || 'neutral';
+  const cleanSlot = cleanCat === 'neutral' ? null : (targetSlot || buildFallbackEmotionSlot(cleanCat));
+  if (cleanCat === displayedEmotionCategory && !pendingEmotionSwap) {
+    displayedEmotionSlot = cleanSlot;
+    return;
+  }
+  const intensity = resolveEmotionExpressionIntensity();
+  const now = nowMs > 0 ? nowMs : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const canBlinkMask =
+    intensity > 0 &&
+    !isReducedMotionPreferred() &&
+    cleanCat !== 'surprised' &&
+    hasEyePartsForPack(lipsyncPack) &&
+    now - lastEmotionBlinkTransitionAt >= EMOTION_BLINK_TRANSITION_COOLDOWN_MS;
+
+  if (!canBlinkMask) {
+    displayedEmotionCategory = cleanCat;
+    displayedEmotionSlot = cleanSlot;
+    pendingEmotionSwap = null;
+    return;
+  }
+  lastEmotionBlinkTransitionAt = now;
+  pendingEmotionSwap = {
+    targetCategory: cleanCat,
+    targetSlot: cleanSlot,
+    startAt: now,
+    swapAt: now + EMOTION_BLINK_SWAP_OFFSET_MS,
+    endAt: now + EMOTION_BLINK_TRANSITION_MS,
+    committed: false,
+  };
+}
+
+function stepPendingEmotionSwap(nowMs) {
+  if (!pendingEmotionSwap) return null;
+  const now = nowMs > 0 ? nowMs : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  if (!pendingEmotionSwap.committed && now >= pendingEmotionSwap.swapAt) {
+    displayedEmotionCategory = pendingEmotionSwap.targetCategory;
+    displayedEmotionSlot = pendingEmotionSwap.targetSlot;
+    pendingEmotionSwap.committed = true;
+  }
+  if (now >= pendingEmotionSwap.endAt) {
+    pendingEmotionSwap = null;
+    return null;
+  }
+  const elapsed = now - pendingEmotionSwap.startAt;
+  return elapsed < 20 || elapsed > 70 ? 'half' : 'close';
+}
+
+function cancelEmotionPreview(clearOverrides = true) {
+  if (emotionPreviewTimer) {
+    clearTimeout(emotionPreviewTimer);
+    emotionPreviewTimer = null;
+  }
+  if (emotionPreviewRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(emotionPreviewRafId);
+    emotionPreviewRafId = null;
+  }
+  emotionPreviewActive = false;
+  if (clearOverrides) {
+    emotionPreviewMarksOverride = null;
+    emotionPreviewIntensityOverride = null;
+  }
 }
 
 function isSystemBorderPriorityLocked() {
@@ -615,25 +744,32 @@ function applyAvatarEmotionRim(effAlpha, rgb) {
   avatarContainer.style.boxShadow = `0 8px 24px rgba(0, 0, 0, 0.55), 0 0 ${glowRadius}px rgba(${r}, ${g}, ${b}, ${glowAlpha})`;
 }
 
-function setActiveMascotEmotion(parsed) {
+function setActiveMascotEmotion(parsed, options = {}) {
+  const fromPreview = Boolean(options && options.fromPreview);
+  if (!fromPreview) {
+    cancelEmotionPreview(true);
+  }
   const cat = parsed && parsed.category ? parsed.category : 'neutral';
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const changed = cat !== activeEmotionCategory || !activeEmotionSpeaking;
+  const nextSlot = parsed && parsed.emotionSlot ? parsed.emotionSlot : buildFallbackEmotionSlot(cat);
   activeEmotionCategory = cat;
   activeEmotionAppliedTag = parsed ? parsed.appliedTag || null : null;
-  activeEmotionSlot = parsed ? parsed.emotionSlot || null : null;
+  activeEmotionSlot = nextSlot;
   activeEmotionSpeaking = true;
   if (emotionFadeOutRafId !== null && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(emotionFadeOutRafId);
     emotionFadeOutRafId = null;
   }
   if (changed) {
-    activeEmotionEnteredAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    activeEmotionEnteredAt = now;
     activeEmotionPulse = 1.0;
     const prof = getEmotionProfile(cat);
     // 待機からの立ち上がり時は目標色へ即スナップ（チャンク間切替時は 0.25s 線形補間を維持）
     if (activeEmotionFade <= 0.05) {
       activeEmotionCurRgb = [prof.rgb[0], prof.rgb[1], prof.rgb[2]];
     }
+    requestEmotionDisplayTransition(cat, nextSlot, now);
   }
   if (avatarLipsyncCanvas) {
     avatarLipsyncCanvas.dataset.emotionCategory = cat;
@@ -651,7 +787,24 @@ function setActiveMascotEmotion(parsed) {
   }
 }
 
-function beginEmotionFadeOut(immediate = false) {
+function hideLipsyncCanvasIfIdle() {
+  if (isTtsPipelineActive || currentTtsAudio || emotionPreviewActive) return;
+  if (avatarLipsyncCanvas) {
+    avatarLipsyncCanvas.classList.remove('is-active');
+    avatarLipsyncCanvas.dataset.lipsyncSlot = '';
+    avatarLipsyncCanvas.dataset.lipsyncEye = '';
+    if (!isLipsyncAvailable()) {
+      const ctx = avatarLipsyncCanvas.getContext ? avatarLipsyncCanvas.getContext('2d') : null;
+      if (ctx) ctx.clearRect(0, 0, avatarLipsyncCanvas.width || 512, avatarLipsyncCanvas.height || 512);
+    }
+  }
+  lipsyncCurrentSlot = null;
+  lipsyncCurrentEyeSlot = 'open';
+  lipsyncBlinkStartAt = 0;
+  lipsyncNextBlinkAt = 0;
+}
+
+function beginEmotionFadeOut(immediate = false, hideWhenDone = false) {
   activeEmotionSpeaking = false;
   if (emotionFadeOutRafId !== null && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(emotionFadeOutRafId);
@@ -664,6 +817,11 @@ function beginEmotionFadeOut(immediate = false) {
     activeEmotionCategory = 'neutral';
     activeEmotionAppliedTag = null;
     activeEmotionSlot = null;
+    displayedEmotionCategory = 'neutral';
+    displayedEmotionSlot = null;
+    pendingEmotionSwap = null;
+    emotionPreviewMarksOverride = null;
+    emotionPreviewIntensityOverride = null;
     clearAvatarEmotionRimStyle();
     if (avatarLipsyncCanvas) {
       avatarLipsyncCanvas.dataset.emotionCategory = '';
@@ -671,6 +829,19 @@ function beginEmotionFadeOut(immediate = false) {
     }
     if (avatarContainer) {
       avatarContainer.dataset.emotionCategory = '';
+    }
+    if (isLipsyncAvailable()) {
+      try {
+        renderLipsyncCanvasWithEmotion('close', 'open');
+      } catch (_) {}
+    } else if (avatarLipsyncCanvas) {
+      const ctx = avatarLipsyncCanvas.getContext ? avatarLipsyncCanvas.getContext('2d') : null;
+      if (ctx && typeof ctx.clearRect === 'function') {
+        ctx.clearRect(0, 0, avatarLipsyncCanvas.width || 512, avatarLipsyncCanvas.height || 512);
+      }
+    }
+    if (immediate || hideWhenDone) {
+      hideLipsyncCanvasIfIdle();
     }
     return;
   }
@@ -683,16 +854,283 @@ function beginEmotionFadeOut(immediate = false) {
     const dt = Math.min(0.05, Math.max(0.001, (now - prev) / 1000));
     prev = now;
     activeEmotionFade = Math.max(0, activeEmotionFade - dt / EMOTION_FADE_OUT_SEC);
+    // 戻り時の余韻ホールド：前半（fade > 0.35）は表情を保ち、後半で瞬きマスク遷移により neutral へ復帰
+    if (activeEmotionFade <= EMOTION_RETURN_HOLD_FADE_THRESHOLD && displayedEmotionCategory !== 'neutral' && !pendingEmotionSwap) {
+      requestEmotionDisplayTransition('neutral', null, now);
+    }
     const intensity = resolveEmotionExpressionIntensity();
-    applyAvatarEmotionRim(intensity * activeEmotionFade, activeEmotionCurRgb);
+    const eyeSlot = isLipsyncAvailable() ? computePartsBlinkEyeSlot(lipsyncPack, now) : 'open';
+    try {
+      renderLipsyncCanvasWithEmotion('close', eyeSlot, now, 0);
+    } catch (_) {
+      applyAvatarEmotionRim(intensity * activeEmotionFade, activeEmotionCurRgb);
+    }
     if (activeEmotionFade > 0.01) {
       emotionFadeOutRafId = requestAnimationFrame(step);
     } else {
       emotionFadeOutRafId = null;
-      beginEmotionFadeOut(true);
+      beginEmotionFadeOut(true, true);
     }
   };
   emotionFadeOutRafId = requestAnimationFrame(step);
+}
+
+function startEmotionExpressionPreview(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  // 実発話中はプレビューを抑止して本発話を優先する
+  if (isTtsPipelineActive || currentTtsAudio) return;
+  const rawCat = String(payload.category || 'neutral').trim().toLowerCase();
+  const prof = getEmotionProfile(rawCat);
+  const cat = prof.category || 'neutral';
+  const durationMs = Math.max(500, Math.min(6000, Number(payload.duration_ms) || 2400));
+
+  cancelEmotionPreview(false);
+  emotionPreviewMarksOverride = typeof payload.marks_enabled === 'boolean' ? payload.marks_enabled : null;
+  emotionPreviewIntensityOverride =
+    typeof payload.intensity === 'number' && Number.isFinite(payload.intensity)
+      ? Math.max(0, Math.min(100, payload.intensity)) / 100
+      : null;
+
+  if (cat === 'neutral') {
+    beginEmotionFadeOut(false, true);
+    return;
+  }
+
+  emotionPreviewActive = true;
+  if (lipsyncDeactivateTimer) {
+    clearTimeout(lipsyncDeactivateTimer);
+    lipsyncDeactivateTimer = null;
+  }
+  if (avatarLipsyncCanvas) {
+    if (!avatarLipsyncCanvas.width || !avatarLipsyncCanvas.height) {
+      avatarLipsyncCanvas.width = 512;
+      avatarLipsyncCanvas.height = 512;
+    }
+    avatarLipsyncCanvas.classList.add('is-active');
+  }
+
+  const parsed = {
+    category: cat,
+    appliedTag: null,
+    emotionSlot: buildFallbackEmotionSlot(cat),
+    profile: prof,
+  };
+  setActiveMascotEmotion(parsed, { fromPreview: true });
+
+  const tickPreview = (now) => {
+    if (!emotionPreviewActive || isTtsPipelineActive || currentTtsAudio) {
+      emotionPreviewRafId = null;
+      return;
+    }
+    const eyeSlot = isLipsyncAvailable() ? computePartsBlinkEyeSlot(lipsyncPack, now) : 'open';
+    try {
+      renderLipsyncCanvasWithEmotion('close', eyeSlot, now, 0);
+    } catch (_) {}
+    if (typeof requestAnimationFrame === 'function') {
+      emotionPreviewRafId = requestAnimationFrame(tickPreview);
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    emotionPreviewRafId = requestAnimationFrame(tickPreview);
+  } else {
+    try {
+      renderLipsyncCanvasWithEmotion('close', 'open');
+    } catch (_) {}
+  }
+
+  emotionPreviewTimer = setTimeout(() => {
+    emotionPreviewTimer = null;
+    emotionPreviewActive = false;
+    if (emotionPreviewRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(emotionPreviewRafId);
+      emotionPreviewRafId = null;
+    }
+    beginEmotionFadeOut(false);
+  }, durationMs);
+}
+
+function drawOption4CheekBlush(ctx, cw, ch, prof, slot, effIntensity) {
+  if (!ctx || effIntensity <= 0.01 || !prof || !(prof.blushAlpha > 0)) return;
+  const alpha = Math.min(1, prof.blushAlpha * effIntensity);
+  if (alpha <= 0.01) return;
+  const customBlush =
+    (slot && slot.blushKey && lipsyncDecodedImages[slot.blushKey]) ||
+    (slot && slot.sharedBlushKey && lipsyncDecodedImages[slot.sharedBlushKey]) ||
+    lipsyncDecodedImages.emotion_blush ||
+    null;
+
+  ctx.save();
+  if (customBlush) {
+    ctx.globalAlpha = alpha;
+    drawFittedSquareImage(ctx, customBlush, cw, ch);
+  } else {
+    // プロシージャル頬赤み（パーツ未配置時の標準フォールバック）
+    const cheeks = [
+      { cx: cw * 0.34, cy: ch * 0.56 },
+      { cx: cw * 0.66, cy: ch * 0.56 },
+    ];
+    const rx = cw * 0.095;
+    const ry = ch * 0.055;
+    for (const c of cheeks) {
+      ctx.save();
+      ctx.translate(c.cx, c.cy);
+      ctx.scale(1, ry / rx);
+      const g = ctx.createRadialGradient(0, 0, rx * 0.05, 0, 0, rx);
+      g.addColorStop(0, `rgba(255, 118, 150, ${(0.42 * alpha).toFixed(3)})`);
+      g.addColorStop(0.55, `rgba(255, 142, 170, ${(0.18 * alpha).toFixed(3)})`);
+      g.addColorStop(1, 'rgba(255, 142, 170, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+}
+
+function drawOption4EmotionMark(ctx, cw, ch, prof, slot, tSec, effIntensity) {
+  if (!ctx || effIntensity <= 0.01 || !resolveEmotionMarksEnabled()) return;
+  const markType = prof && prof.markType ? prof.markType : null;
+  if (!markType) return;
+
+  const animOn = !isReducedMotionPreferred();
+  const s = cw / 280;
+  const enteredMs = activeEmotionEnteredAt > 0 ? Math.max(0, tSec * 1000 - activeEmotionEnteredAt) : 1000;
+  const popT = animOn ? Math.min(1, enteredMs / 200) : 1;
+  const popScale = popT < 1 ? 0.82 + 0.18 * (1 - Math.pow(1 - popT, 3)) : 1.0;
+
+  // 円形クリップ安全域（中心から半径 42% 以内）にアンカー配置
+  const isLeft = markType === 'sweat';
+  const ax = cw * (isLeft ? 0.24 : 0.76);
+  const ay = ch * (isLeft ? 0.28 : 0.25);
+
+  const customMark = slot && slot.markKey ? lipsyncDecodedImages[slot.markKey] : null;
+  if (customMark) {
+    const box = cw * 0.15 * popScale;
+    ctx.save();
+    ctx.globalAlpha = effIntensity;
+    ctx.drawImage(customMark, ax - box / 2, ay - box / 2, box, box);
+    ctx.restore();
+    return;
+  }
+
+  ctx.save();
+  ctx.globalAlpha = effIntensity;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  if (markType === 'note') {
+    // happy: 音符 ♪（右上・軽い上下ゆらぎ）
+    const bob = animOn ? Math.sin(tSec * 3.4) * 2.6 * s : 0;
+    ctx.translate(ax, ay + bob);
+    ctx.scale(popScale, popScale);
+    ctx.rotate(-0.12);
+    const drawNotePath = () => {
+      ctx.beginPath();
+      ctx.ellipse(-4.5 * s, 9.5 * s, 6.2 * s, 4.6 * s, -0.35, 0, Math.PI * 2);
+      ctx.moveTo(0.8 * s, 8.5 * s);
+      ctx.lineTo(0.8 * s, -11.5 * s);
+      ctx.quadraticCurveTo(9.5 * s, -9.5 * s, 9.5 * s, -2.5 * s);
+    };
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+    ctx.lineWidth = 5.4 * s;
+    drawNotePath();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fb923c';
+    ctx.strokeStyle = '#fb923c';
+    ctx.lineWidth = 3.0 * s;
+    ctx.beginPath();
+    ctx.ellipse(-4.5 * s, 9.5 * s, 5.6 * s, 4.0 * s, -0.35, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(0.8 * s, 8.5 * s);
+    ctx.lineTo(0.8 * s, -11.5 * s);
+    ctx.quadraticCurveTo(9.5 * s, -9.5 * s, 9.5 * s, -2.5 * s);
+    ctx.stroke();
+  } else if (markType === 'bang') {
+    // surprised: マンガ風 !!（右上・キレのあるポップイン）
+    const jitter = animOn ? activeEmotionPulse * Math.sin(tSec * 28) * 1.4 * s : 0;
+    ctx.translate(ax + jitter, ay);
+    ctx.scale(popScale, popScale);
+    ctx.rotate(0.16);
+    const bars = [-5.2 * s, 5.2 * s];
+    for (const bx of bars) {
+      // 白縁取り
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+      ctx.lineWidth = 6.2 * s;
+      ctx.beginPath();
+      ctx.moveTo(bx, -13.5 * s);
+      ctx.lineTo(bx - 0.6 * s, 2.5 * s);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+      ctx.beginPath();
+      ctx.arc(bx - 0.8 * s, 10.2 * s, 3.8 * s, 0, Math.PI * 2);
+      ctx.fill();
+      // 本体シアン
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 3.2 * s;
+      ctx.beginPath();
+      ctx.moveTo(bx, -13.5 * s);
+      ctx.lineTo(bx - 0.6 * s, 2.5 * s);
+      ctx.stroke();
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(bx - 0.8 * s, 10.2 * s, 2.2 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (markType === 'sweat') {
+    // sad: 汗滴 💧（左上・ゆっくり滴る微アニメ）
+    const drift = animOn ? ((tSec * 0.5) % 1) * 4.5 * s : 0;
+    ctx.translate(ax, ay + drift);
+    ctx.scale(popScale, popScale);
+    ctx.beginPath();
+    ctx.moveTo(0, -13.0 * s);
+    ctx.bezierCurveTo(8.5 * s, -2.0 * s, 9.5 * s, 9.5 * s, 0, 11.8 * s);
+    ctx.bezierCurveTo(-9.5 * s, 9.5 * s, -8.5 * s, -2.0 * s, 0, -13.0 * s);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, -12 * s, 0, 12 * s);
+    grad.addColorStop(0, '#bae6fd');
+    grad.addColorStop(1, '#3b82f6');
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+    ctx.lineWidth = 3.2 * s;
+    ctx.stroke();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    // ハイライト
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.beginPath();
+    ctx.ellipse(-2.6 * s, 1.5 * s, 1.6 * s, 3.4 * s, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (markType === 'focus') {
+    // serious: 控えめなシャープ集中アクセント（3本放射ライン・怒りマークほど強すぎない塩梅）
+    const pulseAlpha = animOn ? 0.8 + 0.2 * Math.sin(tSec * 2.4) : 1.0;
+    ctx.globalAlpha = effIntensity * pulseAlpha;
+    ctx.translate(ax, ay);
+    ctx.scale(popScale, popScale);
+    const rays = [
+      [-8 * s, 3 * s, -2 * s, -9 * s],
+      [-2 * s, 7 * s, 9 * s, -5 * s],
+      [2 * s, 11 * s, 12 * s, 5 * s],
+    ];
+    for (const [x1, y1, x2, y2] of rays) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 4.6 * s;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#818cf8';
+      ctx.lineWidth = 2.2 * s;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
 }
 
 function drawOption3EmotionOverlay(ctx, cw, ch, tSec, effIntensity) {
@@ -993,18 +1431,40 @@ function resolvePartsMouthStepMode(pack) {
 }
 
 function computePartsBlinkEyeSlot(pack, now) {
-  if (!hasEyePartsForPack(pack)) return 'open';
+  if (!hasEyePartsForPack(pack)) {
+    stepPendingEmotionSwap(now);
+    return 'open';
+  }
+  // ハイブリッド遷移（Blink-Masked Transition）中は一瞬のまばたきで表情切替を隠す
+  const swapBlink = stepPendingEmotionSwap(now);
+  if (swapBlink) {
+    return resolvePartsEyeSlot(pack, swapBlink);
+  }
+
   const intensity = resolveEmotionExpressionIntensity();
-  const prof = getEmotionProfile(activeEmotionCategory);
+  const dispCat = displayedEmotionCategory || activeEmotionCategory;
+  const prof = getEmotionProfile(dispCat);
   const sinceEmo = activeEmotionEnteredAt > 0 ? now - activeEmotionEnteredAt : 99999;
 
-  if (intensity > 0 && activeEmotionSpeaking) {
-    // happy 冒頭の短い笑顔 eye_close アクセント（40〜240ms）
-    if (activeEmotionCategory === 'happy' && sinceEmo >= 40 && sinceEmo <= 240) {
+  if (intensity > 0 && (activeEmotionSpeaking || emotionPreviewActive)) {
+    // 案 4 eyeBlinkPolicy: happy（笑顔閉じ目など既に閉じた感情ベース/目パーツがある場合）は通常まばたきを抑止
+    const dispSlot = displayedEmotionSlot || activeEmotionSlot;
+    const hasCustomClosedEye =
+      prof &&
+      prof.eyeBlinkPolicy === 'suppress_blink' &&
+      Boolean(
+        (dispSlot && dispSlot.eyeKey && lipsyncDecodedImages[dispSlot.eyeKey]) ||
+        (dispSlot && dispSlot.baseKey && lipsyncDecodedImages[dispSlot.baseKey])
+      );
+    if (hasCustomClosedEye) {
+      return 'open';
+    }
+    // パーツ未配置時の happy 冒頭の短い笑顔 eye_close アクセント（40〜240ms）
+    if (dispCat === 'happy' && sinceEmo >= 40 && sinceEmo <= 240) {
       return resolvePartsEyeSlot(pack, 'close');
     }
     // surprised 冒頭 1.0 秒は見開き維持（まばたき抑制）
-    if (activeEmotionCategory === 'surprised' && sinceEmo < 1000) {
+    if (dispCat === 'surprised' && sinceEmo < 1000) {
       return 'open';
     }
   }
@@ -1022,7 +1482,7 @@ function computePartsBlinkEyeSlot(pack, now) {
     lipsyncBlinkStartAt = 0;
   }
 
-  if (intensity > 0 && activeEmotionSpeaking && prof && prof.eyeHalfBias > 0) {
+  if (intensity > 0 && (activeEmotionSpeaking || emotionPreviewActive) && prof && prof.eyeHalfBias > 0) {
     const wave = 0.5 + 0.5 * Math.sin(now * 0.0014);
     if (wave < prof.eyeHalfBias) {
       return resolvePartsEyeSlot(pack, 'half');
@@ -1032,7 +1492,7 @@ function computePartsBlinkEyeSlot(pack, now) {
 }
 
 function renderLipsyncCanvasWithEmotion(mouthSlot, eyeSlot, nowMs = 0, speakingNorm = 0) {
-  if (!avatarLipsyncCanvas || !lipsyncPack) return;
+  if (!avatarLipsyncCanvas) return;
   const ctx = avatarLipsyncCanvas.getContext ? avatarLipsyncCanvas.getContext('2d') : null;
   if (!ctx) return;
 
@@ -1043,17 +1503,22 @@ function renderLipsyncCanvasWithEmotion(mouthSlot, eyeSlot, nowMs = 0, speakingN
   emotionLastFrameAt = now;
   const tSec = now / 1000;
 
+  stepPendingEmotionSwap(now);
+
   const intensity = resolveEmotionExpressionIntensity();
-  const prof = getEmotionProfile(activeEmotionCategory);
+  const targetProf = getEmotionProfile(activeEmotionCategory);
+  const dispCat = displayedEmotionCategory || activeEmotionCategory;
+  const dispProf = getEmotionProfile(dispCat);
+  const dispSlot = dispCat === 'neutral' ? null : (displayedEmotionSlot || buildFallbackEmotionSlot(dispCat));
 
   // 0.25s 線形補間（mouthGain / 枠色 RGB / フェードイン）
   const gainAlpha = Math.min(1, dt / EMOTION_MOUTH_GAIN_LERP_SEC);
-  const targetGain = 1.0 + (prof.mouthGain - 1.0) * intensity;
+  const targetGain = 1.0 + (targetProf.mouthGain - 1.0) * intensity;
   activeEmotionMouthGain += (targetGain - activeEmotionMouthGain) * gainAlpha;
 
   const colorAlpha = Math.min(1, dt / EMOTION_COLOR_LERP_SEC);
   for (let i = 0; i < 3; i++) {
-    activeEmotionCurRgb[i] += (prof.rgb[i] - activeEmotionCurRgb[i]) * colorAlpha;
+    activeEmotionCurRgb[i] += (targetProf.rgb[i] - activeEmotionCurRgb[i]) * colorAlpha;
   }
 
   if (activeEmotionSpeaking) {
@@ -1063,67 +1528,112 @@ function renderLipsyncCanvasWithEmotion(mouthSlot, eyeSlot, nowMs = 0, speakingN
 
   const effIntensity = intensity * activeEmotionFade;
 
-  ctx.save();
-  if (effIntensity > 0.01) {
-    // 案 1 下地: 首元ピボット（下部中央）での微細な呼吸・うなずき・首かしげ（ステッカー揺れ防止）
-    const breath = Math.sin(tSec * 1.65);
-    const sway = Math.sin(tSec * 1.15);
-    const nod = speakingNorm * (ch * 0.01);
-    const rotDeg = (prof.tiltDeg + sway * 0.9) * effIntensity;
-    const ty = (prof.yOffsetPx * (ch / 280) + breath * (ch * 0.004) + nod) * effIntensity;
-    const sy = 1.0 + breath * 0.007 * effIntensity;
-    const zoom =
-      1.05 +
-      (activeEmotionCategory === 'surprised' ? activeEmotionPulse * 0.03 * effIntensity : 0) +
-      (activeEmotionCategory === 'serious' ? 0.02 * effIntensity : 0);
-    const px = cw * 0.5;
-    const py = ch * 0.86;
-    ctx.translate(px, py + ty);
-    ctx.rotate((rotDeg * Math.PI) / 180);
-    ctx.scale(zoom, sy * zoom);
-    ctx.translate(-px, -py);
+  if (typeof ctx.clearRect === 'function') {
+    ctx.clearRect(0, 0, cw, ch);
   }
 
-  if (lipsyncPack.ready_mode === 'parts') {
-    const baseImg = lipsyncDecodedImages.close;
-    if (baseImg) {
-      drawFittedSquareImage(ctx, baseImg, cw, ch);
-      // 案 4 予約: 感情別目パーツがあれば優先描画（まばたき閉目以外）、未配置時は既存パーツへフォールバック
-      const customEyeImg =
-        eyeSlot !== 'close' && activeEmotionSlot && activeEmotionSlot.eyeKey
-          ? lipsyncDecodedImages[activeEmotionSlot.eyeKey]
-          : null;
-      if (customEyeImg) {
-        drawFittedSquareImage(ctx, customEyeImg, cw, ch);
-      } else if (eyeSlot === 'close' && lipsyncDecodedImages.eye_close) {
-        drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_close, cw, ch);
-      } else if (eyeSlot === 'half' && lipsyncDecodedImages.eye_half) {
-        drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_half, cw, ch);
-      }
+  if (lipsyncPack) {
+    ctx.save();
+    if (effIntensity > 0.01 && !isReducedMotionPreferred()) {
+      // 案 1 下地: 首元ピボット（下部中央）での微細な呼吸・うなずき・首かしげ（ステッカー揺れ防止）
+      const breath = Math.sin(tSec * 1.65);
+      const sway = Math.sin(tSec * 1.15);
+      const nod = speakingNorm * (ch * 0.01);
+      const rotDeg = (dispProf.tiltDeg + sway * 0.9) * effIntensity;
+      const ty = (dispProf.yOffsetPx * (ch / 280) + breath * (ch * 0.004) + nod) * effIntensity;
+      const sy = 1.0 + breath * 0.007 * effIntensity;
+      const zoom =
+        1.05 +
+        (dispCat === 'surprised' ? activeEmotionPulse * 0.03 * effIntensity : 0) +
+        (dispCat === 'serious' ? 0.02 * effIntensity : 0);
+      const px = cw * 0.5;
+      const py = ch * 0.86;
+      ctx.translate(px, py + ty);
+      ctx.rotate((rotDeg * Math.PI) / 180);
+      ctx.scale(zoom, sy * zoom);
+      ctx.translate(-px, -py);
+    }
 
-      const customMouthImg =
-        (mouthSlot === 'open' || mouthSlot === 'mid') && activeEmotionSlot && activeEmotionSlot.mouthKey
-          ? lipsyncDecodedImages[activeEmotionSlot.mouthKey]
+    if (lipsyncPack.ready_mode === 'parts') {
+      // Layer 0: ベース絵（完成全体絵ベース方式：emotion_<cat>_base.png → 未配置時は close.png）
+      const customBaseImg =
+        effIntensity > 0.01 && dispSlot && dispSlot.baseKey
+          ? lipsyncDecodedImages[dispSlot.baseKey] || null
           : null;
-      if (customMouthImg) {
-        drawFittedSquareImage(ctx, customMouthImg, cw, ch);
-      } else if (mouthSlot === 'open' && lipsyncDecodedImages.mouth_open) {
-        drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_open, cw, ch);
-      } else if (mouthSlot === 'mid' && lipsyncDecodedImages.mouth_mid) {
-        drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_mid, cw, ch);
-      } else if (mouthSlot === 'small' && lipsyncDecodedImages.mouth_small) {
-        drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_small, cw, ch);
+      const baseImg = customBaseImg || lipsyncDecodedImages.close;
+      if (baseImg) {
+        drawFittedSquareImage(ctx, baseImg, cw, ch);
+
+        // Layer 1: 頬赤み（emotion_<cat>_blush → emotion_blush → プロシージャル頬赤み）
+        drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
+
+        // Layer 2: 独立眉パーツ（まばたきと独立して常に感情眉を維持）
+        const customBrowImg =
+          effIntensity > 0.01 && dispSlot && dispSlot.browKey
+            ? lipsyncDecodedImages[dispSlot.browKey] || null
+            : null;
+        if (customBrowImg) {
+          drawFittedSquareImage(ctx, customBrowImg, cw, ch);
+        }
+
+        // Layer 3: 目パーツ（eyeBlinkPolicy に従い瞬きと調停）
+        const customEyeImg =
+          effIntensity > 0.01 && dispSlot && dispSlot.eyeKey
+            ? lipsyncDecodedImages[dispSlot.eyeKey] || null
+            : null;
+        const suppressNormalBlink =
+          !pendingEmotionSwap &&
+          dispProf.eyeBlinkPolicy === 'suppress_blink' &&
+          Boolean(customEyeImg || customBaseImg);
+
+        if (!suppressNormalBlink && eyeSlot === 'close' && lipsyncDecodedImages.eye_close) {
+          drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_close, cw, ch);
+        } else if (!suppressNormalBlink && eyeSlot === 'half' && lipsyncDecodedImages.eye_half) {
+          drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_half, cw, ch);
+        } else if (customEyeImg) {
+          drawFittedSquareImage(ctx, customEyeImg, cw, ch);
+        }
+
+        // Layer 4: 口パーツ（リップシンク独立・無音時はベース絵または mouth_close の口角基準）
+        const customMouthCloseImg =
+          effIntensity > 0.01 && dispSlot && dispSlot.mouthCloseKey
+            ? lipsyncDecodedImages[dispSlot.mouthCloseKey] || null
+            : null;
+        const customMouthImg =
+          effIntensity > 0.01 && (mouthSlot === 'open' || mouthSlot === 'mid') && dispSlot && dispSlot.mouthKey
+            ? lipsyncDecodedImages[dispSlot.mouthKey] || null
+            : null;
+        if (mouthSlot === 'close') {
+          if (customMouthCloseImg) {
+            drawFittedSquareImage(ctx, customMouthCloseImg, cw, ch);
+          }
+        } else if (customMouthImg) {
+          drawFittedSquareImage(ctx, customMouthImg, cw, ch);
+        } else if (mouthSlot === 'open' && lipsyncDecodedImages.mouth_open) {
+          drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_open, cw, ch);
+        } else if (mouthSlot === 'mid' && lipsyncDecodedImages.mouth_mid) {
+          drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_mid, cw, ch);
+        } else if (mouthSlot === 'small' && lipsyncDecodedImages.mouth_small) {
+          drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_small, cw, ch);
+        }
+      }
+    } else {
+      const img = lipsyncDecodedImages[mouthSlot] || lipsyncDecodedImages.close;
+      if (img) {
+        drawFittedSquareImage(ctx, img, cw, ch);
+        drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
       }
     }
-  } else {
-    const img = lipsyncDecodedImages[mouthSlot] || lipsyncDecodedImages.close;
-    if (img) {
-      drawFittedSquareImage(ctx, img, cw, ch);
-    }
+    ctx.restore();
+  } else if (effIntensity > 0.01) {
+    // リップシンク PNG 未設定環境（MP4 動画のみ等）でも透過キャンバス上へ頬赤みを描画
+    drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
   }
-  ctx.restore();
 
-  // 案 3 感情演出オーバーレイ＋外枠リム（状態優先順位ガード付き）
+  // Layer 5: 案 4 同梱ベクター感情符（または emotion_mark_<id>.png 上書き）
+  drawOption4EmotionMark(ctx, cw, ch, dispProf, dispSlot, tSec, effIntensity);
+
+  // Layer 6: 案 3 感情演出オーバーレイ＋外枠リム（状態優先順位ガード付き）
   drawOption3EmotionOverlay(ctx, cw, ch, tSec, effIntensity);
   applyAvatarEmotionRim(effIntensity, activeEmotionCurRgb);
 }
@@ -1241,30 +1751,22 @@ function detachLipsyncAudioAnalysis() {
 
 function deactivateLipsyncLayer(immediate = false) {
   detachLipsyncAudioAnalysis();
+  const willFadeEmotion =
+    !immediate &&
+    activeEmotionFade > 0.01 &&
+    resolveEmotionExpressionIntensity() > 0 &&
+    typeof requestAnimationFrame === 'function';
   beginEmotionFadeOut(immediate);
   if (lipsyncDeactivateTimer) {
     clearTimeout(lipsyncDeactivateTimer);
     lipsyncDeactivateTimer = null;
   }
-  const hideNow = () => {
-    if (avatarLipsyncCanvas) {
-      avatarLipsyncCanvas.classList.remove('is-active');
-      avatarLipsyncCanvas.dataset.lipsyncSlot = '';
-      avatarLipsyncCanvas.dataset.lipsyncEye = '';
-    }
-    lipsyncCurrentSlot = null;
-    lipsyncCurrentEyeSlot = 'open';
-    lipsyncBlinkStartAt = 0;
-    lipsyncNextBlinkAt = 0;
-  };
   if (immediate) {
-    hideNow();
-  } else {
+    hideLipsyncCanvasIfIdle();
+  } else if (!willFadeEmotion) {
     lipsyncDeactivateTimer = setTimeout(() => {
       lipsyncDeactivateTimer = null;
-      if (!isTtsPipelineActive && !currentTtsAudio) {
-        hideNow();
-      }
+      hideLipsyncCanvasIfIdle();
     }, 280);
   }
 }
@@ -6460,6 +6962,13 @@ window.addEventListener('DOMContentLoaded', async () => {
       const handler = ttsPcmStreamHandlers.get(payload.stream_id);
       if (handler) {
         handler(payload);
+      }
+    });
+    // 案 4 Phase 1a: 設定画面からの純粋な感情表示プレビュー受信（TTS/吹き出しなし） (Issue #128)
+    window.__TAURI__.event.listen('preview-emotion-expression', (event) => {
+      const payload = event?.payload;
+      if (payload && typeof payload === 'object') {
+        startEmotionExpressionPreview(payload);
       }
     });
   }

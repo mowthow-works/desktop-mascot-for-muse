@@ -205,6 +205,8 @@ const toggleMonologueCooldown = document.getElementById('toggle-monologue-cooldo
 const ttsVolumeDisplay = document.getElementById('tts-volume-display');
 const inputTtsEmotionIntensity = document.getElementById('input-tts-emotion-intensity');
 const ttsEmotionIntensityDisplay = document.getElementById('tts-emotion-intensity-display');
+const toggleTtsEmotionMarks = document.getElementById('toggle-tts-emotion-marks');
+const emotionPreviewButtonsWrap = document.getElementById('emotion-preview-buttons');
 const btnTestTts = document.getElementById('btn-test-tts');
 const btnRedetectTtsBridge = document.getElementById('btn-redetect-tts-bridge');
 const btnTestTtsHealth = document.getElementById('btn-test-tts-health');
@@ -634,6 +636,9 @@ async function loadConfigs() {
     if (ttsEmotionIntensityDisplay) {
       ttsEmotionIntensityDisplay.textContent = emoInt === 0 ? '0% (OFF)' : `${emoInt}%`;
     }
+    if (toggleTtsEmotionMarks) {
+      toggleTtsEmotionMarks.checked = ttsCfg.emotion_marks_enabled !== false;
+    }
     if (toggleTtsCoordination) toggleTtsCoordination.checked = ttsCfg.coordination_enabled !== false;
     if (toggleMonologueCooldown) toggleMonologueCooldown.checked = currentSetting.monologue_cooldown_enabled !== false;
     updateTtsEngineUiVisibility();
@@ -924,6 +929,27 @@ if (inputTtsEmotionIntensity) {
     if (ttsEmotionIntensityDisplay) {
       ttsEmotionIntensityDisplay.textContent = v === 0 ? '0% (OFF)' : `${v}%`;
     }
+  });
+}
+
+// 案 4 Phase 1a: 6 感情ライブプレビュー（自プロバイダのみ・無音・吹き出しなし） (Issue #128)
+if (emotionPreviewButtonsWrap) {
+  emotionPreviewButtonsWrap.querySelectorAll('[data-emotion-preview]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const category = btn.getAttribute('data-emotion-preview') || 'neutral';
+      const intensity = Math.max(0, Math.min(100, parseInt(inputTtsEmotionIntensity?.value ?? '100', 10)));
+      const marksEnabled = toggleTtsEmotionMarks ? toggleTtsEmotionMarks.checked : true;
+      try {
+        await invoke('preview_emotion_expression', {
+          category,
+          durationMs: 2400,
+          marksEnabled,
+          intensity,
+        });
+      } catch (err) {
+        console.warn('[Settings] preview_emotion_expression failed:', err);
+      }
+    });
   });
 }
 
@@ -3549,6 +3575,7 @@ btnResetDefaults.addEventListener('click', () => {
   if (ttsVolumeDisplay) ttsVolumeDisplay.textContent = '80%';
   if (inputTtsEmotionIntensity) inputTtsEmotionIntensity.value = 100;
   if (ttsEmotionIntensityDisplay) ttsEmotionIntensityDisplay.textContent = '100%';
+  if (toggleTtsEmotionMarks) toggleTtsEmotionMarks.checked = true;
   if (toggleSttEnabled) toggleSttEnabled.checked = false;
   if (toggleSttAutoSend) toggleSttAutoSend.checked = false;
   if (toggleSttSilenceAutoStop) toggleSttSilenceAutoStop.checked = false;
@@ -3728,6 +3755,7 @@ btnSave.addEventListener('click', async () => {
         0,
         Math.min(100, parseInt(inputTtsEmotionIntensity?.value ?? '100', 10))
       ),
+      emotion_marks_enabled: toggleTtsEmotionMarks ? toggleTtsEmotionMarks.checked : true,
       timeout_sec: Math.max(2, Math.min(60, parseInt(inputTtsTimeout?.value, 10) || 30)),
       voice: inputTtsVoice ? inputTtsVoice.value.trim() : '',
       caption: inputTtsCaption ? inputTtsCaption.value.trim() : '',

@@ -31,10 +31,22 @@ describe('Issue #100: emotion_tags.js 感情タグ解釈層・非読み上げ保
     expect(r1.mouthGain).toBe(1.22);
     expect(r1.emotionSlot).toEqual({
       category: 'happy',
+      baseKey: 'emotion_happy_base',
+      browKey: 'emotion_happy_brow',
       eyeKey: 'emotion_happy_eye',
+      mouthCloseKey: 'emotion_happy_mouth_close',
       mouthKey: 'emotion_happy_mouth',
+      blushKey: 'emotion_happy_blush',
+      sharedBlushKey: 'emotion_blush',
+      markType: 'note',
+      markKey: 'emotion_mark_note',
+      optionalBaseAsset: 'emotion_happy_base.png',
+      optionalBrowAsset: 'emotion_happy_brow.png',
       optionalEyeAsset: 'emotion_happy_eye.png',
+      optionalMouthCloseAsset: 'emotion_happy_mouth_close.png',
       optionalMouthAsset: 'emotion_happy_mouth.png',
+      optionalBlushAsset: 'emotion_happy_blush.png',
+      optionalMarkAsset: 'emotion_mark_note.png',
     });
 
     const rRange = parseEmotionTags('[whisper] ここだけの話だよ。[/whisper]', { engine: 'speech_cpp' });
@@ -78,5 +90,29 @@ describe('Issue #100: emotion_tags.js 感情タグ解釈層・非読み上げ保
 
   it('日本語括弧【重要】や番号記法 [1] は感情タグと誤認して除去しないこと', () => {
     expect(stripEmotionTags('【重要】[1] テストです。')).toBe('【重要】[1] テストです。');
+  });
+
+  it('Issue #128 案4 Phase 1a: 6 感情プロファイルに eyeBlinkPolicy / blushAlpha / markType が統一定義され angry 例外スロットが存在しないこと', () => {
+    expect(EMOTION_PROFILES.neutral.eyeBlinkPolicy).toBe('normal');
+    expect(EMOTION_PROFILES.neutral.blushAlpha).toBe(0);
+    expect(EMOTION_PROFILES.neutral.markType).toBeNull();
+
+    expect(EMOTION_PROFILES.happy.eyeBlinkPolicy).toBe('suppress_blink');
+    expect(EMOTION_PROFILES.happy.blushAlpha).toBeGreaterThan(0);
+    expect(EMOTION_PROFILES.happy.markType).toBe('note');
+
+    expect(EMOTION_PROFILES.gentle.eyeBlinkPolicy).toBe('blink_override');
+    expect(EMOTION_PROFILES.gentle.blushAlpha).toBeGreaterThan(0.5);
+    expect(EMOTION_PROFILES.gentle.markType).toBeNull();
+
+    expect(EMOTION_PROFILES.surprised.markType).toBe('bang');
+    expect(EMOTION_PROFILES.sad.markType).toBe('sweat');
+    expect(EMOTION_PROFILES.serious.markType).toBe('focus');
+
+    // [angry] タグは現行通り serious に正規化され、専用スロット emotion_angry_* を生成しないこと
+    const rAngry = parseEmotionTags('[angry] ここは重要だよ。', { engine: 'speech_cpp' });
+    expect(rAngry.category).toBe('serious');
+    expect(rAngry.emotionSlot.baseKey).toBe('emotion_serious_base');
+    expect(rAngry.emotionSlot.markKey).toBe('emotion_mark_focus');
   });
 });
