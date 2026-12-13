@@ -4385,4 +4385,57 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       delete window.MascotEmotionTags;
     }
   });
+
+  it('Issue #128 案4 Phase 1a: preview-emotion-expression は TTS・吹き出しを伴わずに表示プレビューし、感情符トグル OFF と強度 0% を反映すること', async () => {
+    window.eval(emotionTagsJs);
+    const { invokeMock, eventListeners } = bootMascotForChatTitle({
+      initialChatTitle: '案4プレビュー検証',
+      initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(2200);
+      invokeMock.mockClear();
+
+      const avatarContainer = document.getElementById('avatar-container');
+      const lipsyncCanvas = document.getElementById('avatar-lipsync-canvas');
+      const bubble = document.getElementById('mascot-bubble');
+
+      // 1. happy プレビュー（感情符 ON / 強度 100%）→ TTS や吹き出しを起こさずに感情枠とキャンバスがアクティブ化
+      expect(typeof eventListeners['preview-emotion-expression']).toBe('function');
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 1200, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(avatarContainer.dataset.emotionCategory).toBe('happy');
+      expect(avatarContainer.style.borderColor).not.toBe('');
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(true);
+      expect(bubble.classList.contains('visible')).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalledWith('synthesize_tts_audio', expect.anything());
+
+      // 2. marks_enabled=false でも枠光・カテゴリ表示は維持されること
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'gentle', duration_ms: 1200, marks_enabled: false, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(avatarContainer.dataset.emotionCategory).toBe('gentle');
+      expect(avatarContainer.style.borderColor).not.toBe('');
+
+      // 3. intensity=0 では感情枠が付かないこと
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'surprised', duration_ms: 1200, marks_enabled: true, intensity: 0 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(avatarContainer.style.borderColor).toBe('');
+
+      // 4. neutral プレビューで速やかにクリーン復帰すること
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'neutral', duration_ms: 500, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(avatarContainer.style.borderColor).toBe('');
+    } finally {
+      delete window.MascotEmotionTags;
+    }
+  });
 });

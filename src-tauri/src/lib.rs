@@ -2243,15 +2243,25 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
     let mouth_mid = load_lipsync_png_data_url(dir, &["mouth_mid.png", "mouth_half.png"]);
     let mouth_open = load_lipsync_png_data_url(dir, &["mouth_open.png"]);
 
-    // Stage 3 (Issue #100) 案4 予約: 感情別追加パーツ `emotion_<category>_<part>.png` を自動検出
+    // Stage 3 / Issue #128 案4: 感情別追加パーツ・共通頬赤み・自作感情符を自動検出して一括プリロード
     let mut emotion_parts = std::collections::HashMap::new();
     for cat in ["happy", "gentle", "surprised", "sad", "serious"] {
-        for part in ["eye", "mouth"] {
+        for part in ["base", "brow", "eye", "mouth_close", "mouth", "blush"] {
             let key = format!("emotion_{}_{}", cat, part);
             let fname = format!("{}.png", key);
             if let Some(data_url) = load_lipsync_png_data_url(dir, &[fname.as_str()]) {
                 emotion_parts.insert(key, data_url);
             }
+        }
+    }
+    if let Some(data_url) = load_lipsync_png_data_url(dir, &["emotion_blush.png"]) {
+        emotion_parts.insert("emotion_blush".to_string(), data_url);
+    }
+    for mark in ["note", "bang", "sweat", "focus"] {
+        let key = format!("emotion_mark_{}", mark);
+        let fname = format!("{}.png", key);
+        if let Some(data_url) = load_lipsync_png_data_url(dir, &[fname.as_str()]) {
+            emotion_parts.insert(key, data_url);
         }
     }
 
@@ -2295,6 +2305,40 @@ fn get_lipsync_status(app: AppHandle) -> Result<LipsyncStatus, String> {
     ensure_avatar_seeds(&app);
     let dir = get_writable_avatar_dir(&app).join("lipsync");
     Ok(inspect_lipsync_dir(&dir))
+}
+
+fn validate_preview_emotion_category(raw: &str) -> Result<String, String> {
+    let cat = raw.trim().to_ascii_lowercase();
+    match cat.as_str() {
+        "neutral" | "happy" | "gentle" | "surprised" | "sad" | "serious" => Ok(cat),
+        _ => Err(format!("未対応の感情カテゴリです: {}", raw)),
+    }
+}
+
+/// Issue #128 (案4 Phase 1a): 設定画面を開いている自プロバイダの main ウィンドウのみへ
+/// TTS 発話・吹き出しを伴わない純粋な感情表示プレビューを送出する。
+#[tauri::command]
+fn preview_emotion_expression(
+    app: AppHandle,
+    category: String,
+    duration_ms: Option<u64>,
+    marks_enabled: Option<bool>,
+    intensity: Option<u8>,
+) -> Result<bool, String> {
+    let valid_cat = validate_preview_emotion_category(&category)?;
+    let clamped_duration = duration_ms.unwrap_or(2400).clamp(500, 6000);
+    let clamped_intensity = intensity.map(|v| v.min(100));
+    if let Some(main_win) = app.get_webview_window("main") {
+        let payload = serde_json::json!({
+            "category": valid_cat,
+            "duration_ms": clamped_duration,
+            "marks_enabled": marks_enabled,
+            "intensity": clamped_intensity,
+        });
+        let _ = main_win.emit("preview-emotion-expression", payload);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -7683,6 +7727,7 @@ pub fn run() {
             get_lipsync_status,
             get_lipsync_pack,
             save_lipsync_image,
+            preview_emotion_expression,
             get_mcp_status,
             update_mcp_config,
             regenerate_mcp_token,
@@ -8566,21 +8611,44 @@ mod tests {
         // Issue #100 案4 予約: 感情別追加パーツ未配置時は空マップ
         assert!(pack_parts.emotion_parts.is_empty());
 
-        // Issue #100 案4 予約: emotion_<category>_<part>.png 配置時は emotion_parts へ自動読込
+        // Issue #100 / Issue #128 案4: 拡張スロット（base / brow / eye / mouth_close / mouth / blush / mark）自動読込と angry 裏口不在検証
         fs::write(tmp_dir.join("emotion_happy_eye.png"), fake_png).unwrap();
         fs::write(tmp_dir.join("emotion_sad_mouth.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_happy_base.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_sad_brow.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_happy_mouth_close.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_blush.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_mark_note.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_angry_base.png"), fake_png).unwrap();
         let pack_with_emo = load_lipsync_pack_from_dir(&tmp_dir);
-        assert_eq!(pack_with_emo.emotion_parts.len(), 2);
-        assert!(pack_with_emo
-            .emotion_parts
-            .get("emotion_happy_eye")
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
-        assert!(pack_with_emo
-            .emotion_parts
-            .get("emotion_sad_mouth")
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
+        assert_eq!(pack_with_emo.emotion_parts.len(), 7);
+        for key in [
+            "emotion_happy_eye",
+            "emotion_sad_mouth",
+            "emotion_happy_base",
+            "emotion_sad_brow",
+            "emotion_happy_mouth_close",
+            "emotion_blush",
+            "emotion_mark_note",
+        ] {
+            assert!(
+                pack_with_emo
+                    .emotion_parts
+                    .get(key)
+                    .unwrap()
+                    .starts_with("data:image/png;base64,"),
+                "missing emotion slot: {}",
+                key
+            );
+        }
+        assert!(!pack_with_emo.emotion_parts.contains_key("emotion_angry_base"));
+
+        // プレビュー感情カテゴリ検証（6 感情のみ許可、angry は拒否）
+        for valid in ["neutral", "happy", "gentle", "surprised", "sad", "serious"] {
+            assert_eq!(validate_preview_emotion_category(valid).unwrap(), valid);
+        }
+        assert!(validate_preview_emotion_category("angry").is_err());
+        assert!(validate_preview_emotion_category("unknown").is_err());
 
         // 目パーツのみ（口パーツなし）でも parts モードになること
         let eye_only_dir = tmp_dir.join("eye_only");

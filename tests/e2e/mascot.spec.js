@@ -749,6 +749,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       endpoint_url: 'http://127.0.0.1:18080/tts',
       volume: 65,
       emotion_expression_intensity: 100,
+      emotion_marks_enabled: true,
       timeout_sec: 20,
       voice: '',
       caption: '',
@@ -1954,5 +1955,93 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.locator('#btn-remove-voice-design-model').click();
     await expect(page.locator('#btn-setup-voice-design-model')).toBeVisible();
     await expect(page.locator('#btn-voice-creator-generate')).toBeDisabled();
+  });
+
+  test('Issue #128 案4 Phase 1a: 設定画面の感情符 ON/OFF トグル保存と 6 感情ライブプレビュー送出が機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__TAURI_INVOKED__ = [];
+      window.__SAVED_SETTING__ = null;
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_provider_info') {
+              return {
+                key: 'muse',
+                display_name: 'Muse',
+                default_avatar_name: 'ラッキー',
+                capabilities: { supports_usage_limit: true, supports_live_quotes: true },
+              };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return {
+                setting: {
+                  tts: {
+                    enabled: true,
+                    engine: 'speech_cpp',
+                    speech_model: 'irodori-tts-v5-mf:q8_0',
+                    emotion_expression_intensity: 85,
+                    emotion_marks_enabled: true,
+                  },
+                },
+                quotes: { touch_reactions: ['はーい'], default_idle_quotes: ['待機中'] },
+              };
+            }
+            if (cmd === 'get_speech_cpp_environment') {
+              return {
+                binary_installed: true,
+                fetched_models: ['irodori-tts-v5-mf:q8_0'],
+                voice_design_model_fetched: false,
+                devices: ['Vulkan1'],
+                recommended_device: 'Vulkan1',
+                host_running: true,
+                voices: [],
+              };
+            }
+            if (cmd === 'save_plugin_configs') {
+              window.__SAVED_SETTING__ = args?.setting || null;
+              return true;
+            }
+            if (cmd === 'preview_emotion_expression') return true;
+            if (cmd === 'get_lipsync_status') return { ready_mode: 'incomplete' };
+            if (cmd === 'get_mcp_status') return { enabled: false };
+            if (cmd === 'get_challenge_status') return { blocked: false };
+            if (cmd === 'get_gadget_config') return { mascot_scale: 'standard' };
+            if (cmd === 'get_autostart_status') return false;
+            return null;
+          },
+        },
+        event: { listen: async () => () => {} },
+        window: { getCurrentWindow: () => ({ close: async () => {} }) },
+      };
+    });
+
+    await page.setViewportSize({ width: 700, height: 1100 });
+    await page.goto('/settings.html');
+
+    // 感情符トグルは初期 ON、プレビューボタンは厳密に 6 感情のみ（angry ボタンなし）
+    const marksToggle = page.locator('#toggle-tts-emotion-marks');
+    await expect(marksToggle).toBeChecked();
+    const previewBtns = page.locator('#emotion-preview-buttons [data-emotion-preview]');
+    await expect(previewBtns).toHaveCount(6);
+    await expect(page.locator('#emotion-preview-buttons [data-emotion-preview="angry"]')).toHaveCount(0);
+
+    // 嬉しいプレビュー（ON / 強度 85%）→ preview_emotion_expression が送出されること
+    await page.locator('#emotion-preview-buttons [data-emotion-preview="happy"]').click();
+    const call1 = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(call1.args).toMatchObject({ category: 'happy', marksEnabled: true, intensity: 85 });
+
+    // トグルを OFF にして真剣プレビュー → marksEnabled: false で送出され、保存すると emotion_marks_enabled: false が永続化されること
+    await marksToggle.uncheck();
+    await page.locator('#emotion-preview-buttons [data-emotion-preview="serious"]').click();
+    const call2 = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(call2.args).toMatchObject({ category: 'serious', marksEnabled: false, intensity: 85 });
+
+    await page.locator('#btn-save').click();
+    await expect.poll(() => page.evaluate(() => window.__SAVED_SETTING__?.tts?.emotion_marks_enabled)).toBe(false);
   });
 });
