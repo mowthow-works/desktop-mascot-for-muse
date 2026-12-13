@@ -12,11 +12,12 @@ use crate::speech_core::{
     query_live_gpu_vram_mib, query_speech_binary_version, required_vram_mib_for_model,
     resolve_speech_exe_path, select_best_speech_device, shared_speech_data_root, shared_voices_dir,
     speech_host_info_file_path, validate_and_normalize_speech_model, AddVoiceRequest, CancelRequest,
-    PlaybackAcquireRequest, PlaybackLeaseGrant, PlaybackLeaseRenew, PlaybackReleaseRequest,
-    PlaybackRenewRequest, PlaybackTurnManager, PrioritySynthQueue, ReconfigureRequest,
-    SpeakRequest, SpeechDevice, SpeechHostStatus, SpeechWorkerProcess, SynthSlotAcquireOutcome,
-    DEFAULT_PREEMPT_GRACE_SEC, DEFAULT_SPEECH_MODEL, DEFAULT_SYNTH_QUEUE_MAX_SIZE,
-    IPC_PROTOCOL_VERSION, WORKER_BACKOFF_DELAYS_MS, WORKER_MAX_CONSECUTIVE_FAILURES,
+    PlaybackAcquireRequest, PlaybackLeaseGrant, PlaybackLeaseRenew, PlaybackLeaseWatchResult,
+    PlaybackReleaseRequest, PlaybackRenewRequest, PlaybackTurnManager, PrioritySynthQueue,
+    ReconfigureRequest, SpeakRequest, SpeechDevice, SpeechHostStatus, SpeechWorkerProcess,
+    SynthSlotAcquireOutcome, DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC, DEFAULT_PREEMPT_GRACE_SEC,
+    DEFAULT_SPEECH_MODEL, DEFAULT_SYNTH_QUEUE_MAX_SIZE, IPC_PROTOCOL_VERSION,
+    WORKER_BACKOFF_DELAYS_MS, WORKER_MAX_CONSECUTIVE_FAILURES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -215,6 +216,7 @@ impl SpeechCoordinator {
     pub fn signal_shutdown(&self) {
         self.host_shutdown_flag.store(true, Ordering::Release);
         let _ = self.synth_queue.cancel_all();
+        self.playback_turns.notify_shutdown();
     }
 
     fn ensure_worker_ready(&self, worker_guard: &mut Option<SpeechWorkerProcess>) -> Result<(), String> {
@@ -447,6 +449,7 @@ impl SpeechCoordinator {
     pub fn status(&self) -> SpeechHostStatus {
         let (queue_depth, active_synth_client) = self.synth_queue.queue_depth_and_active();
         let active_lease = self.playback_turns.active_info();
+        let playback_waiter_count = self.playback_turns.waiter_count();
         let st = self.state.lock().unwrap();
         let vram_required_mib = required_vram_mib_for_model(&st.model);
         SpeechHostStatus {
@@ -460,6 +463,7 @@ impl SpeechCoordinator {
             queue_depth,
             active_synth_client,
             active_lease,
+            playback_waiter_count,
             loaded_voices: st.loaded_voices.clone(),
             last_error: st.last_error.clone(),
             vram_free_mib: st.vram_free_mib,
@@ -480,6 +484,16 @@ impl SpeechCoordinator {
 
     pub fn release_playback_turn(&self, req: PlaybackReleaseRequest) -> bool {
         self.playback_turns.release(&req.lease_id)
+    }
+
+    pub fn watch_playback_turn(&self, lease_id: &str, timeout_sec: f64) -> PlaybackLeaseWatchResult {
+        let clamped = if timeout_sec.is_finite() {
+            timeout_sec.clamp(0.1, 25.0)
+        } else {
+            DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC
+        };
+        self.playback_turns
+            .watch(lease_id, Duration::from_secs_f64(clamped))
     }
 
     pub fn add_voice(&self, req: AddVoiceRequest) -> Result<(), String> {
@@ -632,6 +646,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -650,7 +665,29 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
         return Err("malformed request line".to_string());
     }
     let method = parts[0].to_ascii_uppercase();
-    let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
+    let (path_raw, query_raw) = match parts[1].split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (parts[1], None),
+    };
+    let path = path_raw.to_string();
+    let mut query = HashMap::new();
+    if let Some(q) = query_raw {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = urlencoding::decode(k_raw)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| k_raw.to_string());
+            let v = urlencoding::decode(v_raw)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| v_raw.to_string());
+            if !k.is_empty() {
+                query.insert(k, v);
+            }
+        }
+    }
 
     let mut headers = HashMap::new();
     let mut content_length: usize = 0;
@@ -689,6 +726,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
     Ok(ParsedHttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -869,6 +907,32 @@ fn handle_http_connection(
             };
             let ok = coordinator.release_playback_turn(parsed);
             write_json_response(&mut stream, 200, "OK", &serde_json::json!({ "ok": ok }));
+        }
+        ("GET", "/v1/playback/watch") => {
+            let lease_id = req
+                .query
+                .get("lease_id")
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if lease_id.is_empty() {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({ "error": "missing lease_id query parameter" }),
+                );
+                return;
+            }
+            let timeout_sec = req
+                .query
+                .get("timeout_sec")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC)
+                .clamp(0.1, 25.0);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs_f64(timeout_sec + 5.0)));
+            let res = coordinator.watch_playback_turn(lease_id, timeout_sec);
+            write_json_response(&mut stream, 200, "OK", &res);
         }
         ("POST", "/v1/voices/add") => {
             let parsed: AddVoiceRequest = match serde_json::from_slice(&req.body) {
@@ -1440,6 +1504,42 @@ pub fn client_release_playback_turn(lease_id: &str) -> Result<bool, String> {
     Ok(ok)
 }
 
+pub fn client_watch_playback_turn(
+    lease_id: &str,
+    timeout_sec: f64,
+) -> Result<PlaybackLeaseWatchResult, String> {
+    let Some(info) = read_speech_host_info() else {
+        return Err("speech-host is not running".to_string());
+    };
+    check_ipc_protocol_compatibility(info.ipc_protocol_version)?;
+    let clamped = if timeout_sec.is_finite() {
+        timeout_sec.clamp(0.1, 25.0)
+    } else {
+        DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC
+    };
+    let path = format!(
+        "/v1/playback/watch?lease_id={}&timeout_sec={}",
+        urlencoding::encode(lease_id),
+        clamped
+    );
+    let http_timeout = Duration::from_secs_f64(clamped + 5.0);
+    let resp = send_host_http_request(
+        info.port,
+        &info.token,
+        IPC_PROTOCOL_VERSION,
+        "GET",
+        &path,
+        None,
+        http_timeout,
+    )?;
+    check_client_response_protocol(&resp)?;
+    if resp.status_code != 200 {
+        return Err(format!("playback watch failed: HTTP {}", resp.status_code));
+    }
+    serde_json::from_slice::<PlaybackLeaseWatchResult>(&resp.body)
+        .map_err(|e| format!("PlaybackLeaseWatchResult parse error: {}", e))
+}
+
 pub fn client_add_voice_if_running(name: &str, path: &Path) -> Result<(), String> {
     let Some(info) = read_speech_host_info() else {
         return Ok(());
@@ -1628,6 +1728,188 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reconf_resp.status_code, 400);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn host_ipc_playback_watch_wakes_immediately_on_barge_in_and_reports_waiter_count() {
+        let coord = SpeechCoordinator::new(Some("irodori-tts-v5-mf:q8_0"), None);
+        let token = "test-watch-token-987654".to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        let server = start_host_http_server(coord.clone(), token.clone(), flag).expect("start server");
+
+        // 1. lease_id なしの /v1/playback/watch は 400
+        let bad_watch = send_host_http_request(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "GET",
+            "/v1/playback/watch?timeout_sec=1",
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(bad_watch.status_code, 400);
+
+        // 2. Monologue がリース取得 → watch 中に Reply が来たら即座に preempted=true で起床
+        let mono_body = serde_json::to_vec(&PlaybackAcquireRequest {
+            client_id: "gemini".to_string(),
+            priority: TtsPriority::Monologue,
+            lease_sec: Some(10.0),
+            max_wait_sec: Some(5.0),
+        })
+        .unwrap();
+        let mono_resp = send_host_http_request(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "POST",
+            "/v1/playback/acquire",
+            Some(&mono_body),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let mono_grant: PlaybackLeaseGrant = serde_json::from_slice(&mono_resp.body).unwrap();
+        let mono_lease = mono_grant.lease_id.expect("mono lease");
+
+        let port_w = server.port;
+        let tok_w = token.clone();
+        let watch_path = format!("/v1/playback/watch?lease_id={}&timeout_sec=5", mono_lease);
+        let h_watch = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let resp = send_host_http_request(
+                port_w,
+                &tok_w,
+                IPC_PROTOCOL_VERSION,
+                "GET",
+                &watch_path,
+                None,
+                Duration::from_secs(8),
+            )
+            .unwrap();
+            (resp, t0.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Reply を別スレッドで投入
+        let port_r = server.port;
+        let tok_r = token.clone();
+        let h_reply = std::thread::spawn(move || {
+            let body = serde_json::to_vec(&PlaybackAcquireRequest {
+                client_id: "muse".to_string(),
+                priority: TtsPriority::Reply,
+                lease_sec: Some(10.0),
+                max_wait_sec: Some(5.0),
+            })
+            .unwrap();
+            send_host_http_request(
+                port_r,
+                &tok_r,
+                IPC_PROTOCOL_VERSION,
+                "POST",
+                "/v1/playback/acquire",
+                Some(&body),
+                Duration::from_secs(8),
+            )
+            .unwrap()
+        });
+
+        let (watch_resp, watch_elapsed) = h_watch.join().unwrap();
+        assert_eq!(watch_resp.status_code, 200);
+        let watch_res: PlaybackLeaseWatchResult = serde_json::from_slice(&watch_resp.body).unwrap();
+        assert_eq!(watch_res.status, "preempted");
+        assert!(watch_res.preempted);
+        assert!(watch_elapsed < Duration::from_millis(400));
+
+        // Monologue を解放して Reply に引き継ぎ
+        let rel_body = serde_json::to_vec(&PlaybackReleaseRequest {
+            lease_id: mono_lease,
+        })
+        .unwrap();
+        let _ = send_host_http_request(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "POST",
+            "/v1/playback/release",
+            Some(&rel_body),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let reply_resp = h_reply.join().unwrap();
+        let reply_grant: PlaybackLeaseGrant = serde_json::from_slice(&reply_resp.body).unwrap();
+        assert_eq!(reply_grant.status, "acquired");
+        let reply_lease = reply_grant.lease_id.expect("reply lease");
+
+        // 3. Reply 保持中に別 Reply が短タイムアウトで待機 → playback_waiter_count >= 1 を観測でき、
+        //    タイムアウト時は skipped / fallback_play=false が返ること
+        let port_r2 = server.port;
+        let tok_r2 = token.clone();
+        let h_waiter = std::thread::spawn(move || {
+            let body = serde_json::to_vec(&PlaybackAcquireRequest {
+                client_id: "gemini".to_string(),
+                priority: TtsPriority::Reply,
+                lease_sec: Some(10.0),
+                max_wait_sec: Some(0.25),
+            })
+            .unwrap();
+            send_host_http_request(
+                port_r2,
+                &tok_r2,
+                IPC_PROTOCOL_VERSION,
+                "POST",
+                "/v1/playback/acquire",
+                Some(&body),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        let st_resp = send_host_http_request(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "GET",
+            "/v1/status",
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let st: SpeechHostStatus = serde_json::from_slice(&st_resp.body).unwrap();
+        assert_eq!(st.playback_waiter_count, 1);
+
+        let waiter_resp = h_waiter.join().unwrap();
+        assert_eq!(waiter_resp.status_code, 200);
+        let waiter_grant: PlaybackLeaseGrant = serde_json::from_slice(&waiter_resp.body).unwrap();
+        assert_eq!(waiter_grant.status, "skipped");
+        assert!(!waiter_grant.fallback_play);
+
+        // 4. watch 接続中に signal_shutdown() → 即座に status="shutdown" で返る
+        let port_w2 = server.port;
+        let tok_w2 = token.clone();
+        let watch_path2 = format!("/v1/playback/watch?lease_id={}&timeout_sec=5", reply_lease);
+        let h_watch2 = std::thread::spawn(move || {
+            send_host_http_request(
+                port_w2,
+                &tok_w2,
+                IPC_PROTOCOL_VERSION,
+                "GET",
+                &watch_path2,
+                None,
+                Duration::from_secs(8),
+            )
+            .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        coord.signal_shutdown();
+        let w2_resp = h_watch2.join().unwrap();
+        assert_eq!(w2_resp.status_code, 200);
+        let w2: PlaybackLeaseWatchResult = serde_json::from_slice(&w2_resp.body).unwrap();
+        assert_eq!(w2.status, "shutdown");
 
         server.shutdown();
     }

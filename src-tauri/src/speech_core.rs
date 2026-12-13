@@ -35,13 +35,16 @@ pub const ALLOWED_SPEECH_MODELS: &[&str] = &[SPEECH_MODEL_Q8_0, SPEECH_MODEL_F16
 
 pub const DEFAULT_MONOLOGUE_MAX_WAIT_SEC: f64 = 30.0;
 pub const MAX_MONOLOGUE_WAIT_CAP_SEC: f64 = 60.0;
-pub const DEFAULT_PRIORITY_MAX_WAIT_SEC: f64 = 120.0;
+pub const DEFAULT_PRIORITY_MAX_WAIT_SEC: f64 = 60.0;
 pub const MAX_PRIORITY_WAIT_CAP_SEC: f64 = 300.0;
 pub const DEFAULT_SYNTH_QUEUE_MAX_SIZE: usize = 32;
 pub const DEFAULT_PLAYBACK_LEASE_SEC: f64 = 15.0;
 pub const MIN_PLAYBACK_LEASE_SEC: f64 = 1.0;
 pub const MAX_PLAYBACK_LEASE_SEC: f64 = 30.0;
 pub const DEFAULT_PREEMPT_GRACE_SEC: f64 = 1.0;
+pub const DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC: f64 = 10.0;
+pub const MIN_PLAYBACK_WATCH_TIMEOUT_SEC: f64 = 0.05;
+pub const MAX_PLAYBACK_WATCH_TIMEOUT_SEC: f64 = 25.0;
 
 pub const WORKER_BACKOFF_DELAYS_MS: &[u64] = &[1000, 3000, 10000];
 pub const WORKER_MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -525,6 +528,8 @@ pub struct SpeechHostStatus {
     pub queue_depth: usize,
     pub active_synth_client: Option<String>,
     pub active_lease: Option<ActiveLeaseInfo>,
+    #[serde(default)]
+    pub playback_waiter_count: usize,
     pub loaded_voices: Vec<String>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -948,6 +953,7 @@ struct PlaybackTurnInner {
     seq: u64,
     waiters: BinaryHeap<LeaseWaiter>,
     preempt_grace: Duration,
+    shutdown: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -966,6 +972,13 @@ pub struct PlaybackLeaseRenew {
     pub expires_in_sec: Option<f64>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlaybackLeaseWatchResult {
+    pub status: String, // "active" | "preempted" | "expired" | "shutdown"
+    pub preempted: bool,
+    pub expires_in_sec: Option<f64>,
+}
+
 pub struct PlaybackTurnManager {
     inner: Mutex<PlaybackTurnInner>,
     cond: Condvar,
@@ -979,6 +992,7 @@ impl PlaybackTurnManager {
                 seq: 0,
                 waiters: BinaryHeap::new(),
                 preempt_grace: Duration::from_secs_f64(preempt_grace_sec.max(0.05)),
+                shutdown: false,
             }),
             cond: Condvar::new(),
         }
@@ -1036,17 +1050,19 @@ impl PlaybackTurnManager {
         }
     }
 
-    fn maybe_barge_in(inner: &mut PlaybackTurnInner, req_prio: TtsPriority, now: Instant) {
+    fn maybe_barge_in(inner: &mut PlaybackTurnInner, req_prio: TtsPriority, now: Instant) -> bool {
         if req_prio != TtsPriority::Reply {
-            return;
+            return false;
         }
         let grace = inner.preempt_grace;
         if let Some(ref mut active) = inner.active {
             if active.priority == TtsPriority::Monologue && !active.preempted {
                 active.preempted = true;
                 active.preempt_deadline = Some(active.expires_at.min(now + grace));
+                return true;
             }
         }
+        false
     }
 
     fn grant_locked(
@@ -1085,6 +1101,15 @@ impl PlaybackTurnManager {
         let deadline = Instant::now() + wait_limit;
 
         let mut g = self.inner.lock().unwrap();
+        if g.shutdown {
+            return PlaybackLeaseGrant {
+                status: "skipped".to_string(),
+                lease_id: None,
+                expires_in_sec: None,
+                preempted: false,
+                fallback_play: false,
+            };
+        }
         let now = Instant::now();
         Self::prune_expired(&mut g, now);
         Self::prune_cancelled(&mut g.waiters);
@@ -1093,7 +1118,7 @@ impl PlaybackTurnManager {
             return Self::grant_locked(&mut g, clean_client, req.priority, lease, now);
         }
 
-        Self::maybe_barge_in(&mut g, req.priority, now);
+        let _ = Self::maybe_barge_in(&mut g, req.priority, now);
         self.cond.notify_all();
 
         g.seq = g.seq.saturating_add(1);
@@ -1110,6 +1135,19 @@ impl PlaybackTurnManager {
             Self::prune_expired(&mut g, now);
             Self::prune_cancelled(&mut g.waiters);
 
+            if g.shutdown {
+                cancelled.store(true, Ordering::Release);
+                Self::prune_cancelled(&mut g.waiters);
+                self.cond.notify_all();
+                return PlaybackLeaseGrant {
+                    status: "skipped".to_string(),
+                    lease_id: None,
+                    expires_in_sec: None,
+                    preempted: false,
+                    fallback_play: false,
+                };
+            }
+
             if g.active.is_none() {
                 if let Some(top) = g.waiters.peek() {
                     if top.seq == my_seq {
@@ -1119,27 +1157,22 @@ impl PlaybackTurnManager {
                 }
             }
 
-            Self::maybe_barge_in(&mut g, req.priority, now);
+            if Self::maybe_barge_in(&mut g, req.priority, now) {
+                self.cond.notify_all();
+            }
 
             if now >= deadline {
                 cancelled.store(true, Ordering::Release);
                 Self::prune_cancelled(&mut g.waiters);
                 self.cond.notify_all();
-                if req.priority == TtsPriority::Monologue {
-                    return PlaybackLeaseGrant {
-                        status: "skipped".to_string(),
-                        lease_id: None,
-                        expires_in_sec: None,
-                        preempted: false,
-                        fallback_play: false,
-                    };
-                }
+                // Issue #119: 相手が有効リースを保持したまま待機上限へ達した場合は
+                // 無ロック被せ再生（fallback_play: true）を返さず安全にスキップする。
                 return PlaybackLeaseGrant {
-                    status: "fallback_play".to_string(),
+                    status: "skipped".to_string(),
                     lease_id: None,
                     expires_in_sec: None,
                     preempted: false,
-                    fallback_play: true,
+                    fallback_play: false,
                 };
             }
 
@@ -1157,6 +1190,83 @@ impl PlaybackTurnManager {
             let (guard, _) = self.cond.wait_timeout(g, next_wake).unwrap();
             g = guard;
         }
+    }
+
+    pub fn watch(&self, lease_id: &str, timeout: Duration) -> PlaybackLeaseWatchResult {
+        let clamped_sec = timeout
+            .as_secs_f64()
+            .clamp(MIN_PLAYBACK_WATCH_TIMEOUT_SEC, MAX_PLAYBACK_WATCH_TIMEOUT_SEC);
+        let deadline = Instant::now() + Duration::from_secs_f64(clamped_sec);
+
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            Self::prune_expired(&mut g, now);
+
+            if g.shutdown {
+                return PlaybackLeaseWatchResult {
+                    status: "shutdown".to_string(),
+                    preempted: false,
+                    expires_in_sec: None,
+                };
+            }
+
+            match g.active {
+                Some(ref active) if active.lease_id == lease_id => {
+                    if active.preempted {
+                        let rem = active
+                            .preempt_deadline
+                            .unwrap_or(active.expires_at)
+                            .saturating_duration_since(now)
+                            .as_secs_f64();
+                        return PlaybackLeaseWatchResult {
+                            status: "preempted".to_string(),
+                            preempted: true,
+                            expires_in_sec: Some(rem),
+                        };
+                    }
+                    if now >= deadline {
+                        let rem = active.expires_at.saturating_duration_since(now).as_secs_f64();
+                        return PlaybackLeaseWatchResult {
+                            status: "active".to_string(),
+                            preempted: false,
+                            expires_in_sec: Some(rem),
+                        };
+                    }
+                    let mut next_wake = deadline - now;
+                    let until_exp = active
+                        .expires_at
+                        .saturating_duration_since(now)
+                        .max(Duration::from_millis(5));
+                    if until_exp < next_wake {
+                        next_wake = until_exp;
+                    }
+                    let (guard, _) = self.cond.wait_timeout(g, next_wake).unwrap();
+                    g = guard;
+                }
+                _ => {
+                    return PlaybackLeaseWatchResult {
+                        status: "expired".to_string(),
+                        preempted: false,
+                        expires_in_sec: None,
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn notify_shutdown(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.shutdown = true;
+        self.cond.notify_all();
+    }
+
+    pub fn waiter_count(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.waiters
+            .iter()
+            .filter(|w| !w.cancelled.load(Ordering::Acquire))
+            .count()
     }
 
     pub fn renew(&self, req: &PlaybackRenewRequest) -> PlaybackLeaseRenew {
@@ -2451,6 +2561,198 @@ mod tests {
         assert_eq!(g2.status, "acquired");
         let lease2 = g2.lease_id.unwrap();
         assert!(mgr.release(&lease2));
+    }
+
+    #[test]
+    fn test_playback_turn_long_reply_waits_without_fallback_play() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mgr = Arc::new(PlaybackTurnManager::new(0.2));
+        let active_playing = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        // 1. Gemini が長文 reply の再生ターンを獲得し、複数回 renew しながら再生し続ける
+        let g1 = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "gemini".to_string(),
+            priority: TtsPriority::Reply,
+            lease_sec: Some(2.0),
+            max_wait_sec: Some(5.0),
+        });
+        assert_eq!(g1.status, "acquired");
+        assert!(!g1.fallback_play);
+        let lease1 = g1.lease_id.clone().unwrap();
+        active_playing.fetch_add(1, Ordering::SeqCst);
+        max_concurrent.fetch_max(active_playing.load(Ordering::SeqCst), Ordering::SeqCst);
+
+        // 2. Muse が reply を要求して待機開始
+        let mgr_b = mgr.clone();
+        let active_b = active_playing.clone();
+        let max_b = max_concurrent.clone();
+        let h_muse = std::thread::spawn(move || {
+            let g2 = mgr_b.acquire(&PlaybackAcquireRequest {
+                client_id: "muse".to_string(),
+                priority: TtsPriority::Reply,
+                lease_sec: Some(2.0),
+                max_wait_sec: Some(5.0),
+            });
+            if g2.status == "acquired" {
+                let cur = active_b.fetch_add(1, Ordering::SeqCst) + 1;
+                max_b.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                active_b.fetch_sub(1, Ordering::SeqCst);
+                if let Some(ref lid) = g2.lease_id {
+                    mgr_b.release(lid);
+                }
+            }
+            g2
+        });
+
+        // 待機中であることを waiter_count で観測しつつ 3 回 renew
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(mgr.waiter_count(), 1);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(60));
+            let ren = mgr.renew(&PlaybackRenewRequest {
+                lease_id: lease1.clone(),
+                extend_sec: Some(2.0),
+            });
+            assert!(ren.ok);
+            assert!(!ren.preempted); // reply 同士ではバージインされない
+        }
+
+        // Gemini が再生完了して解放
+        active_playing.fetch_sub(1, Ordering::SeqCst);
+        assert!(mgr.release(&lease1));
+
+        let g2 = h_muse.join().unwrap();
+        assert_eq!(g2.status, "acquired");
+        assert!(!g2.fallback_play);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.waiter_count(), 0);
+    }
+
+    #[test]
+    fn test_playback_turn_wait_timeout_never_returns_fallback_play() {
+        let mgr = Arc::new(PlaybackTurnManager::new(0.2));
+
+        let g1 = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "gemini".to_string(),
+            priority: TtsPriority::Reply,
+            lease_sec: Some(10.0),
+            max_wait_sec: Some(5.0),
+        });
+        assert_eq!(g1.status, "acquired");
+        let lease1 = g1.lease_id.unwrap();
+
+        // Reply / Notice ともに待機タイムアウト時は skipped かつ fallback_play=false であること
+        let g_reply_timeout = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "muse".to_string(),
+            priority: TtsPriority::Reply,
+            lease_sec: Some(10.0),
+            max_wait_sec: Some(0.12),
+        });
+        assert_eq!(g_reply_timeout.status, "skipped");
+        assert!(!g_reply_timeout.fallback_play);
+        assert!(g_reply_timeout.lease_id.is_none());
+
+        let g_notice_timeout = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "muse".to_string(),
+            priority: TtsPriority::Notice,
+            lease_sec: Some(10.0),
+            max_wait_sec: Some(0.12),
+        });
+        assert_eq!(g_notice_timeout.status, "skipped");
+        assert!(!g_notice_timeout.fallback_play);
+        assert!(g_notice_timeout.lease_id.is_none());
+
+        assert!(mgr.release(&lease1));
+    }
+
+    #[test]
+    fn test_playback_turn_owner_crash_releases_via_ttl() {
+        let mgr = Arc::new(PlaybackTurnManager::new(0.2));
+
+        // 最小リース長 (1.0s) で取得し、release も renew も行わない（クラッシュ想定）
+        let g1 = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "gemini".to_string(),
+            priority: TtsPriority::Reply,
+            lease_sec: Some(1.0),
+            max_wait_sec: Some(2.0),
+        });
+        assert_eq!(g1.status, "acquired");
+
+        let started = Instant::now();
+        let g2 = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "muse".to_string(),
+            priority: TtsPriority::Reply,
+            lease_sec: Some(2.0),
+            max_wait_sec: Some(3.0),
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(g2.status, "acquired");
+        assert!(!g2.fallback_play);
+        assert!(elapsed >= Duration::from_millis(850));
+        assert!(elapsed < Duration::from_millis(2500));
+        assert!(mgr.release(&g2.lease_id.unwrap()));
+    }
+
+    #[test]
+    fn test_playback_turn_watch_immediate_barge_in_and_shutdown() {
+        let mgr = Arc::new(PlaybackTurnManager::new(0.3));
+
+        // 1. Monologue がリース獲得 → watch が reply 割込みで即座に preempted を返すこと
+        let g1 = mgr.acquire(&PlaybackAcquireRequest {
+            client_id: "gemini".to_string(),
+            priority: TtsPriority::Monologue,
+            lease_sec: Some(10.0),
+            max_wait_sec: Some(5.0),
+        });
+        let lease1 = g1.lease_id.unwrap();
+
+        let mgr_w = mgr.clone();
+        let lease1_w = lease1.clone();
+        let h_watch = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = mgr_w.watch(&lease1_w, Duration::from_secs(5));
+            (res, t0.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let mgr_r = mgr.clone();
+        let h_reply = std::thread::spawn(move || {
+            mgr_r.acquire(&PlaybackAcquireRequest {
+                client_id: "muse".to_string(),
+                priority: TtsPriority::Reply,
+                lease_sec: Some(10.0),
+                max_wait_sec: Some(5.0),
+            })
+        });
+
+        let (watch_res, watch_elapsed) = h_watch.join().unwrap();
+        assert_eq!(watch_res.status, "preempted");
+        assert!(watch_res.preempted);
+        assert!(watch_elapsed < Duration::from_millis(250));
+
+        // Monologue 側が即時 release → Reply がすぐ取得できる
+        assert!(mgr.release(&lease1));
+        let g2 = h_reply.join().unwrap();
+        assert_eq!(g2.status, "acquired");
+        let lease2 = g2.lease_id.unwrap();
+
+        // 2. watch 待機中に notify_shutdown() されたら即座に status="shutdown" で抜けること
+        let mgr_w2 = mgr.clone();
+        let lease2_w = lease2.clone();
+        let h_watch2 = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = mgr_w2.watch(&lease2_w, Duration::from_secs(5));
+            (res, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        mgr.notify_shutdown();
+        let (watch_res2, watch_elapsed2) = h_watch2.join().unwrap();
+        assert_eq!(watch_res2.status, "shutdown");
+        assert!(!watch_res2.preempted);
+        assert!(watch_elapsed2 < Duration::from_millis(250));
     }
 
     #[test]
