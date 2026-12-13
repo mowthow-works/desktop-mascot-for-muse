@@ -4618,4 +4618,121 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       delete window.MascotEmotionTags;
     }
   });
+
+  it('Issue #130: 同段落チャンクへの感情・TTS音声タグ引き継ぎ（改行・明示上書き・閉じタグ終了）と PCM ストリーミング実再生時刻への表情同期が機能すること', async () => {
+    window.eval(emotionTagsJs);
+    const OrigAudioCtx = window.AudioContext;
+    const pcmChunkB64 = Buffer.from(new Int16Array(24000).buffer).toString('base64'); // 48kHz で 500ms
+
+    const createdSources = [];
+    class MockAudioContext {
+      constructor() {
+        this.state = 'running';
+        this.currentTime = 0;
+        this.destination = {};
+      }
+      resume() { return Promise.resolve(); }
+      createGain() { return { gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }; }
+      createBuffer(_ch, len, sr) {
+        return { duration: len / sr, getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        const src = {
+          buffer: null,
+          onended: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }
+    }
+    window.AudioContext = MockAudioContext;
+
+    const synthTexts = [];
+    let nextChatText = '初期メッセージ';
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Issue130回帰',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const origImpl = invokeMock.getMockImplementation();
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+                emotion_expression_intensity: 100,
+              },
+            },
+            quotes: {},
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: 'Issue130回帰' };
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'lease-130', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'synthesize_tts_stream') {
+          synthTexts.push(args.text);
+          // 即座に 500ms 分の PCM チャンクと end を返す（先読み合成を再現）
+          if (eventListeners['tts-pcm-chunk']) {
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'meta', sample_rate: 48000 },
+            });
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'chunk', seq: 0, sample_rate: 48000, pcm_b64: pcmChunkB64 },
+            });
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'end' },
+            });
+          }
+          return { audio_duration_ms: 500, elapsed_ms: 100, skipped: false };
+        }
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. 同段落 2 文（[serious] 引き継ぎ）＋ 改行後の別段落（neutral リセット）
+      const avatarContainer = document.getElementById('avatar-container');
+      nextChatText = '[serious] もう一度いくよ。これは大事な確認だから、しっかり見てね。\n次の段落は通常に戻るよ。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2100);
+
+      expect(synthTexts.length).toBe(3);
+      expect(synthTexts[0]).toContain('[serious]');
+      expect(synthTexts[1]).toContain('[serious]');
+      expect(synthTexts[2]).not.toContain('[serious]');
+
+      // 先読み合成が完了した直後（Chunk 1 再生開始時点）では Chunk 3 の neutral で上書きされず serious を維持していること
+      expect(avatarContainer.dataset.emotionCategory).toBe('serious');
+
+      // 再生完了時刻（Chunk 1: 500ms + 180ms + Chunk 2: 500ms + 180ms = 1360ms）経過後に Chunk 3 の neutral へ切り替わること
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(avatarContainer.dataset.emotionCategory).toBe('neutral');
+
+      // 全ソース完了してクリーンアップ
+      createdSources.forEach((s) => { if (typeof s.onended === 'function') s.onended(); });
+      await vi.advanceTimersByTimeAsync(50);
+    } finally {
+      window.AudioContext = OrigAudioCtx;
+      delete window.MascotEmotionTags;
+    }
+  });
 });
