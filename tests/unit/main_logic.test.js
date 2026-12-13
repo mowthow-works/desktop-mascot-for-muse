@@ -3081,7 +3081,7 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     }
   });
 
-  it('Issue #117 (P1): 返信確定後は1.5秒二重デバウンスなしで即時合成開始し、先頭チャンクを24字目安で短縮かつreply再生ターンを並列取得すること', async () => {
+  it('Issue #117 (P1) & #119: 返信確定後は1.5秒二重デバウンスなしで即時合成開始し、先頭チャンク短縮＋合成完了直後に maxWaitSec=60 で再生ターン取得すること', async () => {
     const playedAudios = [];
     const origAudio = window.Audio;
     window.Audio = class MockAudio {
@@ -3180,18 +3180,23 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       expect(pendingSynth[0].args.text).toBe('わかったよ！まずは現在の設定ファイルとログを確認して、');
       expect(pendingSynth[0].args.priority).toBe('reply');
 
-      // reply 優先時は先頭チャンクの合成完了を待たずに再生ターン取得が並列開始されていること
+      // Issue #119: 再生ターン取得は先頭チャンク合成完了前には呼ばれないこと（合成中リース空消費の防止）
+      expect(invokeMock).not.toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.anything()
+      );
+
+      // 1チャンク目完了で maxWaitSec=60 の再生ターン取得→再生開始＆2チャンク目が先読み送信されること
+      pendingSynth[0].resolve('data:audio/wav;base64,UklGRg==');
+      await vi.advanceTimersByTimeAsync(20);
       expect(invokeMock).toHaveBeenCalledWith(
         'acquire_tts_playback_turn',
         expect.objectContaining({
           engine: 'speech_cpp',
           priority: 'reply',
+          maxWaitSec: 60,
         })
       );
-
-      // 1チャンク目完了で再生開始＆2チャンク目が先読み送信されること
-      pendingSynth[0].resolve('data:audio/wav;base64,UklGRg==');
-      await vi.advanceTimersByTimeAsync(20);
       expect(playedAudios.length).toBe(1);
       expect(pendingSynth.length).toBe(2);
       expect(pendingSynth[1].args.text).toBe('どこで待ち時間が発生しているのか順番に調べてみるね。');
@@ -3339,5 +3344,499 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     await vi.advanceTimersByTimeAsync(2500);
     expect(bubble.classList.contains('hidden')).toBe(false);
     expect(bubbleText.textContent).toContain('入力バーを閉じた瞬間に表示されるべき返信です！');
+  });
+
+  it('Issue #119: reply が待機上限タイムアウト(status=skipped)時は無ロック被せ再生・リトライ・後続チャンク合成を行わず吹き出し表示を維持すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Skipped非被せ検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const synthCalls = [];
+      let nextChatText = '初期メッセージ';
+      let avatarState = 'idle';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: avatarState, statusText: 'リンク済み', chat_title: 'Skipped非被せ検証' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          synthCalls.push(args);
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return {
+            status: 'skipped',
+            lease_id: null,
+            expires_in_sec: null,
+            preempted: false,
+            fallback_play: false,
+          };
+        }
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      nextChatText =
+        '最初のチャンクです。相手が60秒以上話し続けていたため、待機上限でスキップされるべき長文返信のテストです。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      const acquireCalls = invokeMock.mock.calls.filter(([c]) => c === 'acquire_tts_playback_turn');
+      expect(acquireCalls.length).toBe(1);
+      expect(acquireCalls[0][1]).toEqual(
+        expect.objectContaining({
+          engine: 'speech_cpp',
+          priority: 'reply',
+          maxWaitSec: 60,
+        })
+      );
+      // 音声は一切再生されず、2チャンク目の無駄な合成も行われない
+      expect(playedAudios.length).toBe(0);
+      expect(synthCalls.length).toBe(1);
+      // 吹き出し表示は維持される
+      const bubble = document.getElementById('mascot-bubble');
+      const bubbleText = document.getElementById('mascot-bubble-text');
+      expect(bubble.classList.contains('hidden')).toBe(false);
+      expect(bubbleText.textContent).toContain('最初のチャンクです');
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #119: watch_tts_playback_turn の preempted=true で即時停止し、watch 失敗時は renew 2連続失敗でフェイルセーフ停止すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Watch監視テスト',
+      });
+      const pendingWatch = [];
+      let mode = 'watch_preempt';
+      let leaseCounter = 0;
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: {
+              touch_reactions: ['こんにちは、今日はいい天気だね！'],
+              default_idle_quotes: ['待機中だよ！'],
+            },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          leaseCounter += 1;
+          return {
+            status: 'acquired',
+            lease_id: `watch-lease-${leaseCounter}`,
+            expires_in_sec: 15,
+            preempted: false,
+            fallback_play: false,
+          };
+        }
+        if (cmd === 'watch_tts_playback_turn') {
+          if (mode === 'watch_preempt') {
+            return new Promise((resolve) => {
+              pendingWatch.push({ args, resolve });
+            });
+          }
+          throw new Error('watch stream disconnected');
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          if (mode === 'renew_fail') {
+            throw new Error('speech-host unreachable');
+          }
+          return { ok: true, preempted: false, expires_in_sec: 12 };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return [];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. アバタークリックで monologue 発話開始 → watch ロングポーリングが張られる
+      const avatarContainer = document.getElementById('avatar-container');
+      const triggerTouchReaction = async () => {
+        avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        await vi.advanceTimersByTimeAsync(350);
+      };
+      await triggerTouchReaction();
+
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].paused).toBe(false);
+      expect(pendingWatch.length).toBe(1);
+      expect(pendingWatch[0].args).toEqual({
+        leaseId: 'watch-lease-1',
+        timeoutSec: 10,
+      });
+
+      // 5秒 renew タイマーを待たず、watch が preempted=true を返した瞬間に即時停止＋リース解放されること
+      pendingWatch[0].resolve({
+        status: 'preempted',
+        preempted: true,
+        expires_in_sec: 0.95,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios[0].paused).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({
+          leaseId: 'watch-lease-1',
+          engine: 'speech_cpp',
+        })
+      );
+
+      // 2. watch が通信失敗した状態で、renew 1回失敗では継続し、2連続失敗でフェイルセーフ停止すること
+      mode = 'renew_fail';
+      await vi.advanceTimersByTimeAsync(200);
+      await triggerTouchReaction();
+
+      expect(playedAudios.length).toBe(2);
+      expect(playedAudios[1].paused).toBe(false);
+
+      // 5秒経過（1回目 renew 失敗）→ まだ一時障害扱いで再生継続
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(playedAudios[1].paused).toBe(false);
+
+      // さらに5秒経過（2回目連続 renew 失敗）→ フェイルセーフで停止＋リース解放
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(playedAudios[1].paused).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({
+          leaseId: 'watch-lease-2',
+          engine: 'speech_cpp',
+        })
+      );
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #119: 2体同時発話（Muse実体＋Geminiピア共有調停）でバージイン＆15秒超長文reply待機中に同時再生数が常に1以下であること', async () => {
+    const playedAudios = [];
+    let currentPlaying = 0;
+    let maxConcurrentPlaying = 0;
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.counted = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        if (!this.counted) {
+          this.counted = true;
+          currentPlaying += 1;
+          if (currentPlaying > maxConcurrentPlaying) maxConcurrentPlaying = currentPlaying;
+        }
+        return Promise.resolve();
+      }
+      pause() {
+        if (!this.paused) {
+          this.paused = true;
+          if (this.counted) {
+            this.counted = false;
+            currentPlaying = Math.max(0, currentPlaying - 1);
+          }
+        }
+      }
+      finishNormally() {
+        if (this.counted) {
+          this.counted = false;
+          currentPlaying = Math.max(0, currentPlaying - 1);
+        }
+        if (this.listeners.ended) this.listeners.ended();
+      }
+    };
+
+    // Muse 実体と Gemini ピアが共有するインメモリ調停器
+    let activeLease = null; // { leaseId, clientId, priority, preempted }
+    let leaseSeq = 0;
+    const watchWaiters = new Map(); // leaseId -> resolve[]
+    const acquireWaiters = []; // { clientId, priority, resolve }
+
+    const wakeWatchers = (leaseId, payload) => {
+      const list = watchWaiters.get(leaseId) || [];
+      watchWaiters.delete(leaseId);
+      for (const r of list) r(payload);
+    };
+    const grantNextIfFree = () => {
+      if (activeLease || acquireWaiters.length === 0) return;
+      const next = acquireWaiters.shift();
+      leaseSeq += 1;
+      activeLease = {
+        leaseId: `dual-lease-${leaseSeq}`,
+        clientId: next.clientId,
+        priority: next.priority,
+        preempted: false,
+      };
+      next.resolve({
+        status: 'acquired',
+        lease_id: activeLease.leaseId,
+        expires_in_sec: 15,
+        preempted: false,
+        fallback_play: false,
+      });
+    };
+    const coordAcquire = (clientId, priority) => {
+      if (!activeLease && acquireWaiters.length === 0) {
+        leaseSeq += 1;
+        activeLease = {
+          leaseId: `dual-lease-${leaseSeq}`,
+          clientId,
+          priority,
+          preempted: false,
+        };
+        return Promise.resolve({
+          status: 'acquired',
+          lease_id: activeLease.leaseId,
+          expires_in_sec: 15,
+          preempted: false,
+          fallback_play: false,
+        });
+      }
+      if (priority === 'reply' && activeLease && activeLease.priority === 'monologue' && !activeLease.preempted) {
+        activeLease.preempted = true;
+        wakeWatchers(activeLease.leaseId, {
+          status: 'preempted',
+          preempted: true,
+          expires_in_sec: 0.9,
+        });
+      }
+      return new Promise((resolve) => {
+        acquireWaiters.push({ clientId, priority, resolve });
+      });
+    };
+    const coordRelease = (leaseId) => {
+      if (activeLease && activeLease.leaseId === leaseId) {
+        activeLease = null;
+        wakeWatchers(leaseId, { status: 'expired', preempted: false, expires_in_sec: null });
+        grantNextIfFree();
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: '2体同時発話ゼロ重なり検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      let nextChatText = '初期メッセージ';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 60,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: {
+              touch_reactions: ['むにゅ、独り言だよー。'],
+              default_idle_quotes: ['待機中だよ！'],
+            },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: '2体同時発話ゼロ重なり検証' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return coordAcquire('muse', args.priority);
+        }
+        if (cmd === 'watch_tts_playback_turn') {
+          if (!activeLease || activeLease.leaseId !== args.leaseId) {
+            return { status: 'expired', preempted: false, expires_in_sec: null };
+          }
+          if (activeLease.preempted) {
+            return { status: 'preempted', preempted: true, expires_in_sec: 0.9 };
+          }
+          return new Promise((resolve) => {
+            const arr = watchWaiters.get(args.leaseId) || [];
+            arr.push(resolve);
+            watchWaiters.set(args.leaseId, arr);
+          });
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          if (!activeLease || activeLease.leaseId !== args.leaseId) {
+            return { ok: false, preempted: false, expires_in_sec: null };
+          }
+          return { ok: true, preempted: activeLease.preempted, expires_in_sec: 12 };
+        }
+        if (cmd === 'release_tts_playback_turn') {
+          coordRelease(args.leaseId);
+          return true;
+        }
+        if (cmd === 'cancel_speech_tts') return [];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Phase 1: Muse が monologue 再生開始
+      const avatarContainer = document.getElementById('avatar-container');
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      await vi.advanceTimersByTimeAsync(350);
+      expect(playedAudios.length).toBe(1);
+      expect(currentPlaying).toBe(1);
+
+      // Phase 2: Gemini が 20 秒級の長文 reply を開始 → Muse の monologue が watch で即座にバージイン停止
+      const geminiTurnPromise = coordAcquire('gemini', 'reply');
+      await vi.advanceTimersByTimeAsync(30);
+      const geminiTurn = await geminiTurnPromise;
+      expect(geminiTurn.status).toBe('acquired');
+      expect(playedAudios[0].paused).toBe(true);
+      expect(currentPlaying).toBe(0);
+
+      // Gemini が実再生開始（currentPlaying = 1）
+      currentPlaying += 1;
+      if (currentPlaying > maxConcurrentPlaying) maxConcurrentPlaying = currentPlaying;
+
+      // Phase 3: Gemini 再生中に Muse へ reply が到着（18秒間 Gemini が話し続ける）
+      nextChatText = 'Geminiの話が終わってから順番に喋るよ！重ならないことを確認するよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(18000);
+
+      // 18秒経過しても Gemini が保持中なので Muse の reply は被せて再生していないこと！
+      expect(playedAudios.length).toBe(1);
+      expect(maxConcurrentPlaying).toBe(1);
+
+      // Phase 4: Gemini が20秒再生完了してリース解放 → Muse の reply が順番待ちから即時再生開始
+      currentPlaying -= 1;
+      coordRelease(geminiTurn.lease_id);
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(playedAudios.length).toBe(2);
+      expect(currentPlaying).toBe(1);
+      expect(maxConcurrentPlaying).toBe(1);
+
+      // Muse の reply（2チャンク）をすべて正常終了してクリーンアップ
+      playedAudios[1].finishNormally();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playedAudios.length).toBe(3);
+      expect(currentPlaying).toBe(1);
+      expect(maxConcurrentPlaying).toBe(1);
+
+      playedAudios[2].finishNormally();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(currentPlaying).toBe(0);
+      expect(maxConcurrentPlaying).toBe(1);
+    } finally {
+      window.Audio = origAudio;
+    }
   });
 });

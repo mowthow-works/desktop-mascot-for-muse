@@ -5298,6 +5298,7 @@ async fn synthesize_tts_audio(
 
 #[tauri::command]
 async fn acquire_tts_playback_turn(
+    app: AppHandle,
     endpoint_url: Option<String>,
     priority: Option<String>,
     lease_sec: Option<f64>,
@@ -5322,7 +5323,8 @@ async fn acquire_tts_playback_turn(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "reply".to_string());
     let lease = lease_sec.unwrap_or(15.0).clamp(1.0, 30.0);
-    let max_wait = max_wait_sec.unwrap_or(if prio == "monologue" { 30.0 } else { 15.0 });
+    // Issue #119: reply / notice の既定待機上限を 60 秒へ引き上げ（長文発話の重なり防止＋鮮度上限）
+    let max_wait = max_wait_sec.unwrap_or(if prio == "monologue" { 30.0 } else { 60.0 });
     let client_id = provider::current_provider().key.to_string();
 
     if engine.as_deref() == Some("speech_cpp") {
@@ -5334,6 +5336,7 @@ async fn acquire_tts_playback_turn(
             lease_sec: Some(lease),
             max_wait_sec: Some(max_wait),
         };
+        let app_clone = app.clone();
         return tokio::task::spawn_blocking(move || {
             match speech_host::client_acquire_playback_turn(
                 &req,
@@ -5347,7 +5350,13 @@ async fn acquire_tts_playback_turn(
                     preempted: g.preempted,
                     fallback_play: g.fallback_play,
                 }),
-                Err(_) => {
+                Err(e) => {
+                    // Issue #119: fallback_play は speech-host 接続・起動不能（トランスポート異常）時のみ許可し、ログへ記録する
+                    append_recovery_log(
+                        &app_clone,
+                        "speech_playback_acquire_fallback",
+                        &format!("priority={} error={}", prio_clone, e),
+                    );
                     let allow_fb = prio_clone != "monologue";
                     Ok(TtsPlaybackTurnResult {
                         status: if allow_fb { "fallback_play" } else { "skipped" }.to_string(),
@@ -5481,18 +5490,13 @@ async fn renew_tts_playback_turn(
             extend_sec: Some(extend_sec.unwrap_or(12.0).clamp(1.0, 30.0)),
         };
         return tokio::task::spawn_blocking(move || {
-            match speech_host::client_renew_playback_turn(&req) {
-                Ok(r) => Ok(TtsPlaybackRenewResult {
-                    ok: r.ok,
-                    preempted: r.preempted,
-                    expires_in_sec: r.expires_in_sec,
-                }),
-                Err(_) => Ok(TtsPlaybackRenewResult {
-                    ok: true,
-                    preempted: false,
-                    expires_in_sec: None,
-                }),
-            }
+            // Issue #119: トランスポート障害を ok:true として握り潰さず Err で返し、
+            // フロントエンドの2連続失敗フェイルセーフで安全停止できるようにする。
+            speech_host::client_renew_playback_turn(&req).map(|r| TtsPlaybackRenewResult {
+                ok: r.ok,
+                preempted: r.preempted,
+                expires_in_sec: r.expires_in_sec,
+            })
         })
         .await
         .map_err(|e| format!("speech.cpp playback renew failed: {}", e))?;
@@ -5555,6 +5559,24 @@ async fn release_tts_playback_turn(
     let payload = serde_json::json!({ "lease_id": lease_id });
     let _ = tokio::task::spawn_blocking(move || post_tts_control_json(&release_url, &payload, 3)).await;
     Ok(true)
+}
+
+#[tauri::command]
+async fn watch_tts_playback_turn(
+    lease_id: String,
+    timeout_sec: Option<f64>,
+) -> Result<speech_core::PlaybackLeaseWatchResult, String> {
+    if lease_id == "__FALLBACK_MUTEX__" || lease_id.trim().is_empty() {
+        return Ok(speech_core::PlaybackLeaseWatchResult {
+            status: "expired".to_string(),
+            preempted: false,
+            expires_in_sec: None,
+        });
+    }
+    let timeout = timeout_sec.unwrap_or(speech_core::DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC);
+    tokio::task::spawn_blocking(move || speech_host::client_watch_playback_turn(&lease_id, timeout))
+        .await
+        .map_err(|e| format!("speech.cpp playback watch task failed: {}", e))?
 }
 
 // ==========================================
@@ -7074,6 +7096,7 @@ pub fn run() {
             acquire_tts_playback_turn,
             renew_tts_playback_turn,
             release_tts_playback_turn,
+            watch_tts_playback_turn,
             acquire_stt_recording_lock,
             release_stt_recording_lock,
             try_claim_monologue_bubble_turn,

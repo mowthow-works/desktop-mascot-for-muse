@@ -467,8 +467,10 @@ let ttsDebounceTimer = null;
 let isTtsPipelineActive = false;
 let isTtsSynthesizing = false;
 let deferredAutoHidePending = false;
-let activeTtsLease = null; // { leaseId, endpointUrl, seq }
+let activeTtsLease = null; // { leaseId, endpointUrl, engine, seq }
 let ttsLeaseRenewTimer = null;
+let ttsLeaseWatchBackoffTimer = null;
+let ttsLeaseWatchBackoffResolve = null;
 
 // Stage 2: プロバイダ情報・チャレンジ停止ゲート状態
 let activeProviderInfo = {
@@ -1105,6 +1107,15 @@ function clearTtsLeaseHeartbeat() {
     clearInterval(ttsLeaseRenewTimer);
     ttsLeaseRenewTimer = null;
   }
+  if (ttsLeaseWatchBackoffTimer) {
+    clearTimeout(ttsLeaseWatchBackoffTimer);
+    ttsLeaseWatchBackoffTimer = null;
+  }
+  if (ttsLeaseWatchBackoffResolve) {
+    const resolveBackoff = ttsLeaseWatchBackoffResolve;
+    ttsLeaseWatchBackoffResolve = null;
+    resolveBackoff();
+  }
 }
 
 function releaseActiveTtsLease() {
@@ -1398,7 +1409,8 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
           endpointUrl,
           priority,
           leaseSec: 15,
-          maxWaitSec: priority === 'monologue' ? 30 : 15,
+          // Issue #119: reply / notice の待機上限を 60 秒へ統一（鮮度上限を保ちつつ長文発話の重なりを防止）
+          maxWaitSec: priority === 'monologue' ? 30 : 60,
           coordinationEnabled,
         };
         if (engine === 'speech_cpp') {
@@ -1421,9 +1433,10 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
           return true;
         }
         if (turn.status === 'skipped') {
+          // 待機上限到達・鮮度切れ時はリトライせず無音スキップ（吹き出し表示は維持）
           return false;
         }
-        // 503 + fallback_play: true または bypassed の場合はリースなしで即再生
+        // ホスト接続不能時の fallback_play または bypassed の場合はリースなしで即再生
         if (turn.status === 'fallback_play' || turn.status === 'bypassed' || turn.fallback_play === true) {
           acquiredTurnForPipeline = true;
           return true;
@@ -1433,6 +1446,84 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
           clearTtsLeaseHeartbeat();
           if (turn.lease_id !== '__FALLBACK_MUTEX__') {
             const boundLeaseId = turn.lease_id;
+            let consecutiveRenewFailures = 0;
+
+            // 第1層（speech_cpp）: GET /v1/playback/watch ロングポーリングでバージイン・失効を即時検知
+            if (engine === 'speech_cpp') {
+              (async () => {
+                let consecutiveWatchErrors = 0;
+                while (
+                  mySeq === ttsRequestSeq &&
+                  activeTtsLease &&
+                  activeTtsLease.leaseId === boundLeaseId
+                ) {
+                  try {
+                    const watchRes = await invoke('watch_tts_playback_turn', {
+                      leaseId: boundLeaseId,
+                      timeoutSec: 10,
+                    });
+                    if (
+                      mySeq !== ttsRequestSeq ||
+                      !activeTtsLease ||
+                      activeTtsLease.leaseId !== boundLeaseId
+                    ) {
+                      return;
+                    }
+                    // 未対応モック等で有効な status を持たない応答が返った場合は renew 監視（第2層）へ委譲
+                    if (!watchRes || typeof watchRes !== 'object' || typeof watchRes.status !== 'string') {
+                      return;
+                    }
+                    consecutiveWatchErrors = 0;
+                    if (
+                      watchRes.preempted === true ||
+                      watchRes.status === 'preempted' ||
+                      watchRes.status === 'expired' ||
+                      watchRes.status === 'released' ||
+                      watchRes.status === 'shutdown'
+                    ) {
+                      console.info(
+                        '[TTS] Playback lease ended via watch:',
+                        watchRes.status,
+                        'preempted=',
+                        watchRes.preempted
+                      );
+                      stopTtsPlayback();
+                      return;
+                    }
+                    if (watchRes.status !== 'active') {
+                      return;
+                    }
+                  } catch (watchErr) {
+                    if (
+                      mySeq !== ttsRequestSeq ||
+                      !activeTtsLease ||
+                      activeTtsLease.leaseId !== boundLeaseId
+                    ) {
+                      return;
+                    }
+                    consecutiveWatchErrors++;
+                    if (consecutiveWatchErrors === 1) {
+                      console.warn(
+                        '[TTS] Playback watch failed (continuing with renew failsafe):',
+                        watchErr
+                      );
+                    }
+                    await new Promise((resolve) => {
+                      ttsLeaseWatchBackoffResolve = resolve;
+                      ttsLeaseWatchBackoffTimer = setTimeout(() => {
+                        ttsLeaseWatchBackoffTimer = null;
+                        if (ttsLeaseWatchBackoffResolve === resolve) {
+                          ttsLeaseWatchBackoffResolve = null;
+                        }
+                        resolve();
+                      }, 500);
+                    });
+                  }
+                }
+              })();
+            }
+
+            // 第2層: 5秒ごとの renew ハートビート（watch 切断時のフェイルセーフ兼用）
             ttsLeaseRenewTimer = setInterval(async () => {
               if (mySeq !== ttsRequestSeq || !activeTtsLease || activeTtsLease.leaseId !== boundLeaseId) {
                 clearTtsLeaseHeartbeat();
@@ -1450,17 +1541,36 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
                 if (mySeq !== ttsRequestSeq || !activeTtsLease || activeTtsLease.leaseId !== boundLeaseId) {
                   return;
                 }
+                consecutiveRenewFailures = 0;
                 if (ren && (ren.preempted === true || ren.ok === false)) {
                   console.info('[TTS] Playback lease preempted by higher priority; stopping playback.');
                   stopTtsPlayback();
                 }
-              } catch (_) {}
+              } catch (renewErr) {
+                if (mySeq !== ttsRequestSeq || !activeTtsLease || activeTtsLease.leaseId !== boundLeaseId) {
+                  return;
+                }
+                if (engine === 'speech_cpp') {
+                  consecutiveRenewFailures++;
+                  if (consecutiveRenewFailures >= 2) {
+                    console.warn(
+                      '[TTS] Playback lease renew failed consecutively; stopping playback as failsafe:',
+                      renewErr
+                    );
+                    stopTtsPlayback();
+                  }
+                }
+              }
             }, 5000);
           }
         }
         acquiredTurnForPipeline = true;
         return true;
-      } catch (_) {
+      } catch (err) {
+        if (priority === 'monologue') {
+          return false;
+        }
+        console.warn('[TTS] Playback turn acquire threw; falling back to local play:', err);
         acquiredTurnForPipeline = true;
         return true;
       }
@@ -1517,11 +1627,8 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
 
   try {
     // 1チャンク先読みパイプライン（同時リクエストは常に最大1本でローカルGPU競合を防止）
+    // Issue #119: 再生ターン取得は先頭チャンク合成完了後・実再生直前に統一する（合成中リース空消費・競合を防止）
     let nextSynthPromise = requestChunk(chunks[0]);
-    // reply 優先時は先頭チャンク合成と並行して再生ターンを先行取得（直列待ち削減＆他マスコット独り言への即時バージイン）
-    if (priority === 'reply' && coordinationEnabled) {
-      ensurePlaybackTurn().catch(() => {});
-    }
 
     for (let i = 0; i < chunks.length; i++) {
       if (!currentTtsAudio && mySeq === ttsRequestSeq) {
@@ -1532,25 +1639,36 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         return;
       }
 
-      if (i + 1 < chunks.length) {
-        nextSynthPromise = requestChunk(chunks[i + 1]);
-      } else {
-        nextSynthPromise = null;
-      }
-
       // HTTP 204 スキップ時（空文・感情タグのみ・鮮度切れ破棄）は発話中ステータス・リップシンクを出さずこのチャンクを無音スキップ
       if (res && res.skipped) {
+        if (i + 1 < chunks.length) {
+          nextSynthPromise = requestChunk(chunks[i + 1]);
+        } else {
+          nextSynthPromise = null;
+        }
         continue;
       }
 
       if (res && res.dataUrl) {
         const canPlay = await ensurePlaybackTurn();
         if (!canPlay || mySeq !== ttsRequestSeq) return;
+        if (i + 1 < chunks.length) {
+          nextSynthPromise = requestChunk(chunks[i + 1]);
+        } else {
+          nextSynthPromise = null;
+        }
         const played = await playChunkAudio(res.dataUrl);
         if (played) playedAnyChunk = true;
         if (mySeq !== ttsRequestSeq) return;
-      } else if (res && res.error) {
-        lastErrorInfo = classifyTtsError(res.error);
+      } else {
+        if (res && res.error) {
+          lastErrorInfo = classifyTtsError(res.error);
+        }
+        if (i + 1 < chunks.length) {
+          nextSynthPromise = requestChunk(chunks[i + 1]);
+        } else {
+          nextSynthPromise = null;
+        }
       }
     }
   } finally {
