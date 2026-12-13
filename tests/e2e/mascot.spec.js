@@ -772,7 +772,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       ['mouth_mid.png', '中くらいに開けた形（え・お）', '口元以外は一切変更しないでください'],
       ['mouth_open.png', '大きく開けた形（あ）', '口元以外は一切変更しないでください'],
       ['eye_half.png', '自然な半開き（まばたきの途中）', '目元以外は一切変更しないでください'],
-      ['eye_close.png', '自然なまばたきの穏やかな閉じ目', '目元以外は一切変更しないでください'],
+      ['eye_close.png', '自然なまばたきの閉じ目', '目元以外は一切変更しないでください'],
     ];
 
     for (const [target, partCue, regionCue] of expectations) {

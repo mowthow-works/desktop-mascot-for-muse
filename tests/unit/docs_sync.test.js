@@ -87,7 +87,7 @@ describe('Issue #99: Nanobanana 3 リップシンク専用プロンプト整合�
     expect(prompts.get('eye_half.png')).toContain('自然な半開き（まばたきの途中）');
     expect(prompts.get('eye_half.png')).toContain('ジト目や不機嫌・眠そうな表情にせず');
     expect(prompts.get('eye_half.png')).not.toContain('少し眠そうな目');
-    expect(prompts.get('eye_close.png')).toContain('自然なまばたきの穏やかな閉じ目');
+    expect(prompts.get('eye_close.png')).toContain('自然なまばたきの閉じ目');
     expect(prompts.get('eye_close.png')).toContain('「＞＜」のように強くつむる目や大笑いする目にはしないでください');
   });
 
