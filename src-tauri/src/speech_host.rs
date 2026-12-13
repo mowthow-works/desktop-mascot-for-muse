@@ -5,6 +5,7 @@
 //! - 127.0.0.1 エフェメラルポート＋32バイト Bearer トークン＋`X-Mascot-IPC-Version` 検証の
 //!   低レイテンシ直接ローカル IPC を提供する（将来の外部向け MCP ファサードは別層で被せる設計）。
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use crate::ipc_sync;
 use crate::speech_core::{
     check_ipc_protocol_compatibility, enumerate_speech_devices, evaluate_speech_vram_warning,
@@ -12,12 +13,13 @@ use crate::speech_core::{
     query_live_gpu_vram_mib, query_speech_binary_version, required_vram_mib_for_model,
     resolve_speech_exe_path, select_best_speech_device, shared_speech_data_root, shared_voices_dir,
     speech_host_info_file_path, validate_and_normalize_speech_model, AddVoiceRequest, CancelRequest,
-    PlaybackAcquireRequest, PlaybackLeaseGrant, PlaybackLeaseRenew, PlaybackLeaseWatchResult,
-    PlaybackReleaseRequest, PlaybackRenewRequest, PlaybackTurnManager, PrioritySynthQueue,
-    ReconfigureRequest, SpeakRequest, SpeechDevice, SpeechHostStatus, SpeechWorkerProcess,
-    SynthSlotAcquireOutcome, DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC, DEFAULT_PREEMPT_GRACE_SEC,
-    DEFAULT_SPEECH_MODEL, DEFAULT_SYNTH_QUEUE_MAX_SIZE, IPC_PROTOCOL_VERSION,
-    WORKER_BACKOFF_DELAYS_MS, WORKER_MAX_CONSECUTIVE_FAILURES,
+    PcmChunkCoalescer, PlaybackAcquireRequest, PlaybackLeaseGrant, PlaybackLeaseRenew,
+    PlaybackLeaseWatchResult, PlaybackReleaseRequest, PlaybackRenewRequest, PlaybackTurnManager,
+    PrioritySynthQueue, ReconfigureRequest, SpeakRequest, SpeechDevice, SpeechHostStatus,
+    SpeechStreamEvent, SpeechWorkerProcess, SynthSlotAcquireOutcome,
+    DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC, DEFAULT_PREEMPT_GRACE_SEC, DEFAULT_SPEECH_MODEL,
+    DEFAULT_SYNTH_QUEUE_MAX_SIZE, IPC_PROTOCOL_VERSION, WORKER_BACKOFF_DELAYS_MS,
+    WORKER_MAX_CONSECUTIVE_FAILURES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -458,6 +460,213 @@ impl SpeechCoordinator {
         SynthesizeOutcome::Error("speech worker の再起動リトライに失敗しました".to_string())
     }
 
+    /// 1 リクエストを PCM ストリーミング合成し、`SpeechStreamEvent` を逐次コールバックへ配信する。
+    /// クライアント切断等でコールバックが `Err(_)` を返した場合は即座に worker へ `cancel` を送って終了する。
+    pub fn synthesize_stream<F>(&self, req: SpeakRequest, mut on_event: F)
+    where
+        F: FnMut(SpeechStreamEvent) -> Result<(), String>,
+    {
+        let text = req.text.trim();
+        if text.is_empty() {
+            let _ = on_event(SpeechStreamEvent::Skipped);
+            return;
+        }
+        let req_id = req
+            .request_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("req-{}", Uuid::new_v4().simple()));
+        let client_id = if req.client_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            req.client_id.trim().to_string()
+        };
+
+        let (outcome, cancel_flag) =
+            self.synth_queue
+                .acquire_slot(&req_id, &client_id, req.priority, req.max_wait_sec);
+
+        match outcome {
+            SynthSlotAcquireOutcome::Acquired => {}
+            SynthSlotAcquireOutcome::Expired | SynthSlotAcquireOutcome::Cancelled => {
+                let _ = on_event(SpeechStreamEvent::Skipped);
+                return;
+            }
+            SynthSlotAcquireOutcome::QueueFull => {
+                let _ = on_event(SpeechStreamEvent::Error {
+                    message: "synth_queue_full".to_string(),
+                });
+                return;
+            }
+        }
+
+        struct SlotReleaseGuard<'a> {
+            queue: &'a PrioritySynthQueue,
+            req_id: String,
+        }
+        impl Drop for SlotReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.queue.release_slot(&self.req_id);
+            }
+        }
+        let _release_guard = SlotReleaseGuard {
+            queue: &self.synth_queue,
+            req_id: req_id.clone(),
+        };
+
+        let requested_voice = req
+            .voice
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+
+        for attempt in 0..2 {
+            if cancel_flag.load(Ordering::Acquire) {
+                let _ = on_event(SpeechStreamEvent::Skipped);
+                return;
+            }
+
+            let mut worker_guard = self.worker.lock().unwrap();
+            if let Err(e) = self.ensure_worker_ready(&mut worker_guard) {
+                let _ = on_event(SpeechStreamEvent::Error { message: e });
+                return;
+            }
+
+            let Some(ref mut w) = *worker_guard else {
+                let _ = on_event(SpeechStreamEvent::Error {
+                    message: "speech worker が初期化されていません".to_string(),
+                });
+                return;
+            };
+
+            let effective_voice = if requested_voice.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else if w.loaded_voices.contains_key(requested_voice) {
+                requested_voice.to_string()
+            } else {
+                let candidates = list_shared_voices_in_dir(&shared_voices_dir());
+                if let Some((found_name, found_path)) = candidates
+                    .into_iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(requested_voice))
+                {
+                    if w.add_voice(&found_name, &found_path).is_ok() {
+                        if let Ok(mut st) = self.state.lock() {
+                            if !st.loaded_voices.contains(&found_name) {
+                                st.loaded_voices.push(found_name.clone());
+                                st.loaded_voices.sort();
+                            }
+                        }
+                        found_name
+                    } else {
+                        "none".to_string()
+                    }
+                } else {
+                    "none".to_string()
+                }
+            };
+
+            let sample_rate = w.sample_rate;
+            if on_event(SpeechStreamEvent::Meta {
+                sample_rate,
+                channels: 1,
+                bits_per_sample: 16,
+            })
+            .is_err()
+            {
+                return;
+            }
+
+            let mut coalescer = PcmChunkCoalescer::new(sample_rate);
+            let mut emitted_any_chunk = false;
+            let mut sink_failed = false;
+
+            let stream_res = w.synthesize_pcm_stream(
+                &req_id,
+                text,
+                &effective_voice,
+                req.instructions.as_deref(),
+                &cancel_flag,
+                Some(&self.host_shutdown_flag),
+                |pcm, _| {
+                    if let Some((seq, chunk)) = coalescer.push(pcm) {
+                        emitted_any_chunk = true;
+                        let ev = SpeechStreamEvent::Chunk {
+                            seq,
+                            pcm: BASE64_STANDARD.encode(&chunk),
+                        };
+                        if let Err(err) = on_event(ev) {
+                            sink_failed = true;
+                            return Err(err);
+                        }
+                    }
+                    Ok(())
+                },
+            );
+
+            match stream_res {
+                Ok(Some(total_pcm_bytes)) => {
+                    if !sink_failed {
+                        if let Some((seq, rem)) = coalescer.flush() {
+                            let _ = on_event(SpeechStreamEvent::Chunk {
+                                seq,
+                                pcm: BASE64_STANDARD.encode(&rem),
+                            });
+                        }
+                        let _ = on_event(SpeechStreamEvent::End {
+                            stop: "complete".to_string(),
+                            total_pcm_bytes,
+                        });
+                    }
+                    return;
+                }
+                Ok(None) => {
+                    if !w.is_alive() {
+                        w.shutdown();
+                        *worker_guard = None;
+                        self.set_active_stdin(None);
+                        self.set_active_worker_pid(None);
+                        if let Ok(mut st) = self.state.lock() {
+                            st.worker_state = "stopped".to_string();
+                            st.loaded_voices.clear();
+                        }
+                    }
+                    if !sink_failed {
+                        let _ = on_event(SpeechStreamEvent::Skipped);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let worker_dead = !w.is_alive();
+                    if worker_dead {
+                        w.shutdown();
+                        *worker_guard = None;
+                        self.set_active_stdin(None);
+                        self.set_active_worker_pid(None);
+                        if let Ok(mut st) = self.state.lock() {
+                            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                            st.worker_state = "error".to_string();
+                            st.last_error = Some(e.clone());
+                        }
+                        if attempt == 0 && !emitted_any_chunk && !self.host_shutdown_flag.load(Ordering::Acquire) {
+                            continue;
+                        }
+                    } else if let Ok(mut st) = self.state.lock() {
+                        st.last_error = Some(e.clone());
+                    }
+                    if !sink_failed {
+                        let _ = on_event(SpeechStreamEvent::Error { message: e });
+                    }
+                    return;
+                }
+            }
+        }
+
+        let _ = on_event(SpeechStreamEvent::Error {
+            message: "speech worker の再起動リトライに失敗しました".to_string(),
+        });
+    }
+
     pub fn cancel(&self, req: CancelRequest) -> Vec<String> {
         self.synth_queue.cancel(&req)
     }
@@ -865,6 +1074,37 @@ fn handle_http_connection(
                     );
                 }
             }
+        }
+        ("POST", "/v1/synthesize/stream") => {
+            let parsed: SpeakRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({ "error": format!("invalid request: {}", e) }),
+                    );
+                    return;
+                }
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(CLIENT_SYNTH_TIMEOUT_SEC)));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nX-Mascot-IPC-Version: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                IPC_PROTOCOL_VERSION
+            );
+            if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            coordinator.synthesize_stream(parsed, |ev| {
+                let mut line = serde_json::to_string(&ev)
+                    .map_err(|e| format!("NDJSON serialize error: {}", e))?;
+                line.push('\n');
+                stream
+                    .write_all(line.as_bytes())
+                    .and_then(|_| stream.flush())
+                    .map_err(|e| format!("stream write error: {}", e))
+            });
         }
         ("POST", "/v1/cancel") => {
             let parsed: CancelRequest = serde_json::from_slice(&req.body).unwrap_or_default();
@@ -1414,6 +1654,128 @@ pub fn client_synthesize(
     }
 }
 
+pub fn send_host_http_ndjson_stream<F>(
+    port: u16,
+    token: &str,
+    ipc_version: u32,
+    path: &str,
+    json_body: &[u8],
+    read_timeout: Duration,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(SpeechStreamEvent) -> Result<(), String>,
+{
+    let addr: SocketAddr = format!("127.0.0.1:{}", port)
+        .parse()
+        .map_err(|e| format!("invalid host address: {}", e))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(CLIENT_CONNECT_TIMEOUT_MS))
+        .map_err(|e| format!("共有音声ホストへの接続に失敗しました: {}", e))?;
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let req_header = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nX-Mascot-IPC-Version: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        path,
+        port,
+        token,
+        ipc_version,
+        json_body.len()
+    );
+    stream
+        .write_all(req_header.as_bytes())
+        .and_then(|_| stream.write_all(json_body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("共有音声ホストへの送信に失敗しました: {}", e))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("共有音声ホスト応答ヘッダ読み込み失敗: {}", e))?;
+    if n == 0 {
+        return Err("共有音声ホストから空の応答を受信しました".to_string());
+    }
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    loop {
+        let mut hline = String::new();
+        let hn = reader
+            .read_line(&mut hline)
+            .map_err(|e| format!("共有音声ホストヘッダ読み込み失敗: {}", e))?;
+        if hn == 0 || hline.trim().is_empty() {
+            break;
+        }
+    }
+
+    if status_code == 426 {
+        let mut err_body = Vec::new();
+        let _ = reader.read_to_end(&mut err_body);
+        let msg = serde_json::from_slice::<serde_json::Value>(&err_body)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| {
+                "共有音声ホストのバージョンが一致しません。アプリを再起動してください。".to_string()
+            });
+        return Err(msg);
+    }
+    if status_code != 200 {
+        let mut err_body = Vec::new();
+        let _ = reader.read_to_end(&mut err_body);
+        let msg = serde_json::from_slice::<serde_json::Value>(&err_body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("共有音声ホストストリーミング合成エラー (HTTP {})", status_code));
+        return Err(msg);
+    }
+
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("共有音声ホストストリーム読み込み失敗: {}", e))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev: SpeechStreamEvent = serde_json::from_str(trimmed)
+            .map_err(|e| format!("NDJSON イベント解析失敗: {}", e))?;
+        if on_event(ev).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn client_synthesize_stream<F>(
+    req: &SpeakRequest,
+    model: Option<&str>,
+    device: Option<&str>,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(SpeechStreamEvent) -> Result<(), String>,
+{
+    let info = client_ensure_host_running(model, device)?;
+    let body = serde_json::to_vec(req).map_err(|e| format!("SpeakRequest JSON error: {}", e))?;
+    send_host_http_ndjson_stream(
+        info.port,
+        &info.token,
+        IPC_PROTOCOL_VERSION,
+        "/v1/synthesize/stream",
+        &body,
+        Duration::from_secs(CLIENT_SYNTH_TIMEOUT_SEC),
+        on_event,
+    )
+}
+
 pub fn client_cancel(req: &CancelRequest) -> Result<Vec<String>, String> {
     let Some(info) = read_speech_host_info() else {
         return Ok(Vec::new());
@@ -1926,6 +2288,57 @@ mod tests {
         assert_eq!(w2_resp.status_code, 200);
         let w2: PlaybackLeaseWatchResult = serde_json::from_slice(&w2_resp.body).unwrap();
         assert_eq!(w2.status, "shutdown");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn host_ipc_synthesize_stream_enforces_auth_and_emits_ndjson() {
+        let coord = SpeechCoordinator::new(Some("irodori-tts-v5-mf:q8_0"), None);
+        let token = "test-stream-token-445566".to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        let server = start_host_http_server(coord, token.clone(), flag).expect("start server");
+
+        let empty_req = serde_json::to_vec(&SpeakRequest {
+            request_id: Some("stream-empty-1".to_string()),
+            client_id: "muse".to_string(),
+            caller_kind: crate::speech_core::CallerKind::InternalMascot,
+            priority: TtsPriority::Reply,
+            text: "   ".to_string(),
+            voice: None,
+            instructions: None,
+            max_wait_sec: Some(5.0),
+        })
+        .unwrap();
+
+        // 1. 不正トークンは 401
+        let unauth = send_host_http_ndjson_stream(
+            server.port,
+            "wrong-token",
+            IPC_PROTOCOL_VERSION,
+            "/v1/synthesize/stream",
+            &empty_req,
+            Duration::from_secs(2),
+            |_| Ok(()),
+        );
+        assert!(unauth.is_err());
+
+        // 2. 正常トークン＋空白テキストは NDJSON で Skipped が 1 行返る
+        let mut events = Vec::new();
+        send_host_http_ndjson_stream(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "/v1/synthesize/stream",
+            &empty_req,
+            Duration::from_secs(2),
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(events, vec![SpeechStreamEvent::Skipped]);
 
         server.shutdown();
     }

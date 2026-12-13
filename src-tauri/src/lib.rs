@@ -5296,6 +5296,204 @@ async fn synthesize_tts_audio(
     ))
 }
 
+#[derive(Serialize, Clone, Debug)]
+struct TtsPcmChunkPayload {
+    stream_id: String,
+    event_type: String, // "meta" | "chunk" | "end" | "skipped" | "error"
+    sample_rate: Option<u32>,
+    seq: Option<u64>,
+    pcm_b64: Option<String>,
+    total_pcm_bytes: Option<usize>,
+    message: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct TtsStreamSummary {
+    sample_rate: u32,
+    chunk_count: u64,
+    total_pcm_bytes: usize,
+    audio_duration_ms: f64,
+    elapsed_ms: f64,
+    first_chunk_ms: Option<f64>,
+    skipped: bool,
+}
+
+#[tauri::command]
+async fn synthesize_tts_stream(
+    app: AppHandle,
+    stream_id: String,
+    text: String,
+    priority: Option<String>,
+    client_id: Option<String>,
+    coordination_enabled: Option<bool>,
+    voice: Option<String>,
+    caption: Option<String>,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
+    request_id: Option<String>,
+) -> Result<TtsStreamSummary, String> {
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return Ok(TtsStreamSummary {
+            sample_rate: 48000,
+            chunk_count: 0,
+            total_pcm_bytes: 0,
+            audio_duration_ms: 0.0,
+            elapsed_ms: 0.0,
+            first_chunk_ms: None,
+            skipped: true,
+        });
+    }
+
+    let coord_on = coordination_enabled.unwrap_or(true);
+    let effective_client = client_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| provider::current_provider().key.to_string());
+    let prio_enum = if coord_on {
+        speech_core::TtsPriority::from_str_lossy(priority.as_deref())
+    } else {
+        speech_core::TtsPriority::Reply
+    };
+
+    let req = speech_core::SpeakRequest {
+        request_id: request_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        client_id: effective_client,
+        caller_kind: speech_core::CallerKind::InternalMascot,
+        priority: prio_enum,
+        text: clean_text,
+        voice,
+        instructions: caption,
+        max_wait_sec: None,
+    };
+
+    let app_clone = app.clone();
+    let sid_clone = stream_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut sample_rate: u32 = 48000;
+        let mut chunk_count: u64 = 0;
+        let mut total_pcm_bytes: usize = 0;
+        let mut first_chunk_ms: Option<f64> = None;
+        let mut skipped = false;
+        let mut stream_err: Option<String> = None;
+
+        speech_host::client_synthesize_stream(
+            &req,
+            speech_model.as_deref(),
+            speech_device.as_deref(),
+            |ev| {
+                match ev {
+                    speech_core::SpeechStreamEvent::Meta { sample_rate: sr, .. } => {
+                        sample_rate = sr.max(8000);
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "meta".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: None,
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::Chunk { seq, pcm } => {
+                        if first_chunk_ms.is_none() {
+                            first_chunk_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        chunk_count = chunk_count.saturating_add(1);
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "chunk".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: Some(seq),
+                                pcm_b64: Some(pcm),
+                                total_pcm_bytes: None,
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::End { total_pcm_bytes: total, .. } => {
+                        total_pcm_bytes = total;
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "end".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: Some(total),
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::Skipped => {
+                        skipped = true;
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "skipped".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: None,
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::Error { message } => {
+                        stream_err = Some(message.clone());
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "error".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: None,
+                                message: Some(message),
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        if let Some(err_msg) = stream_err {
+            return Err(err_msg);
+        }
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let audio_duration_ms = if sample_rate > 0 {
+            ((total_pcm_bytes as f64) / 2.0 / (sample_rate as f64)) * 1000.0
+        } else {
+            0.0
+        };
+        Ok(TtsStreamSummary {
+            sample_rate,
+            chunk_count,
+            total_pcm_bytes,
+            audio_duration_ms,
+            elapsed_ms,
+            first_chunk_ms,
+            skipped,
+        })
+    })
+    .await
+    .map_err(|e| format!("speech.cpp TTS stream task failed: {}", e))?
+}
+
 #[tauri::command]
 async fn acquire_tts_playback_turn(
     app: AppHandle,
@@ -7098,6 +7296,7 @@ pub fn run() {
             open_release_page,
             set_update_notify_enabled,
             synthesize_tts_audio,
+            synthesize_tts_stream,
             acquire_tts_playback_turn,
             renew_tts_playback_turn,
             release_tts_playback_turn,

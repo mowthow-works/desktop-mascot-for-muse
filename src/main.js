@@ -472,6 +472,20 @@ let ttsLeaseRenewTimer = null;
 let ttsLeaseWatchBackoffTimer = null;
 let ttsLeaseWatchBackoffResolve = null;
 
+// Issue #118: speech.cpp PCM ストリーミング再生・アンダーラン対策・句点ポーズ定数
+const TTS_PCM_PREBUFFER_MS = 200;
+const TTS_PCM_MAX_PENDING_BUFFER_MS = 10000;
+const TTS_PCM_UNDERRUN_FALLBACK_LIMIT = 2;
+const TTS_PCM_RTFX_WINDOW_SIZE = 3;
+const TTS_PCM_RTFX_FALLBACK_THRESHOLD = 1.05;
+const TTS_SENTENCE_PAUSE_MS = 180;
+const TTS_COMMA_PAUSE_MS = 40;
+
+let ttsPcmStreamingDisabledForSession = false;
+let ttsPcmRecentRtfxSamples = [];
+let activeTtsStreamPlayer = null;
+const ttsPcmStreamHandlers = new Map();
+
 // Stage 2: プロバイダ情報・チャレンジ停止ゲート状態
 let activeProviderInfo = {
   key: 'muse',
@@ -882,6 +896,150 @@ function deactivateLipsyncLayer(immediate = false) {
   }
 }
 
+function startLipsyncAnalyserLoop(analyser, isStillActiveFn) {
+  const timeData = new Uint8Array(analyser.fftSize);
+  const tick = () => {
+    if (!isStillActiveFn() || !lipsyncActiveAnalyser) {
+      lipsyncRafId = null;
+      return;
+    }
+    lipsyncActiveAnalyser.getByteTimeDomainData(timeData);
+    let sumSq = 0;
+    for (let i = 0; i < timeData.length; i++) {
+      const sample = (timeData[i] - 128) / 128;
+      sumSq += sample * sample;
+    }
+    const rms = Math.sqrt(sumSq / timeData.length);
+    // AGC（自動ゲイン正規化）: 声量の違いを自動追従
+    lipsyncAgcPeak = Math.max(rms, lipsyncAgcPeak * 0.992, 0.04);
+    const normLevel = Math.min(1, rms / lipsyncAgcPeak);
+    // EMA スムージング（開きは速く、閉じは滑らかに）
+    const alpha = normLevel > lipsyncSmoothedNorm ? 0.55 : 0.35;
+    lipsyncSmoothedNorm = lipsyncSmoothedNorm * (1 - alpha) + normLevel * alpha;
+    const delta = Math.max(0, normLevel - lipsyncPrevNorm);
+    lipsyncPrevNorm = normLevel;
+
+    const t = performance.now();
+    if (lipsyncPack.ready_mode === 'parts') {
+      const hasMouth = hasMouthPartsForPack(lipsyncPack);
+      const candidateMouth = hasMouth
+        ? resolvePartsMouthSlot(
+            lipsyncPack,
+            computeLipsyncSlot(
+              lipsyncSmoothedNorm,
+              delta,
+              resolvePartsMouthStepMode(lipsyncPack),
+              lipsyncCurrentSlot
+            )
+          )
+        : 'close';
+      const nextEye = computePartsBlinkEyeSlot(lipsyncPack, t);
+      const mouthChanged = candidateMouth !== lipsyncCurrentSlot && t - lipsyncLastSwitchAt >= 100;
+      const eyeChanged = nextEye !== lipsyncCurrentEyeSlot;
+      if (mouthChanged || eyeChanged) {
+        const finalMouth = mouthChanged ? candidateMouth : (lipsyncCurrentSlot || 'close');
+        setLipsyncState(finalMouth, nextEye);
+        if (mouthChanged) lipsyncLastSwitchAt = t;
+      }
+    } else {
+      let targetSlot = computeLipsyncSlot(
+        lipsyncSmoothedNorm,
+        delta,
+        lipsyncPack.ready_mode,
+        lipsyncCurrentSlot
+      );
+
+      // blink.png がある場合、口閉じタイミングで自然なまばたきを挿入
+      if (lipsyncPack.blink) {
+        if (t >= lipsyncNextBlinkAt && targetSlot === 'close') {
+          lipsyncBlinkUntil = t + 125;
+          lipsyncNextBlinkAt = t + 3200 + Math.random() * 2400;
+        }
+        if (t < lipsyncBlinkUntil && targetSlot === 'close') {
+          targetSlot = 'blink';
+        }
+      }
+
+      if (targetSlot !== lipsyncCurrentSlot && (t - lipsyncLastSwitchAt >= 100 || targetSlot === 'blink')) {
+        setLipsyncSlot(targetSlot);
+        lipsyncLastSwitchAt = t;
+      }
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+      lipsyncRafId = requestAnimationFrame(tick);
+    }
+  };
+
+  if (typeof requestAnimationFrame === 'function') {
+    lipsyncRafId = requestAnimationFrame(tick);
+  }
+}
+
+function createStreamAudioOutput(ctx, volumeRatio, isStillActiveFn) {
+  const inputGain = ctx.createGain();
+  inputGain.gain.value = 1.0;
+  const masterGain = ctx.createGain();
+  masterGain.gain.value = volumeRatio;
+
+  let usingLipsync = false;
+  if (isLipsyncAvailable() && avatarLipsyncCanvas) {
+    if (lipsyncDeactivateTimer) {
+      clearTimeout(lipsyncDeactivateTimer);
+      lipsyncDeactivateTimer = null;
+    }
+    detachLipsyncAudioAnalysis();
+    setLipsyncState('close', 'open');
+    avatarLipsyncCanvas.classList.add('is-active');
+
+    const now = performance.now();
+    lipsyncAgcPeak = 0.08;
+    lipsyncPrevNorm = 0;
+    lipsyncSmoothedNorm = 0;
+    lipsyncLastSwitchAt = now;
+    lipsyncBlinkUntil = 0;
+    lipsyncBlinkStartAt = 0;
+    if (lipsyncNextBlinkAt <= 0 || lipsyncNextBlinkAt < now - 500) {
+      lipsyncNextBlinkAt = now + 1200 + Math.random() * 1200;
+    }
+
+    if (typeof ctx.createAnalyser === 'function') {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.45;
+      inputGain.connect(analyser);
+      analyser.connect(masterGain);
+      masterGain.connect(ctx.destination);
+      lipsyncActiveSource = inputGain;
+      lipsyncActiveAnalyser = analyser;
+      lipsyncActiveGain = masterGain;
+      usingLipsync = true;
+      startLipsyncAnalyserLoop(analyser, isStillActiveFn);
+    } else {
+      inputGain.connect(masterGain);
+      masterGain.connect(ctx.destination);
+      const fallbackMouth =
+        lipsyncPack.ready_mode === 'parts' && !hasMouthPartsForPack(lipsyncPack) ? 'close' : 'open';
+      setLipsyncState(fallbackMouth, 'open');
+    }
+  } else {
+    inputGain.connect(masterGain);
+    masterGain.connect(ctx.destination);
+  }
+
+  return {
+    input: inputGain,
+    disconnect() {
+      if (usingLipsync) {
+        detachLipsyncAudioAnalysis();
+      } else {
+        try { inputGain.disconnect(); } catch (_) {}
+        try { masterGain.disconnect(); } catch (_) {}
+      }
+    },
+  };
+}
+
 function attachLipsyncToAudio(audio, volumeRatio) {
   if (!isLipsyncAvailable() || !avatarLipsyncCanvas) {
     audio.volume = volumeRatio;
@@ -933,83 +1091,7 @@ function attachLipsyncToAudio(audio, volumeRatio) {
       lipsyncActiveGain = gain;
       connectedWebAudio = true;
 
-      const timeData = new Uint8Array(analyser.fftSize);
-      const tick = () => {
-        if (currentTtsAudio !== audio || !lipsyncActiveAnalyser) {
-          lipsyncRafId = null;
-          return;
-        }
-        lipsyncActiveAnalyser.getByteTimeDomainData(timeData);
-        let sumSq = 0;
-        for (let i = 0; i < timeData.length; i++) {
-          const sample = (timeData[i] - 128) / 128;
-          sumSq += sample * sample;
-        }
-        const rms = Math.sqrt(sumSq / timeData.length);
-        // AGC（自動ゲイン正規化）: 声量の違いを自動追従
-        lipsyncAgcPeak = Math.max(rms, lipsyncAgcPeak * 0.992, 0.04);
-        const normLevel = Math.min(1, rms / lipsyncAgcPeak);
-        // EMA スムージング（開きは速く、閉じは滑らかに）
-        const alpha = normLevel > lipsyncSmoothedNorm ? 0.55 : 0.35;
-        lipsyncSmoothedNorm = lipsyncSmoothedNorm * (1 - alpha) + normLevel * alpha;
-        const delta = Math.max(0, normLevel - lipsyncPrevNorm);
-        lipsyncPrevNorm = normLevel;
-
-        const t = performance.now();
-        if (lipsyncPack.ready_mode === 'parts') {
-          const hasMouth = hasMouthPartsForPack(lipsyncPack);
-          const candidateMouth = hasMouth
-            ? resolvePartsMouthSlot(
-                lipsyncPack,
-                computeLipsyncSlot(
-                  lipsyncSmoothedNorm,
-                  delta,
-                  resolvePartsMouthStepMode(lipsyncPack),
-                  lipsyncCurrentSlot
-                )
-              )
-            : 'close';
-          const nextEye = computePartsBlinkEyeSlot(lipsyncPack, t);
-          const mouthChanged = candidateMouth !== lipsyncCurrentSlot && t - lipsyncLastSwitchAt >= 100;
-          const eyeChanged = nextEye !== lipsyncCurrentEyeSlot;
-          if (mouthChanged || eyeChanged) {
-            const finalMouth = mouthChanged ? candidateMouth : (lipsyncCurrentSlot || 'close');
-            setLipsyncState(finalMouth, nextEye);
-            if (mouthChanged) lipsyncLastSwitchAt = t;
-          }
-        } else {
-          let targetSlot = computeLipsyncSlot(
-            lipsyncSmoothedNorm,
-            delta,
-            lipsyncPack.ready_mode,
-            lipsyncCurrentSlot
-          );
-
-          // blink.png がある場合、口閉じタイミングで自然なまばたきを挿入
-          if (lipsyncPack.blink) {
-            if (t >= lipsyncNextBlinkAt && targetSlot === 'close') {
-              lipsyncBlinkUntil = t + 125;
-              lipsyncNextBlinkAt = t + 3200 + Math.random() * 2400;
-            }
-            if (t < lipsyncBlinkUntil && targetSlot === 'close') {
-              targetSlot = 'blink';
-            }
-          }
-
-          if (targetSlot !== lipsyncCurrentSlot && (t - lipsyncLastSwitchAt >= 100 || targetSlot === 'blink')) {
-            setLipsyncSlot(targetSlot);
-            lipsyncLastSwitchAt = t;
-          }
-        }
-
-        if (typeof requestAnimationFrame === 'function') {
-          lipsyncRafId = requestAnimationFrame(tick);
-        }
-      };
-
-      if (typeof requestAnimationFrame === 'function') {
-        lipsyncRafId = requestAnimationFrame(tick);
-      }
+      startLipsyncAnalyserLoop(analyser, () => currentTtsAudio === audio);
     }
   } catch (err) {
     console.warn('[Lipsync] Web Audio analyser fallback:', err);
@@ -1024,7 +1106,9 @@ function attachLipsyncToAudio(audio, volumeRatio) {
 }
 
 function isTtsBusy() {
-  return Boolean(ttsDebounceTimer || isTtsPipelineActive || isTtsSynthesizing || currentTtsAudio);
+  return Boolean(
+    ttsDebounceTimer || isTtsPipelineActive || isTtsSynthesizing || currentTtsAudio || activeTtsStreamPlayer
+  );
 }
 
 function setMascotTtsStatus(state, label = '', title = '') {
@@ -1147,6 +1231,14 @@ function stopTtsPlayback() {
   releaseActiveTtsLease();
   if (shouldCancelSpeechHost) {
     Promise.resolve(invoke('cancel_speech_tts', {})).catch(() => {});
+  }
+  ttsPcmStreamHandlers.clear();
+  if (activeTtsStreamPlayer) {
+    const sp = activeTtsStreamPlayer;
+    activeTtsStreamPlayer = null;
+    try {
+      sp.stop();
+    } catch (_) {}
   }
   if (currentTtsAudio) {
     try {
@@ -1326,6 +1418,79 @@ function resolveTtsVoiceParams(ttsCfg) {
       : fallbackSpeaker;
   const coordinationEnabled = ttsCfg?.coordination_enabled !== false;
   return { voice, caption, speaker, coordinationEnabled };
+}
+
+function canUseSpeechPcmStreaming() {
+  if (ttsPcmStreamingDisabledForSession) return false;
+  const ctx = getAudioContext();
+  if (
+    !ctx ||
+    typeof ctx.createBuffer !== 'function' ||
+    typeof ctx.createBufferSource !== 'function' ||
+    typeof ctx.createGain !== 'function'
+  ) {
+    return false;
+  }
+  return Boolean(
+    window.__TAURI__ &&
+      window.__TAURI__.event &&
+      typeof window.__TAURI__.event.listen === 'function'
+  );
+}
+
+function computeChunkTrailingPauseMs(chunkText, isLastChunk) {
+  if (isLastChunk) return 0;
+  const trimmed = String(chunkText || '').trim();
+  if (!trimmed) return 0;
+  // 閉じ括弧・引用符（」』）" 等）を透過して実質的な文末記号を判定
+  const stripped = trimmed.replace(/[」』）】〉》〕〗〙〛"'”’\s]+$/g, '');
+  if (!stripped) return 0;
+  const lastChar = stripped[stripped.length - 1];
+  if (lastChar === '。' || lastChar === '！' || lastChar === '？' || lastChar === '!' || lastChar === '?') {
+    return TTS_SENTENCE_PAUSE_MS;
+  }
+  if (lastChar === '、' || lastChar === ',') {
+    return TTS_COMMA_PAUSE_MS;
+  }
+  return 0;
+}
+
+function decodePcm16Base64ToFloat32(b64) {
+  if (!b64 || typeof atob !== 'function') return new Float32Array(0);
+  const bin = atob(b64);
+  const byteLen = bin.length & ~1;
+  if (byteLen === 0) return new Float32Array(0);
+  const bytes = new Uint8Array(byteLen);
+  for (let i = 0; i < byteLen; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, byteLen);
+  const sampleCount = byteLen >> 1;
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return out;
+}
+
+function recordPcmStreamingRtfx(audioDurationMs, elapsedMs) {
+  if (!Number.isFinite(audioDurationMs) || !Number.isFinite(elapsedMs)) return;
+  if (audioDurationMs < 300 || elapsedMs <= 0) return;
+  const rtfx = audioDurationMs / elapsedMs;
+  ttsPcmRecentRtfxSamples.push(rtfx);
+  if (ttsPcmRecentRtfxSamples.length > TTS_PCM_RTFX_WINDOW_SIZE) {
+    ttsPcmRecentRtfxSamples.shift();
+  }
+  if (ttsPcmRecentRtfxSamples.length >= TTS_PCM_RTFX_WINDOW_SIZE) {
+    const avg =
+      ttsPcmRecentRtfxSamples.reduce((acc, v) => acc + v, 0) / ttsPcmRecentRtfxSamples.length;
+    if (avg < TTS_PCM_RTFX_FALLBACK_THRESHOLD) {
+      ttsPcmStreamingDisabledForSession = true;
+      console.warn(
+        `[TTS] PCM streaming RTFx moving avg (${avg.toFixed(2)}) < ${TTS_PCM_RTFX_FALLBACK_THRESHOLD}; falling back to chunk WAV for this session.`
+      );
+    }
+  }
 }
 
 async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySeq, kind = 'message') {
@@ -1626,6 +1791,318 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
     });
 
   try {
+    // Issue #118: 内蔵 speech.cpp かつ Web Audio ストリーミング利用可能時は PCM ストリーミング再生を実行
+    if (engine === 'speech_cpp' && canUseSpeechPcmStreaming()) {
+      const ctx = getAudioContext();
+      if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          await ctx.resume();
+        } catch (_) {}
+      }
+
+      let currentStreamReqId = null;
+      let sampleRate = 48000;
+      let nextStartTime = 0;
+      let hasStartedPlayback = false;
+      let pendingBuffers = [];
+      let pendingMs = 0;
+      let turnAcquired = false;
+      let turnAcquirePromise = null;
+      let turnSkipped = false;
+      let aborted = false;
+      let seqBroken = false;
+      let underrunCount = 0;
+      let drainResolve = null;
+      const activeSources = new Set();
+
+      const checkDrain = () => {
+        if (drainResolve && activeSources.size === 0) {
+          const r = drainResolve;
+          drainResolve = null;
+          r();
+        }
+      };
+
+      const player = {
+        stop() {
+          aborted = true;
+          pendingBuffers = [];
+          pendingMs = 0;
+          for (const src of activeSources) {
+            try { src.onended = null; } catch (_) {}
+            try { src.stop(); } catch (_) {}
+            try { src.disconnect(); } catch (_) {}
+          }
+          activeSources.clear();
+          if (outputGraph) {
+            try { outputGraph.disconnect(); } catch (_) {}
+          }
+          checkDrain();
+        },
+      };
+
+      const outputGraph = createStreamAudioOutput(
+        ctx,
+        volumeRatio,
+        () => mySeq === ttsRequestSeq && activeTtsStreamPlayer === player && !aborted
+      );
+      activeTtsStreamPlayer = player;
+
+      const scheduleFloat32 = (float32, sr, isSilence = false) => {
+        if (aborted || mySeq !== ttsRequestSeq || !float32 || float32.length === 0) return;
+        const safeSr = Number.isFinite(sr) && sr >= 8000 ? sr : 48000;
+        // AudioBuffer 作成時に元 PCM の sampleRate を明示し、44.1kHz 等の環境ではブラウザ側リサンプルへ委譲
+        const buf = ctx.createBuffer(1, float32.length, safeSr);
+        if (typeof buf.getChannelData === 'function') {
+          buf.getChannelData(0).set(float32);
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(outputGraph.input);
+
+        const now = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;
+        if (hasStartedPlayback && !isSilence && nextStartTime < now - 0.005) {
+          underrunCount += 1;
+        }
+        const startAt = Math.max(nextStartTime, now + 0.02);
+        const dur = typeof buf.duration === 'number' && buf.duration > 0 ? buf.duration : float32.length / safeSr;
+        nextStartTime = startAt + dur;
+        hasStartedPlayback = true;
+        if (!isSilence) {
+          playedAnyChunk = true;
+        }
+        activeSources.add(src);
+        src.onended = () => {
+          activeSources.delete(src);
+          checkDrain();
+        };
+        src.start(startAt);
+      };
+
+      const flushPendingBuffers = () => {
+        if (!turnAcquired || aborted || mySeq !== ttsRequestSeq) return;
+        const queued = pendingBuffers;
+        pendingBuffers = [];
+        pendingMs = 0;
+        for (const item of queued) {
+          scheduleFloat32(item.float32, item.sr, item.isSilence);
+        }
+      };
+
+      const triggerTurnAcquireOnce = () => {
+        if (turnAcquirePromise || turnAcquired || turnSkipped || aborted) return;
+        turnAcquirePromise = ensurePlaybackTurn().then((canPlay) => {
+          if (aborted || mySeq !== ttsRequestSeq) return false;
+          if (!canPlay) {
+            turnSkipped = true;
+            aborted = true;
+            pendingBuffers = [];
+            pendingMs = 0;
+            // Issue #118 & #119: skipped 時は worker 側の合成も即時キャンセルして VRAM/時間浪費を防ぐ
+            const cancelArgs = currentStreamReqId ? { requestId: currentStreamReqId } : {};
+            Promise.resolve(invoke('cancel_speech_tts', cancelArgs)).catch(() => {});
+            return false;
+          }
+          turnAcquired = true;
+          setMascotTtsStatus('playing', '再生中', '音声を再生中（クリックで停止）');
+          flushPendingBuffers();
+          return true;
+        });
+      };
+
+      const enqueueFloat32 = (float32, sr, isSilence = false) => {
+        if (aborted || mySeq !== ttsRequestSeq || !float32 || float32.length === 0) return;
+        if (turnAcquired) {
+          flushPendingBuffers();
+          scheduleFloat32(float32, sr, isSilence);
+          return;
+        }
+        pendingBuffers.push({ float32, sr, isSilence });
+        if (!isSilence) {
+          const safeSr = Number.isFinite(sr) && sr >= 8000 ? sr : 48000;
+          pendingMs += (float32.length / safeSr) * 1000;
+          if (pendingMs >= TTS_PCM_PREBUFFER_MS) {
+            triggerTurnAcquireOnce();
+          }
+          // ターン待機中の蓄積上限（10秒分）を超えたら合成を中断して鮮度切れ競合・メモリ肥大を防ぐ
+          if (pendingMs > TTS_PCM_MAX_PENDING_BUFFER_MS && !turnAcquired) {
+            console.warn(
+              `[TTS] Pending PCM buffer exceeded ${TTS_PCM_MAX_PENDING_BUFFER_MS}ms while waiting for turn; cancelling worker synthesis.`
+            );
+            aborted = true;
+            turnSkipped = true;
+            pendingBuffers = [];
+            pendingMs = 0;
+            const cancelArgs = currentStreamReqId ? { requestId: currentStreamReqId } : {};
+            Promise.resolve(invoke('cancel_speech_tts', cancelArgs)).catch(() => {});
+          }
+        }
+      };
+
+      let fallbackFromChunkIndex = -1;
+      for (let i = 0; i < chunks.length; i++) {
+        if (aborted || turnSkipped || mySeq !== ttsRequestSeq || !pluginSettings.tts || pluginSettings.tts.enabled !== true) {
+          break;
+        }
+        if (!hasStartedPlayback && mySeq === ttsRequestSeq) {
+          setMascotTtsStatus('preparing', '準備中…', '音声を準備中（クリックで停止）');
+        }
+
+        const streamId = `pcm-${mySeq}-${i}-${Date.now()}`;
+        const reqId = `stream-req-${mySeq}-${i}-${Date.now()}`;
+        currentStreamReqId = reqId;
+        let expectedSeq = 0;
+        let receivedChunkForText = false;
+
+        ttsPcmStreamHandlers.set(streamId, (payload) => {
+          if (aborted || mySeq !== ttsRequestSeq) return;
+          const evType = payload.event_type;
+          if (evType === 'meta') {
+            if (typeof payload.sample_rate === 'number' && payload.sample_rate >= 8000) {
+              sampleRate = payload.sample_rate;
+            }
+          } else if (evType === 'chunk') {
+            if (typeof payload.sample_rate === 'number' && payload.sample_rate >= 8000) {
+              sampleRate = payload.sample_rate;
+            }
+            if (typeof payload.seq === 'number' && payload.seq !== expectedSeq) {
+              console.warn(
+                `[TTS] PCM chunk seq mismatch (expected ${expectedSeq}, got ${payload.seq}); falling back to chunk WAV.`
+              );
+              seqBroken = true;
+              aborted = true;
+              Promise.resolve(invoke('cancel_speech_tts', { requestId: reqId })).catch(() => {});
+              return;
+            }
+            expectedSeq += 1;
+            const f32 = decodePcm16Base64ToFloat32(payload.pcm_b64);
+            if (f32.length > 0) {
+              receivedChunkForText = true;
+              enqueueFloat32(f32, sampleRate, false);
+            }
+          } else if (evType === 'end') {
+            // 200ms 未満の極短発話でも end 到着でターン取得＆再生開始させる
+            if (receivedChunkForText && !turnAcquired && !turnAcquirePromise && pendingBuffers.length > 0) {
+              triggerTurnAcquireOnce();
+            }
+          }
+        });
+
+        isTtsSynthesizing = true;
+        try {
+          const streamArgs = {
+            streamId,
+            requestId: reqId,
+            text: chunks[i],
+            priority,
+            clientId,
+            coordinationEnabled,
+          };
+          if (speechModel !== null) streamArgs.speechModel = speechModel;
+          if (speechDevice !== null) streamArgs.speechDevice = speechDevice;
+          if (voice !== null) streamArgs.voice = voice;
+          if (caption !== null) streamArgs.caption = caption;
+
+          const summary = await invoke('synthesize_tts_stream', streamArgs);
+          if (mySeq === ttsRequestSeq) isTtsSynthesizing = false;
+
+          if (seqBroken) {
+            fallbackFromChunkIndex = i;
+            break;
+          }
+          if (aborted || turnSkipped || mySeq !== ttsRequestSeq) {
+            break;
+          }
+          if (summary && typeof summary === 'object') {
+            if (summary.skipped) {
+              continue;
+            }
+            recordPcmStreamingRtfx(summary.audio_duration_ms, summary.elapsed_ms);
+          }
+
+          // 極短文などでターン取得が未開始だった場合もここで確実に発火し、次チャンク前に結果を確認
+          if (receivedChunkForText && !turnAcquired && !turnAcquirePromise && pendingBuffers.length > 0) {
+            triggerTurnAcquireOnce();
+          }
+          if (turnAcquirePromise) {
+            const ok = await turnAcquirePromise;
+            if (!ok || aborted || mySeq !== ttsRequestSeq) break;
+          }
+
+          // 句点「。」・読点「、」の間をサンプル単位の無音バッファとして連結（最終チャンクは 0ms）
+          const pauseMs = computeChunkTrailingPauseMs(chunks[i], i === chunks.length - 1);
+          if (pauseMs > 0 && turnAcquired && !aborted) {
+            const pauseSamples = Math.max(1, Math.round((sampleRate * pauseMs) / 1000));
+            enqueueFloat32(new Float32Array(pauseSamples), sampleRate, true);
+          }
+
+          // RTFx 低下でセッションフォールバックが発動したら残りのチャンクは一括 WAV 経路へ切り替え
+          if (ttsPcmStreamingDisabledForSession && i + 1 < chunks.length) {
+            fallbackFromChunkIndex = i + 1;
+            break;
+          }
+        } catch (err) {
+          if (mySeq === ttsRequestSeq) isTtsSynthesizing = false;
+          console.warn('[TTS] PCM streaming synthesis failed:', err);
+          if (!playedAnyChunk) {
+            lastErrorInfo = classifyTtsError(err);
+          }
+          break;
+        } finally {
+          ttsPcmStreamHandlers.delete(streamId);
+        }
+      }
+
+      // 再生中ソースの完了を待機
+      if (!aborted && mySeq === ttsRequestSeq && activeSources.size > 0) {
+        await new Promise((resolve) => {
+          drainResolve = resolve;
+          checkDrain();
+        });
+      }
+
+      if (underrunCount >= TTS_PCM_UNDERRUN_FALLBACK_LIMIT) {
+        ttsPcmStreamingDisabledForSession = true;
+        console.warn(
+          `[TTS] PCM streaming underrun count (${underrunCount}) >= ${TTS_PCM_UNDERRUN_FALLBACK_LIMIT}; falling back to chunk WAV for this session.`
+        );
+      }
+
+      if (activeTtsStreamPlayer === player) {
+        activeTtsStreamPlayer = null;
+      }
+      try {
+        outputGraph.disconnect();
+      } catch (_) {}
+
+      // seq 欠落やセッション中 RTFx フォールバック時は残りチャンクを一括 WAV 経路で継続再生
+      if (fallbackFromChunkIndex >= 0 && mySeq === ttsRequestSeq && !turnSkipped) {
+        let nextSynthPromise = requestChunk(chunks[fallbackFromChunkIndex]);
+        for (let i = fallbackFromChunkIndex; i < chunks.length; i++) {
+          const res = await nextSynthPromise;
+          if (mySeq !== ttsRequestSeq || !pluginSettings.tts || pluginSettings.tts.enabled !== true) {
+            return;
+          }
+          if (res && res.skipped) {
+            nextSynthPromise = i + 1 < chunks.length ? requestChunk(chunks[i + 1]) : null;
+            continue;
+          }
+          if (res && res.dataUrl) {
+            const canPlay = await ensurePlaybackTurn();
+            if (!canPlay || mySeq !== ttsRequestSeq) return;
+            nextSynthPromise = i + 1 < chunks.length ? requestChunk(chunks[i + 1]) : null;
+            const played = await playChunkAudio(res.dataUrl);
+            if (played) playedAnyChunk = true;
+            if (mySeq !== ttsRequestSeq) return;
+          } else {
+            if (res && res.error) lastErrorInfo = classifyTtsError(res.error);
+            nextSynthPromise = i + 1 < chunks.length ? requestChunk(chunks[i + 1]) : null;
+          }
+        }
+      }
+      return;
+    }
+
     // 1チャンク先読みパイプライン（同時リクエストは常に最大1本でローカルGPU競合を防止）
     // Issue #119: 再生ターン取得は先頭チャンク合成完了後・実再生直前に統一する（合成中リース空消費・競合を防止）
     let nextSynthPromise = requestChunk(chunks[0]);
@@ -1673,6 +2150,11 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
     }
   } finally {
     if (mySeq === ttsRequestSeq) {
+      if (activeTtsStreamPlayer) {
+        const sp = activeTtsStreamPlayer;
+        activeTtsStreamPlayer = null;
+        try { sp.stop(); } catch (_) {}
+      }
       releaseActiveTtsLease();
       isTtsPipelineActive = false;
       isTtsSynthesizing = false;
@@ -5560,6 +6042,15 @@ window.addEventListener('DOMContentLoaded', async () => {
             hideMascotBubble();
           }
         }
+      }
+    });
+    // speech.cpp PCM ストリーミングチャンク受信 (Issue #118)
+    window.__TAURI__.event.listen('tts-pcm-chunk', (event) => {
+      const payload = event?.payload;
+      if (!payload || typeof payload !== 'object' || !payload.stream_id) return;
+      const handler = ttsPcmStreamHandlers.get(payload.stream_id);
+      if (handler) {
+        handler(payload);
       }
     });
   }
