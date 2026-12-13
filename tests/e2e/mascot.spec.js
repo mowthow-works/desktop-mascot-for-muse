@@ -807,11 +807,11 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await expect(page.locator('#lipsync-part-target')).toBeVisible();
     await expect(page.locator('#btn-load-part-source')).toContainText('パーツを切り出す画像を選択する');
 
-    // 口3種 + 目2種の計5種すべてが選択肢に揃っていること
+    // 口3種 + 目2種の基本5種が先頭にすべて揃っていること（Issue #129 で感情パーツ群を追加拡張）
     const optionValues = await page.locator('#lipsync-part-target option').evaluateAll(
       (els) => els.map((e) => e.value)
     );
-    expect(optionValues).toEqual([
+    expect(optionValues.slice(0, 5)).toEqual([
       'mouth_small.png',
       'mouth_mid.png',
       'mouth_open.png',
@@ -2043,5 +2043,211 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
 
     await page.locator('#btn-save').click();
     await expect.poll(() => page.evaluate(() => window.__SAVED_SETTING__?.tts?.emotion_marks_enabled)).toBe(false);
+  });
+
+  test('Issue #129 案4 Phase 1b: STEP 2 で感情ベース絵モード（微スケール・目口重ね確認・閉じ口プロンプト・上書き確認）、眉2楕円、一覧チップ削除＆即プレビューが機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      const TINY_PNG =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC';
+      window.__TAURI_INVOKED__ = [];
+      window.__COPIED_TEXT__ = '';
+      window.__MOCK_EMOTION_FILES__ = ['emotion_happy_base.png'];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (txt) => {
+            window.__COPIED_TEXT__ = String(txt || '');
+          },
+        },
+      });
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_provider_info') {
+              return {
+                key: 'muse',
+                display_name: 'Muse',
+                default_avatar_name: 'ラッキー',
+                capabilities: { supports_usage_limit: true, supports_live_quotes: true },
+              };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return {
+                setting: { tts: { enabled: true, emotion_expression_intensity: 100, emotion_marks_enabled: true } },
+                quotes: { touch_reactions: ['はーい'], default_idle_quotes: ['待機中'] },
+              };
+            }
+            if (cmd === 'get_lipsync_status') {
+              return {
+                has_close: true,
+                has_eye_close: true,
+                has_mouth_open: true,
+                ready_mode: 'parts',
+                emotion_part_files: [...window.__MOCK_EMOTION_FILES__],
+              };
+            }
+            if (cmd === 'get_lipsync_pack') {
+              return {
+                ready_mode: 'parts',
+                close: TINY_PNG,
+                eye_close: TINY_PNG,
+                mouth_open: TINY_PNG,
+                emotion_parts: {},
+              };
+            }
+            if (cmd === 'save_lipsync_image') {
+              const fn = args?.fileName;
+              if (fn && fn.startsWith('emotion_') && !window.__MOCK_EMOTION_FILES__.includes(fn)) {
+                window.__MOCK_EMOTION_FILES__.push(fn);
+              }
+              return {
+                has_close: true,
+                has_eye_close: true,
+                has_mouth_open: true,
+                ready_mode: 'parts',
+                emotion_part_files: [...window.__MOCK_EMOTION_FILES__],
+              };
+            }
+            if (cmd === 'delete_emotion_lipsync_image') {
+              const fn = args?.fileName;
+              window.__MOCK_EMOTION_FILES__ = window.__MOCK_EMOTION_FILES__.filter((x) => x !== fn);
+              return {
+                has_close: true,
+                has_eye_close: true,
+                has_mouth_open: true,
+                ready_mode: 'parts',
+                emotion_part_files: [...window.__MOCK_EMOTION_FILES__],
+              };
+            }
+            if (cmd === 'preview_emotion_expression') return true;
+            if (cmd === 'get_speech_cpp_environment') {
+              return { binary_installed: false, fetched_models: [], voices: [] };
+            }
+            if (cmd === 'get_mcp_status') return { enabled: false };
+            if (cmd === 'get_challenge_status') return { blocked: false };
+            if (cmd === 'get_gadget_config') return { mascot_scale: 'standard' };
+            if (cmd === 'get_autostart_status') return false;
+            return null;
+          },
+        },
+        event: { listen: async () => () => {} },
+        window: { getCurrentWindow: () => ({ close: async () => {} }) },
+      };
+    });
+
+    await page.setViewportSize({ width: 820, height: 1200 });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+
+    // 配置済みチップに emotion_happy_base.png が表示され、🎭 プレビューボタンが動作すること
+    const happyChip = page.locator('#emotion-parts-chip-list .emotion-part-chip[data-emotion-file="emotion_happy_base.png"]');
+    await expect(happyChip).toBeVisible();
+    await happyChip.locator('[data-chip-preview="happy"]').click();
+    const chipPrevCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(chipPrevCall.args.category).toBe('happy');
+    expect(chipPrevCall.args.lipsyncDemo).toBe(true);
+
+    // 感情ベース絵（emotion_happy_base.png）選択でベース絵モードUIへ切替わり、happy 時は口パク専用ラベルになること
+    await page.locator('#lipsync-part-target').selectOption('emotion_happy_base.png');
+    await expect(page.locator('#part-base-scale-box')).toBeVisible();
+    await expect(page.locator('#part-ellipse-sliders-box')).toBeHidden();
+    await expect(page.locator('#btn-part-overlay-check')).toBeVisible();
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('口パク重ね確認');
+    await expect(page.locator('#btn-preview-target-emotion')).toBeVisible();
+    await expect(page.locator('#btn-preview-target-emotion')).toHaveClass(/btn-save/);
+    // 配置済み emotion_happy_base.png かつ未編集時は実機確認が有効（opacity=1・ヒント非表示）
+    await expect(page.locator('#btn-preview-target-emotion')).toBeEnabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeHidden();
+    const enabledOpacity = await page.locator('#btn-preview-target-emotion').evaluate((el) => parseFloat(getComputedStyle(el).opacity));
+    expect(enabledOpacity).toBeGreaterThan(0.95);
+    await expect(page.locator('#btn-save-lipsync-part')).toContainText('感情ベース絵を保存');
+
+    // 未配置の感情（emotion_sad_base.png）では実機確認が無効（明確なグレーアウト＋理由ヒント表示）かつ通常「目・口重ね確認」表記になること
+    await page.locator('#lipsync-part-target').selectOption('emotion_sad_base.png');
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeVisible();
+    await expect.poll(() =>
+      page.locator('#btn-preview-target-emotion').evaluate((el) => parseFloat(getComputedStyle(el).opacity))
+    ).toBeLessThan(0.6);
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('目・口重ね確認');
+    await page.locator('#lipsync-part-target').selectOption('emotion_happy_base.png');
+
+    // 専用プロンプトにアンカー3点固定と「閉じた口」が明記されていること
+    await page.locator('#btn-copy-part-prompt').click();
+    const copiedPrompt = await page.evaluate(() => window.__COPIED_TEXT__);
+    expect(copiedPrompt).toContain('アンカー3点');
+    expect(copiedPrompt).toContain('閉じた口');
+
+    // 画像を読み込むと未保存扱いとなり「この感情を実機確認」が一時無効化され、口パク重ね確認は eye_close を重ねないこと
+    const tinyPngBuf = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC',
+      'base64'
+    );
+    await page.locator('#lipsync-part-file-input').setInputFiles({
+      name: 'happy_base.png',
+      mimeType: 'image/png',
+      buffer: tinyPngBuf,
+    });
+    await expect(page.locator('#btn-part-overlay-check')).toBeEnabled();
+    await expect(page.locator('#btn-save-lipsync-part')).toBeEnabled();
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+    await page.locator('#btn-part-overlay-check').click();
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('重ね確認停止');
+    await page.locator('#btn-part-overlay-check').click();
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('口パク重ね確認');
+
+    await page.evaluate(() => { window.__TAURI_INVOKED__.length = 0; });
+    page.once('dialog', (d) => d.dismiss());
+    await page.locator('#btn-save-lipsync-part').click();
+    expect(await page.evaluate(() => window.__TAURI_INVOKED__.some((c) => c.cmd === 'save_lipsync_image'))).toBe(false);
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+
+    page.once('dialog', (d) => d.accept());
+    await page.locator('#btn-save-lipsync-part').click();
+    await expect.poll(() =>
+      page.evaluate(() => window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_lipsync_image')?.args?.fileName)
+    ).toBe('emotion_happy_base.png');
+    // 保存直後は実機確認が有効化し（クリックで lipsyncDemo: true 送出）、1px 位置補正を行うと再び未保存扱いで無効化されること
+    await expect(page.locator('#btn-preview-target-emotion')).toBeEnabled();
+    await page.locator('#btn-preview-target-emotion').click();
+    const targetPrevCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(targetPrevCall.args.category).toBe('happy');
+    expect(targetPrevCall.args.lipsyncDemo).toBe(true);
+    await page.locator('#btn-part-nudge-right').click();
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeVisible();
+    await page.locator('#btn-part-nudge-left').click();
+    await expect(page.locator('#btn-preview-target-emotion')).toBeEnabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeHidden();
+
+    // 独立眉（emotion_sad_brow.png）選択で左右2楕円（眉ラベル）へ切替わること
+    await page.locator('#lipsync-part-target').selectOption('emotion_sad_brow.png');
+    await expect(page.locator('#part-base-scale-box')).toBeHidden();
+    await expect(page.locator('#part-ellipse-sliders-box')).toBeVisible();
+    await expect(page.locator('#part-eye-selector-row')).toBeVisible();
+    await expect(page.locator('#part-dual-left-label')).toContainText('左の眉');
+
+    // チップの削除ボタン確認承諾で delete_emotion_lipsync_image が呼ばれチップが消えること
+    page.once('dialog', (d) => d.accept());
+    await happyChip.locator('[data-chip-delete="emotion_happy_base.png"]').click();
+    await expect(happyChip).toHaveCount(0);
+    const delCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'delete_emotion_lipsync_image')
+    );
+    expect(delCall.args.fileName).toBe('emotion_happy_base.png');
+  });
+
+  test('Issue #129 回帰: リップシンクキャンバスの opacity transition が無効化され、動画との二重露光を防ぐこと', async ({ page }) => {
+    await page.goto('/index.html');
+    const transitionDur = await page.evaluate(() => {
+      const c = document.getElementById('avatar-lipsync-canvas');
+      return c ? window.getComputedStyle(c).transitionDuration : '';
+    });
+    expect(transitionDur).toBe('0s');
   });
 });

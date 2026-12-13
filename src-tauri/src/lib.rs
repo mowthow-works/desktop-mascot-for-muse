@@ -2093,6 +2093,39 @@ pub struct LipsyncStatus {
     pub has_mouth_mid: bool,
     pub has_mouth_open: bool,
     pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
+    /// Issue #129 (案4 Phase 1b): avatars/lipsync/ 内の配置済み emotion_*.png 一覧
+    #[serde(default)]
+    pub emotion_part_files: Vec<String>,
+}
+
+fn validate_emotion_lipsync_delete_filename(raw: &str) -> Result<String, String> {
+    let valid = validate_lipsync_filename(raw)?;
+    if !valid.starts_with("emotion_") {
+        return Err("基本パーツは削除できません。削除できるのは emotion_*.png の感情パーツのみです。".to_string());
+    }
+    Ok(valid)
+}
+
+fn collect_emotion_part_files(dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for cat in ["happy", "gentle", "surprised", "sad", "serious"] {
+        for part in ["base", "brow", "eye", "mouth_close", "mouth", "blush"] {
+            let fname = format!("emotion_{}_{}.png", cat, part);
+            if dir.join(&fname).is_file() {
+                found.push(fname);
+            }
+        }
+    }
+    if dir.join("emotion_blush.png").is_file() {
+        found.push("emotion_blush.png".to_string());
+    }
+    for mark in ["note", "bang", "sweat", "focus"] {
+        let fname = format!("emotion_mark_{}.png", mark);
+        if dir.join(&fname).is_file() {
+            found.push(fname);
+        }
+    }
+    found
 }
 
 fn validate_lipsync_filename(raw: &str) -> Result<String, String> {
@@ -2181,6 +2214,8 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
         has_eye_close,
     );
 
+    let emotion_part_files = collect_emotion_part_files(dir);
+
     LipsyncStatus {
         has_close,
         has_small,
@@ -2193,6 +2228,7 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
         has_mouth_mid,
         has_mouth_open,
         ready_mode,
+        emotion_part_files,
     }
 }
 
@@ -2324,6 +2360,7 @@ fn preview_emotion_expression(
     duration_ms: Option<u64>,
     marks_enabled: Option<bool>,
     intensity: Option<u8>,
+    lipsync_demo: Option<bool>,
 ) -> Result<bool, String> {
     let valid_cat = validate_preview_emotion_category(&category)?;
     let clamped_duration = duration_ms.unwrap_or(2400).clamp(500, 6000);
@@ -2334,6 +2371,7 @@ fn preview_emotion_expression(
             "duration_ms": clamped_duration,
             "marks_enabled": marks_enabled,
             "intensity": clamped_intensity,
+            "lipsync_demo": lipsync_demo.unwrap_or(false),
         });
         let _ = main_win.emit("preview-emotion-expression", payload);
         return Ok(true);
@@ -2369,6 +2407,32 @@ fn save_lipsync_image(
     }
 
     Ok(inspect_lipsync_dir(&dir))
+}
+
+/// Issue #129 (案4 Phase 1b): 配置済みの感情パーツ（`emotion_*.png` のみ）を安全に個別削除する。
+/// 基本パーツ（`close.png`・`mouth_*.png`・`eye_*.png` 等）の誤削除はバックエンド側で物理拒否する。
+fn delete_emotion_lipsync_image_in_dir(dir: &std::path::Path, file_name: &str) -> Result<LipsyncStatus, String> {
+    let valid_name = validate_emotion_lipsync_delete_filename(file_name)?;
+    let target_path = dir.join(&valid_name);
+    if target_path.is_file() {
+        fs::remove_file(&target_path)
+            .map_err(|e| format!("感情パーツの削除に失敗しました: {}", e))?;
+    }
+    Ok(inspect_lipsync_dir(dir))
+}
+
+#[tauri::command]
+fn delete_emotion_lipsync_image(
+    app: AppHandle,
+    file_name: String,
+) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    let status = delete_emotion_lipsync_image_in_dir(&dir, &file_name)?;
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("settings-updated", ());
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -7727,6 +7791,7 @@ pub fn run() {
             get_lipsync_status,
             get_lipsync_pack,
             save_lipsync_image,
+            delete_emotion_lipsync_image,
             preview_emotion_expression,
             get_mcp_status,
             update_mcp_config,
@@ -8649,6 +8714,25 @@ mod tests {
         }
         assert!(validate_preview_emotion_category("angry").is_err());
         assert!(validate_preview_emotion_category("unknown").is_err());
+
+        // Issue #129 (Phase 1b): LipsyncStatus.emotion_part_files 検出と emotion_*.png 限定削除ガード
+        let st_with_emo = inspect_lipsync_dir(&tmp_dir);
+        assert!(st_with_emo.emotion_part_files.contains(&"emotion_happy_base.png".to_string()));
+        assert!(st_with_emo.emotion_part_files.contains(&"emotion_sad_brow.png".to_string()));
+        assert!(!st_with_emo.emotion_part_files.contains(&"emotion_angry_base.png".to_string()));
+
+        // 基本パーツおよびパストラバーサルは物理拒否されること
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "close.png").is_err());
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "mouth_open.png").is_err());
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "eye_close.png").is_err());
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "../emotion_happy_base.png").is_err());
+        assert!(tmp_dir.join("close.png").is_file());
+
+        // emotion_*.png のみ安全に削除でき、一覧から消えること
+        let st_after_del = delete_emotion_lipsync_image_in_dir(&tmp_dir, "emotion_happy_base.png").unwrap();
+        assert!(!tmp_dir.join("emotion_happy_base.png").exists());
+        assert!(!st_after_del.emotion_part_files.contains(&"emotion_happy_base.png".to_string()));
+        assert!(st_after_del.emotion_part_files.contains(&"emotion_sad_brow.png".to_string()));
 
         // 目パーツのみ（口パーツなし）でも parts モードになること
         let eye_only_dir = tmp_dir.join("eye_only");

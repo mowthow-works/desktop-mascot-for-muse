@@ -514,6 +514,7 @@ let emotionLastFrameAt = 0;
 let emotionPreviewTimer = null;
 let emotionPreviewRafId = null;
 let emotionPreviewActive = false;
+let emotionPreviewSeq = 0;
 let emotionPreviewMarksOverride = null;
 let emotionPreviewIntensityOverride = null;
 const emotionSparkles = Array.from({ length: 5 }, (_, i) => ({
@@ -694,6 +695,7 @@ function stepPendingEmotionSwap(nowMs) {
 }
 
 function cancelEmotionPreview(clearOverrides = true) {
+  emotionPreviewSeq++;
   if (emotionPreviewTimer) {
     clearTimeout(emotionPreviewTimer);
     emotionPreviewTimer = null;
@@ -875,14 +877,71 @@ function beginEmotionFadeOut(immediate = false, hideWhenDone = false) {
   emotionFadeOutRafId = requestAnimationFrame(step);
 }
 
+const EMOTION_PREVIEW_DEMO_MOUTH_PATTERN = [
+  'small',
+  'mid',
+  'open',
+  'mid',
+  'open',
+  'small',
+  'close',
+  'small',
+  'open',
+  'mid',
+  'open',
+  'small',
+];
+
+function computeEmotionPreviewDemoMouthState(elapsedMs, durationMs, pack) {
+  if (!pack) return { mouthSlot: 'close', speakingNorm: 0 };
+  const hasMouth =
+    pack.ready_mode === 'parts'
+      ? hasMouthPartsForPack(pack)
+      : Boolean((pack.ready_mode === '4step' || pack.ready_mode === '2step') && pack.open);
+  if (!hasMouth) return { mouthSlot: 'close', speakingNorm: 0 };
+
+  const leadCloseMs = 450;
+  const tailCloseMs = 650;
+  if (elapsedMs < leadCloseMs || elapsedMs >= Math.max(leadCloseMs + 200, durationMs - tailCloseMs)) {
+    return { mouthSlot: 'close', speakingNorm: 0 };
+  }
+  const stepMs = 115;
+  const idx = Math.floor((elapsedMs - leadCloseMs) / stepMs) % EMOTION_PREVIEW_DEMO_MOUTH_PATTERN.length;
+  const rawSlot = EMOTION_PREVIEW_DEMO_MOUTH_PATTERN[idx] || 'close';
+  const mouthSlot =
+    pack.ready_mode === 'parts'
+      ? resolvePartsMouthSlot(pack, rawSlot)
+      : pack[rawSlot]
+        ? rawSlot
+        : rawSlot === 'close'
+          ? 'close'
+          : 'open';
+  const normMap = { open: 0.72, mid: 0.45, small: 0.22, close: 0 };
+  return { mouthSlot, speakingNorm: normMap[mouthSlot] || 0 };
+}
+
 function startEmotionExpressionPreview(payload) {
   if (!payload || typeof payload !== 'object') return;
   // 実発話中はプレビューを抑止して本発話を優先する
   if (isTtsPipelineActive || currentTtsAudio) return;
+
+  // 保存直後（settings-updated 経由の loadLipsyncPack 実行中）は新パックのデコード完了を待ってから開始する
+  if (lipsyncPackLoadPromise) {
+    cancelEmotionPreview(false);
+    const reqSeq = ++emotionPreviewSeq;
+    lipsyncPackLoadPromise.finally(() => {
+      if (reqSeq !== emotionPreviewSeq) return;
+      if (isTtsPipelineActive || currentTtsAudio) return;
+      startEmotionExpressionPreview(payload);
+    });
+    return;
+  }
+
   const rawCat = String(payload.category || 'neutral').trim().toLowerCase();
   const prof = getEmotionProfile(rawCat);
   const cat = prof.category || 'neutral';
   const durationMs = Math.max(500, Math.min(6000, Number(payload.duration_ms) || 2400));
+  const lipsyncDemo = Boolean(payload.lipsync_demo);
 
   cancelEmotionPreview(false);
   emotionPreviewMarksOverride = typeof payload.marks_enabled === 'boolean' ? payload.marks_enabled : null;
@@ -917,14 +976,19 @@ function startEmotionExpressionPreview(payload) {
   };
   setActiveMascotEmotion(parsed, { fromPreview: true });
 
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const tickPreview = (now) => {
     if (!emotionPreviewActive || isTtsPipelineActive || currentTtsAudio) {
       emotionPreviewRafId = null;
       return;
     }
+    const elapsedMs = Math.max(0, now - startedAt);
     const eyeSlot = isLipsyncAvailable() ? computePartsBlinkEyeSlot(lipsyncPack, now) : 'open';
+    const demoMouth = lipsyncDemo
+      ? computeEmotionPreviewDemoMouthState(elapsedMs, durationMs, lipsyncPack)
+      : { mouthSlot: 'close', speakingNorm: 0 };
     try {
-      renderLipsyncCanvasWithEmotion('close', eyeSlot, now, 0);
+      renderLipsyncCanvasWithEmotion(demoMouth.mouthSlot, eyeSlot, now, demoMouth.speakingNorm);
     } catch (_) {}
     if (typeof requestAnimationFrame === 'function') {
       emotionPreviewRafId = requestAnimationFrame(tickPreview);
@@ -1267,6 +1331,7 @@ function applyProviderBrandingUI() {
 // TTS連動 PNGTuber 4段階リップシンク制御 (Issue #80)
 // ==========================================
 let lipsyncPack = null;
+let lipsyncPackLoadPromise = null;
 let lipsyncDecodedImages = {};
 let lipsyncCurrentSlot = null;
 let lipsyncCurrentEyeSlot = 'open';
@@ -1302,6 +1367,14 @@ function isLipsyncAvailable() {
   );
 }
 
+function isDrawableLipsyncImage(img) {
+  if (!img) return false;
+  if (typeof img.complete === 'boolean' && !img.complete) return false;
+  const w = Number(img.naturalWidth || img.width || 0);
+  const h = Number(img.naturalHeight || img.height || 0);
+  return w > 0 && h > 0;
+}
+
 function decodeLipsyncImage(src) {
   return new Promise((resolve) => {
     if (!src || typeof Image === 'undefined') {
@@ -1311,9 +1384,12 @@ function decodeLipsyncImage(src) {
     const img = new Image();
     img.onload = () => {
       if (typeof img.decode === 'function') {
-        img.decode().then(() => resolve(img)).catch(() => resolve(img));
+        img
+          .decode()
+          .then(() => resolve(isDrawableLipsyncImage(img) ? img : null))
+          .catch(() => resolve(isDrawableLipsyncImage(img) ? img : null));
       } else {
-        resolve(img);
+        resolve(isDrawableLipsyncImage(img) ? img : null);
       }
     };
     img.onerror = () => resolve(null);
@@ -1321,70 +1397,80 @@ function decodeLipsyncImage(src) {
   });
 }
 
-async function loadLipsyncPack() {
-  try {
-    const pack = await invoke('get_lipsync_pack');
-    if (
-      pack &&
-      typeof pack === 'object' &&
-      (pack.ready_mode === 'parts' || pack.ready_mode === '4step' || pack.ready_mode === '2step')
-    ) {
-      lipsyncPack = pack;
-      const decoded = {};
-      const keys = [
-        'close',
-        'small',
-        'mid',
-        'open',
-        'blink',
-        'eye_half',
-        'eye_close',
-        'mouth_small',
-        'mouth_mid',
-        'mouth_open',
-      ];
-      await Promise.all(
-        keys.map(async (key) => {
-          if (pack[key]) {
-            const img = await decodeLipsyncImage(pack[key]);
-            if (img) decoded[key] = img;
-          }
-        })
-      );
-      // Issue #100 案4 予約: emotion_<category>_<part>.png が存在すれば追加デコード
-      if (pack.emotion_parts && typeof pack.emotion_parts === 'object') {
-        const emoEntries = Object.entries(pack.emotion_parts);
+function loadLipsyncPack() {
+  const run = (async () => {
+    try {
+      const pack = await invoke('get_lipsync_pack');
+      if (
+        pack &&
+        typeof pack === 'object' &&
+        (pack.ready_mode === 'parts' || pack.ready_mode === '4step' || pack.ready_mode === '2step')
+      ) {
+        lipsyncPack = pack;
+        const decoded = {};
+        const keys = [
+          'close',
+          'small',
+          'mid',
+          'open',
+          'blink',
+          'eye_half',
+          'eye_close',
+          'mouth_small',
+          'mouth_mid',
+          'mouth_open',
+        ];
         await Promise.all(
-          emoEntries.map(async ([emoKey, dataUrl]) => {
-            if (typeof dataUrl === 'string' && dataUrl) {
-              const img = await decodeLipsyncImage(dataUrl);
-              if (img) decoded[emoKey] = img;
+          keys.map(async (key) => {
+            if (pack[key]) {
+              const img = await decodeLipsyncImage(pack[key]);
+              if (img) decoded[key] = img;
             }
           })
         );
-      }
-      if (lipsyncPack === pack) {
-        lipsyncDecodedImages = decoded;
-        if (avatarLipsyncCanvas && decoded.close) {
-          const nw = decoded.close.naturalWidth || decoded.close.width || 512;
-          const nh = decoded.close.naturalHeight || decoded.close.height || 512;
-          const side = Math.min(512, Math.max(64, Math.min(nw, nh)));
-          if (avatarLipsyncCanvas.width !== side || avatarLipsyncCanvas.height !== side) {
-            avatarLipsyncCanvas.width = side;
-            avatarLipsyncCanvas.height = side;
+        // Issue #100 案4 予約: emotion_<category>_<part>.png が存在すれば追加デコード
+        if (pack.emotion_parts && typeof pack.emotion_parts === 'object') {
+          const emoEntries = Object.entries(pack.emotion_parts);
+          await Promise.all(
+            emoEntries.map(async ([emoKey, dataUrl]) => {
+              if (typeof dataUrl === 'string' && dataUrl) {
+                const img = await decodeLipsyncImage(dataUrl);
+                if (img) decoded[emoKey] = img;
+              }
+            })
+          );
+        }
+        if (lipsyncPack === pack) {
+          lipsyncDecodedImages = decoded;
+          if (avatarLipsyncCanvas && isDrawableLipsyncImage(decoded.close)) {
+            const nw = decoded.close.naturalWidth || decoded.close.width || 512;
+            const nh = decoded.close.naturalHeight || decoded.close.height || 512;
+            const side = Math.min(512, Math.max(64, Math.min(nw, nh)));
+            if (avatarLipsyncCanvas.width !== side || avatarLipsyncCanvas.height !== side) {
+              avatarLipsyncCanvas.width = side;
+              avatarLipsyncCanvas.height = side;
+            }
           }
         }
+      } else {
+        lipsyncPack = null;
+        lipsyncDecodedImages = {};
+        deactivateLipsyncLayer(true);
       }
-    } else {
+    } catch (err) {
+      console.warn('[Lipsync] Failed to load lipsync pack:', err);
       lipsyncPack = null;
       lipsyncDecodedImages = {};
-      deactivateLipsyncLayer(true);
     }
-  } catch (err) {
-    console.warn('[Lipsync] Failed to load lipsync pack:', err);
-    lipsyncPack = null;
-    lipsyncDecodedImages = {};
-  }
+  })();
+
+  lipsyncPackLoadPromise = run;
+  run.finally(() => {
+    if (lipsyncPackLoadPromise === run) {
+      lipsyncPackLoadPromise = null;
+    }
+  });
+  return run;
 }
 
 function drawFittedSquareImage(ctx, img, cw, ch) {
@@ -1438,6 +1524,22 @@ function computePartsBlinkEyeSlot(pack, now) {
   // ハイブリッド遷移（Blink-Masked Transition）中は一瞬のまばたきで表情切替を隠す
   const swapBlink = stepPendingEmotionSwap(now);
   if (swapBlink) {
+    // すでに suppress_blink のカスタム閉じ目／感情ベースへ切替完了した直後は通常 eye_close/eye_half を重ねない
+    if (pendingEmotionSwap && pendingEmotionSwap.committed) {
+      const curCat = displayedEmotionCategory || activeEmotionCategory;
+      const curProf = getEmotionProfile(curCat);
+      const curSlot = displayedEmotionSlot || activeEmotionSlot;
+      const hasCustomClosedAfterSwap =
+        curProf &&
+        curProf.eyeBlinkPolicy === 'suppress_blink' &&
+        Boolean(
+          (curSlot && curSlot.eyeKey && isDrawableLipsyncImage(lipsyncDecodedImages[curSlot.eyeKey])) ||
+          (curSlot && curSlot.baseKey && isDrawableLipsyncImage(lipsyncDecodedImages[curSlot.baseKey]))
+        );
+      if (hasCustomClosedAfterSwap) {
+        return 'open';
+      }
+    }
     return resolvePartsEyeSlot(pack, swapBlink);
   }
 
@@ -1543,7 +1645,8 @@ function renderLipsyncCanvasWithEmotion(mouthSlot, eyeSlot, nowMs = 0, speakingN
       const ty = (dispProf.yOffsetPx * (ch / 280) + breath * (ch * 0.004) + nod) * effIntensity;
       const sy = 1.0 + breath * 0.007 * effIntensity;
       const zoom =
-        1.05 +
+        1.0 +
+        0.05 * effIntensity +
         (dispCat === 'surprised' ? activeEmotionPulse * 0.03 * effIntensity : 0) +
         (dispCat === 'serious' ? 0.02 * effIntensity : 0);
       const px = cw * 0.5;
@@ -1554,77 +1657,93 @@ function renderLipsyncCanvasWithEmotion(mouthSlot, eyeSlot, nowMs = 0, speakingN
       ctx.translate(-px, -py);
     }
 
+    let drewBaseFace = false;
     if (lipsyncPack.ready_mode === 'parts') {
-      // Layer 0: ベース絵（完成全体絵ベース方式：emotion_<cat>_base.png → 未配置時は close.png）
-      const customBaseImg =
+      // Layer 0: ベース絵（二段フォールバック：emotion_<cat>_base.png → close.png → 描画不可時はパーツ単体浮き防止のため動画へ委譲）
+      const rawCustomBaseImg =
         effIntensity > 0.01 && dispSlot && dispSlot.baseKey
           ? lipsyncDecodedImages[dispSlot.baseKey] || null
           : null;
-      const baseImg = customBaseImg || lipsyncDecodedImages.close;
+      const customBaseImg = isDrawableLipsyncImage(rawCustomBaseImg) ? rawCustomBaseImg : null;
+      const fallbackCloseImg = isDrawableLipsyncImage(lipsyncDecodedImages.close)
+        ? lipsyncDecodedImages.close
+        : null;
+      const baseImg = customBaseImg || fallbackCloseImg;
       if (baseImg) {
+        drewBaseFace = true;
         drawFittedSquareImage(ctx, baseImg, cw, ch);
 
         // Layer 1: 頬赤み（emotion_<cat>_blush → emotion_blush → プロシージャル頬赤み）
         drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
 
         // Layer 2: 独立眉パーツ（まばたきと独立して常に感情眉を維持）
-        const customBrowImg =
+        const rawCustomBrowImg =
           effIntensity > 0.01 && dispSlot && dispSlot.browKey
             ? lipsyncDecodedImages[dispSlot.browKey] || null
             : null;
+        const customBrowImg = isDrawableLipsyncImage(rawCustomBrowImg) ? rawCustomBrowImg : null;
         if (customBrowImg) {
           drawFittedSquareImage(ctx, customBrowImg, cw, ch);
         }
 
-        // Layer 3: 目パーツ（eyeBlinkPolicy に従い瞬きと調停）
-        const customEyeImg =
+        // Layer 3: 目パーツ（eyeBlinkPolicy に従い瞬きと調停。swap 完了直後から suppress_blink を即時適用）
+        const rawCustomEyeImg =
           effIntensity > 0.01 && dispSlot && dispSlot.eyeKey
             ? lipsyncDecodedImages[dispSlot.eyeKey] || null
             : null;
+        const customEyeImg = isDrawableLipsyncImage(rawCustomEyeImg) ? rawCustomEyeImg : null;
         const suppressNormalBlink =
-          !pendingEmotionSwap &&
+          (!pendingEmotionSwap || Boolean(pendingEmotionSwap.committed)) &&
           dispProf.eyeBlinkPolicy === 'suppress_blink' &&
           Boolean(customEyeImg || customBaseImg);
 
-        if (!suppressNormalBlink && eyeSlot === 'close' && lipsyncDecodedImages.eye_close) {
+        if (!suppressNormalBlink && eyeSlot === 'close' && isDrawableLipsyncImage(lipsyncDecodedImages.eye_close)) {
           drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_close, cw, ch);
-        } else if (!suppressNormalBlink && eyeSlot === 'half' && lipsyncDecodedImages.eye_half) {
+        } else if (!suppressNormalBlink && eyeSlot === 'half' && isDrawableLipsyncImage(lipsyncDecodedImages.eye_half)) {
           drawFittedSquareImage(ctx, lipsyncDecodedImages.eye_half, cw, ch);
         } else if (customEyeImg) {
           drawFittedSquareImage(ctx, customEyeImg, cw, ch);
         }
 
         // Layer 4: 口パーツ（リップシンク独立・無音時はベース絵または mouth_close の口角基準）
-        const customMouthCloseImg =
+        const rawCustomMouthCloseImg =
           effIntensity > 0.01 && dispSlot && dispSlot.mouthCloseKey
             ? lipsyncDecodedImages[dispSlot.mouthCloseKey] || null
             : null;
-        const customMouthImg =
+        const customMouthCloseImg = isDrawableLipsyncImage(rawCustomMouthCloseImg) ? rawCustomMouthCloseImg : null;
+        const rawCustomMouthImg =
           effIntensity > 0.01 && (mouthSlot === 'open' || mouthSlot === 'mid') && dispSlot && dispSlot.mouthKey
             ? lipsyncDecodedImages[dispSlot.mouthKey] || null
             : null;
+        const customMouthImg = isDrawableLipsyncImage(rawCustomMouthImg) ? rawCustomMouthImg : null;
         if (mouthSlot === 'close') {
           if (customMouthCloseImg) {
             drawFittedSquareImage(ctx, customMouthCloseImg, cw, ch);
           }
         } else if (customMouthImg) {
           drawFittedSquareImage(ctx, customMouthImg, cw, ch);
-        } else if (mouthSlot === 'open' && lipsyncDecodedImages.mouth_open) {
+        } else if (mouthSlot === 'open' && isDrawableLipsyncImage(lipsyncDecodedImages.mouth_open)) {
           drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_open, cw, ch);
-        } else if (mouthSlot === 'mid' && lipsyncDecodedImages.mouth_mid) {
+        } else if (mouthSlot === 'mid' && isDrawableLipsyncImage(lipsyncDecodedImages.mouth_mid)) {
           drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_mid, cw, ch);
-        } else if (mouthSlot === 'small' && lipsyncDecodedImages.mouth_small) {
+        } else if (mouthSlot === 'small' && isDrawableLipsyncImage(lipsyncDecodedImages.mouth_small)) {
           drawFittedSquareImage(ctx, lipsyncDecodedImages.mouth_small, cw, ch);
         }
       }
     } else {
-      const img = lipsyncDecodedImages[mouthSlot] || lipsyncDecodedImages.close;
+      const candidateImg = lipsyncDecodedImages[mouthSlot] || lipsyncDecodedImages.close;
+      const img = isDrawableLipsyncImage(candidateImg) ? candidateImg : null;
       if (img) {
+        drewBaseFace = true;
         drawFittedSquareImage(ctx, img, cw, ch);
         drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
       }
     }
     ctx.restore();
+    if (!drewBaseFace && effIntensity > 0.01) {
+      // ベース絵が描画不可の場合は目・口パーツを浮かせず、動画環境と同じ頬赤みフォールバックへ委譲
+      drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
+    }
   } else if (effIntensity > 0.01) {
     // リップシンク PNG 未設定環境（MP4 動画のみ等）でも透過キャンバス上へ頬赤みを描画
     drawOption4CheekBlush(ctx, cw, ch, dispProf, dispSlot, effIntensity);
