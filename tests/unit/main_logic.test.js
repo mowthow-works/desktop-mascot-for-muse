@@ -3206,4 +3206,138 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       window.Audio = origAudio;
     }
   });
+
+  it('Issue #120: 裏側セッション(visible=true, focused=false)でも入力バーにチャット名を表示し、マスコット起点送信の返信を吹き出し表示＆消費後はIssue #29抑止を維持すること', async () => {
+    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
+      initialChatTitle: '裏側セッション検証チャット',
+    });
+    let sessionFocused = false;
+    state.sessionVisible = true;
+
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_session_status') {
+        return {
+          exists: true,
+          visible: state.sessionVisible,
+          focused: sessionFocused,
+          minimized: false,
+          url: 'https://muse.ai/?__pwa=1',
+        };
+      }
+      if (cmd === 'send_chat_message') return { success: true };
+      if (cmd === 'get_delivery_status') {
+        return { total_count: 2, assistant_count: 1, user_count: 1, last_user_index: 1, last_assistant_index: 0, delivery_status: 'ok' };
+      }
+      return origImpl(cmd, args);
+    });
+
+    // 初回ベースライン同期＋3秒ポーリング通過（isSessionVisible=true, isSessionFocused=false が確定）
+    await vi.advanceTimersByTimeAsync(3200);
+
+    const inputHeader = document.getElementById('mascot-input-chat-header');
+    const inputChatName = document.getElementById('mascot-input-chat-name');
+    const inputField = document.getElementById('mascot-input-field');
+    const btnSend = document.getElementById('btn-mascot-input-send');
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleText = document.getElementById('mascot-bubble-text');
+
+    // 1. 入力バー展開時に即時再同期され、裏側セッション状態でもチャット名が表示されること
+    invokeMock.mockClear();
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invokeMock).toHaveBeenCalledWith('get_session_status');
+    expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
+    expect(inputHeader.classList.contains('hidden')).toBe(false);
+    expect(inputChatName.textContent).toBe('裏側セッション検証チャット');
+
+    // 2. マスコット入力バーから送信した返信は裏側セッション状態でも吹き出し表示されること
+    inputField.value = 'TTSのキューイングテストしたいので何か話して';
+    btnSend.click();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(invokeMock).toHaveBeenCalledWith('send_chat_message', {
+      text: 'TTSのキューイングテストしたいので何か話して',
+    });
+
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'user', text: 'TTSのキューイングテストしたいので何か話して' },
+      { role: 'assistant', text: '了解！裏側セッションでもちゃんと届いたよ！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('了解！裏側セッションでもちゃんと届いたよ！');
+
+    // 3. マスコット起点フラグは返信表示で消費済みのため、続くセッション側手動送信由来の返信は Issue #29 どおり抑止されること
+    bubble.classList.add('hidden');
+    state.messages = [
+      ...state.messages,
+      { role: 'user', text: 'セッション側から手動送信' },
+      { role: 'assistant', text: 'これは裏側セッション手動送信への返信です' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // 4. セッション前面フォーカス遷移時はマスコット起点フラグが即座に解除されること
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+    inputField.value = 'フォーカス解除テスト';
+    btnSend.click();
+    await vi.advanceTimersByTimeAsync(100);
+    sessionFocused = true;
+    eventListeners['session-visibility-changed']?.({ payload: true });
+    sessionFocused = false;
+    state.messages = [
+      ...state.messages,
+      { role: 'assistant', text: 'フォーカス解除後の返信は抑止されるべき' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+  });
+
+  it('Issue #120: マスコット起点返信の確定時に入力バー展開中でも既読消費せず、入力バーを閉じた瞬間に吹き出し表示すること', async () => {
+    const { invokeMock, state } = bootMascotForChatTitle({
+      initialChatTitle: '既読保護テスト',
+    });
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'send_chat_message') return { success: true };
+      if (cmd === 'get_delivery_status') {
+        return { total_count: 2, assistant_count: 1, user_count: 1, last_user_index: 1, last_assistant_index: 0, delivery_status: 'ok' };
+      }
+      return origImpl(cmd, args);
+    });
+
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const inputField = document.getElementById('mascot-input-field');
+    const btnSend = document.getElementById('btn-mascot-input-send');
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleText = document.getElementById('mascot-bubble-text');
+
+    // マスコット入力バーから送信
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+    inputField.value = '返信待ち中に入力バーを開き直すテスト';
+    btnSend.click();
+    await vi.advanceTimersByTimeAsync(100);
+
+    // 返信が到着して確定するタイミングで、ユーザーが入力バーを再度開いていたケース
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'assistant', text: '入力バーを閉じた瞬間に表示されるべき返信です！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    // 入力バー展開中はまだ吹き出しを出さない
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // 入力バーを閉じる（トグルボタン再クリック）と保留されていた返信が即座に吹き出し表示される
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('入力バーを閉じた瞬間に表示されるべき返信です！');
+  });
 });
