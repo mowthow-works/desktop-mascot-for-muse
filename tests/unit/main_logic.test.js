@@ -3839,4 +3839,413 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       window.Audio = origAudio;
     }
   });
+
+  it('Issue #118: PCM ストリーミングは 200ms プリバッファ到達で合成完了前に再生開始し、閉じ括弧付き句点後に 180ms 無音ポーズを挟み最終チャンクは 0ms とすること', async () => {
+    const scheduledSources = [];
+    const origAudioContext = window.AudioContext;
+    const origWebkitAudioContext = window.webkitAudioContext;
+
+    class MockAudioContext {
+      constructor() {
+        this.currentTime = 0;
+        this.state = 'running';
+        this.destination = { kind: 'destination' };
+      }
+      resume() {
+        return Promise.resolve();
+      }
+      createGain() {
+        return {
+          gain: { value: 1 },
+          connect() {},
+          disconnect() {},
+        };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 512,
+          smoothingTimeConstant: 0.45,
+          connect() {},
+          disconnect() {},
+          getByteTimeDomainData(arr) {
+            arr.fill(128);
+          },
+        };
+      }
+      createBuffer(channels, length, sampleRate) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+        };
+      }
+      createBufferSource() {
+        const src = {
+          buffer: null,
+          startedAt: null,
+          stopped: false,
+          onended: null,
+          connect() {},
+          disconnect() {},
+          start(when) {
+            this.startedAt = when;
+            scheduledSources.push(this);
+          },
+          stop() {
+            this.stopped = true;
+          },
+          triggerEnded() {
+            if (this.onended) this.onended();
+          },
+        };
+        return src;
+      }
+    }
+
+    const makePcmBase64 = (ms, sampleRate = 48000, amplitude = 1000) => {
+      const samples = Math.round((sampleRate * ms) / 1000);
+      const buf = new Uint8Array(samples * 2);
+      const dv = new DataView(buf.buffer);
+      for (let i = 0; i < samples; i++) {
+        dv.setInt16(i * 2, amplitude, true);
+      }
+      let bin = '';
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      return btoa(bin);
+    };
+
+    window.AudioContext = MockAudioContext;
+    window.webkitAudioContext = MockAudioContext;
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'PCMストリーミング検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const pendingStreams = [];
+      let nextChatText = '初期メッセージ';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: 'PCMストリーミング検証' };
+        }
+        if (cmd === 'synthesize_tts_stream') {
+          return new Promise((resolve) => {
+            pendingStreams.push({ args, resolve });
+          });
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return {
+            status: 'acquired',
+            lease_id: 'stream-lease-1',
+            expires_in_sec: 15,
+            preempted: false,
+            fallback_play: false,
+          };
+        }
+        if (cmd === 'watch_tts_playback_turn') {
+          return new Promise(() => {});
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return [];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 閉じ括弧付き句点「。」を含む 2 文（先頭チャンク上限 24 字超で 2 チャンク分割される長さ）を送信
+      nextChatText = '「最初の少し長めのテスト文だよ。」次の確認用テスト文も続けて話すよ。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(pendingStreams.length).toBe(1);
+      const s0 = pendingStreams[0];
+      expect(s0.args.text).toBe('「最初の少し長めのテスト文だよ。」');
+
+      // 100ms 分のみ到着 → 200ms プリバッファ未満なのでまだターン取得も再生開始もしない
+      eventListeners['tts-pcm-chunk']({
+        payload: { stream_id: s0.args.streamId, event_type: 'meta', sample_rate: 48000 },
+      });
+      eventListeners['tts-pcm-chunk']({
+        payload: {
+          stream_id: s0.args.streamId,
+          event_type: 'chunk',
+          sample_rate: 48000,
+          seq: 0,
+          pcm_b64: makePcmBase64(100),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(invokeMock).not.toHaveBeenCalledWith('acquire_tts_playback_turn', expect.anything());
+      expect(scheduledSources.length).toBe(0);
+
+      // さらに 120ms 到着（合計 220ms >= 200ms）→ 合成完了前でもターン取得＆即時再生開始されること！
+      eventListeners['tts-pcm-chunk']({
+        payload: {
+          stream_id: s0.args.streamId,
+          event_type: 'chunk',
+          sample_rate: 48000,
+          seq: 1,
+          pcm_b64: makePcmBase64(120),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.objectContaining({ engine: 'speech_cpp', priority: 'reply', maxWaitSec: 60 })
+      );
+      expect(scheduledSources.length).toBe(2);
+      expect(scheduledSources[0].buffer.sampleRate).toBe(48000);
+      expect(scheduledSources[0].startedAt).toBeGreaterThanOrEqual(0.02);
+
+      // 1文目ストリーム完了 → 「。」閉じ括弧透過で 180ms 無音バッファ（8640 samples）が連結され、2文目が開始
+      eventListeners['tts-pcm-chunk']({
+        payload: { stream_id: s0.args.streamId, event_type: 'end', total_pcm_bytes: 21120 },
+      });
+      s0.resolve({
+        sample_rate: 48000,
+        chunk_count: 2,
+        total_pcm_bytes: 21120,
+        audio_duration_ms: 220,
+        elapsed_ms: 90,
+        first_chunk_ms: 50,
+        skipped: false,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+
+      // 3つ目のソースが 180ms 無音ポーズ（8640 samples, 全要素 0）であること
+      expect(scheduledSources.length).toBe(3);
+      expect(scheduledSources[2].buffer.length).toBe(Math.round(48000 * 0.18));
+      expect(scheduledSources[2].buffer.getChannelData(0)[0]).toBe(0);
+
+      // 2文目（最終チャンク）を完了 → 末尾に無音ポーズ（0ms）は追加されない
+      expect(pendingStreams.length).toBe(2);
+      const s1 = pendingStreams[1];
+      expect(s1.args.text).toBe('次の確認用テスト文も続けて話すよ。');
+      eventListeners['tts-pcm-chunk']({
+        payload: {
+          stream_id: s1.args.streamId,
+          event_type: 'chunk',
+          sample_rate: 48000,
+          seq: 0,
+          pcm_b64: makePcmBase64(150),
+        },
+      });
+      s1.resolve({
+        sample_rate: 48000,
+        chunk_count: 1,
+        total_pcm_bytes: 14400,
+        audio_duration_ms: 150,
+        elapsed_ms: 60,
+        first_chunk_ms: 40,
+        skipped: false,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(scheduledSources.length).toBe(4);
+
+      // 全ソース終了でリースが解放されること
+      for (const src of scheduledSources) src.triggerEnded();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({ leaseId: 'stream-lease-1', engine: 'speech_cpp' })
+      );
+    } finally {
+      window.AudioContext = origAudioContext;
+      window.webkitAudioContext = origWebkitAudioContext;
+    }
+  });
+
+  it('Issue #118: seq 欠落時は worker キャンセル後に一括 WAV へフォールバックし、RTFx<1.05 継続時はセッション中フォールバックすること', async () => {
+    const playedFallbackAudios = [];
+    const origAudio = window.Audio;
+    const origAudioContext = window.AudioContext;
+    const origWebkitAudioContext = window.webkitAudioContext;
+
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.listeners = {};
+        playedFallbackAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    };
+
+    class MockAudioContext {
+      constructor() {
+        this.currentTime = 0;
+        this.state = 'running';
+        this.destination = {};
+      }
+      createGain() {
+        return { gain: { value: 1 }, connect() {}, disconnect() {} };
+      }
+      createBuffer(channels, length, sampleRate) {
+        const data = new Float32Array(length);
+        return { numberOfChannels: channels, length, sampleRate, duration: length / sampleRate, getChannelData: () => data };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null,
+          connect() {},
+          disconnect() {},
+          start() {
+            queueMicrotask(() => {
+              if (this.onended) this.onended();
+            });
+          },
+          stop() {},
+        };
+      }
+    }
+
+    const tinyPcmB64 = btoa(String.fromCharCode(0, 0, 1, 0, 0, 0, 1, 0));
+    window.AudioContext = MockAudioContext;
+    window.webkitAudioContext = MockAudioContext;
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'フォールバック検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      let nextChatText = '初期メッセージ';
+      let mode = 'seq_mismatch';
+      let streamCallCount = 0;
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: 'フォールバック検証' };
+        }
+        if (cmd === 'synthesize_tts_stream') {
+          streamCallCount += 1;
+          if (mode === 'seq_mismatch') {
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'chunk', sample_rate: 48000, seq: 0, pcm_b64: tinyPcmB64 },
+            });
+            // seq=1 を飛ばして seq=2 を送出 → 欠落検知で cancel + WAV フォールバック
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'chunk', sample_rate: 48000, seq: 2, pcm_b64: tinyPcmB64 },
+            });
+            return { sample_rate: 48000, chunk_count: 2, total_pcm_bytes: 16, audio_duration_ms: 100, elapsed_ms: 50, skipped: false };
+          }
+          // slow RTFx (1000ms audio / 1500ms synth = 0.67 < 1.05)
+          eventListeners['tts-pcm-chunk']({
+            payload: { stream_id: args.streamId, event_type: 'chunk', sample_rate: 48000, seq: 0, pcm_b64: tinyPcmB64 },
+          });
+          eventListeners['tts-pcm-chunk']({
+            payload: { stream_id: args.streamId, event_type: 'end', total_pcm_bytes: 96000 },
+          });
+          return { sample_rate: 48000, chunk_count: 1, total_pcm_bytes: 96000, audio_duration_ms: 1000, elapsed_ms: 1500, skipped: false };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'fb-lease', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'watch_tts_playback_turn') return new Promise(() => {});
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return ['cancelled-req'];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. seq 欠落 → worker cancel 送信＋一括 WAV フォールバックで再生されること
+      nextChatText = 'シーケンス欠落のテストだよ。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(invokeMock).toHaveBeenCalledWith(
+        'cancel_speech_tts',
+        expect.objectContaining({ requestId: expect.any(String) })
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ engine: 'speech_cpp', text: 'シーケンス欠落のテストだよ。' })
+      );
+      expect(playedFallbackAudios.length).toBe(1);
+      playedFallbackAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 2. RTFx 0.67 が 3 チャンク連続すると、4 チャンク目以降は自動的に一括 WAV 経路へ切り替わること
+      mode = 'slow_rtfx';
+      const streamCallsBefore = streamCallCount;
+      nextChatText = '一文目の遅い発話です。二文目の遅い発話です。三文目の遅い発話です。四文目は一括へ切替です。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      // 3 チャンク分のストリームで移動平均 RTFx < 1.05 を検知し、4 チャンク目は synthesize_tts_audio が呼ばれる
+      expect(streamCallCount - streamCallsBefore).toBe(3);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ engine: 'speech_cpp', text: '四文目は一括へ切替です。' })
+      );
+    } finally {
+      window.Audio = origAudio;
+      window.AudioContext = origAudioContext;
+      window.webkitAudioContext = origWebkitAudioContext;
+    }
+  });
 });

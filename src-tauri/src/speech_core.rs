@@ -52,6 +52,9 @@ pub const WORKER_READY_TIMEOUT_SEC: u64 = 90;
 pub const WORKER_ADD_VOICE_TIMEOUT_SEC: u64 = 30;
 pub const WORKER_SYNTH_IDLE_TIMEOUT_SEC: u64 = 45;
 pub const WORKER_CANCEL_GRACE_MS: u64 = 3000;
+/// PCM ストリーミング配信の集約粒度（初回チャンクは低 TTFA 優先で 50ms、2 チャンク目以降はイベント負荷を抑える 100ms）
+pub const PCM_STREAM_FIRST_CHUNK_MS: u64 = 50;
+pub const PCM_STREAM_TARGET_CHUNK_MS: u64 = 100;
 pub const VRAM_REQUIRED_MIB_Q8_0: u64 = 2200;
 pub const VRAM_REQUIRED_MIB_F16: u64 = 3800;
 /// 共有ワーカー（speech.exe）がすでに VRAM へモデルをロード済み（worker_state == "ready"）のときの
@@ -505,6 +508,90 @@ pub struct SpeakRequest {
     pub instructions: Option<String>,
     #[serde(default)]
     pub max_wait_sec: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SpeechStreamEvent {
+    Meta {
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+    },
+    Chunk {
+        seq: u64,
+        pcm: String,
+    },
+    End {
+        stop: String,
+        #[serde(default)]
+        total_pcm_bytes: usize,
+    },
+    Skipped,
+    Error {
+        message: String,
+    },
+}
+
+/// 細かい PCM チャンクを適切な粒度（初回 50ms / 後続 100ms）へ束ね、厳密単調増加な `seq` を付与する集約器。
+pub struct PcmChunkCoalescer {
+    sample_rate: u32,
+    next_seq: u64,
+    buf: Vec<u8>,
+}
+
+impl PcmChunkCoalescer {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: sample_rate.max(8000),
+            next_seq: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn target_bytes(&self) -> usize {
+        let ms = if self.next_seq == 0 {
+            PCM_STREAM_FIRST_CHUNK_MS
+        } else {
+            PCM_STREAM_TARGET_CHUNK_MS
+        };
+        let raw = ((self.sample_rate as u64).saturating_mul(2).saturating_mul(ms) / 1000) as usize;
+        // 16-bit PCM モノラル（2 バイト/サンプル）境界へ揃える
+        raw.max(2) & !1
+    }
+
+    pub fn push(&mut self, pcm: &[u8]) -> Option<(u64, Vec<u8>)> {
+        if pcm.is_empty() {
+            return None;
+        }
+        self.buf.extend_from_slice(pcm);
+        let threshold = self.target_bytes();
+        if self.buf.len() >= threshold {
+            // 16-bit PCM 境界を崩さないよう偶数バイト分だけ切り出す
+            let emit_len = self.buf.len() & !1;
+            if emit_len == 0 {
+                return None;
+            }
+            let out: Vec<u8> = self.buf.drain(..emit_len).collect();
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            return Some((seq, out));
+        }
+        None
+    }
+
+    pub fn flush(&mut self) -> Option<(u64, Vec<u8>)> {
+        let emit_len = self.buf.len() & !1;
+        if emit_len == 0 {
+            self.buf.clear();
+            return None;
+        }
+        let out: Vec<u8> = self.buf.drain(..emit_len).collect();
+        self.buf.clear();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        Some((seq, out))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1956,8 +2043,10 @@ impl SpeechWorkerProcess {
         }
     }
 
-    /// 1 リクエストの合成を実行し、WAV バイト列を返す（`cancel_flag` / `host_shutdown_flag` / タイムアウト時は確実に抜ける）。
-    pub fn synthesize_wav(
+    /// 1 リクエストの合成を実行し、受信した PCM 16-bit LE モノラルチャンクを即座にコールバックへ流す。
+    /// コールバックが `Err(_)` を返した場合（クライアント切断・上限到達等）は worker へ即時 `cancel` を送り、
+    /// キャンセル完了まで待機（猶予超過時は強制再起動）して残骸出力の混入を防ぐ。
+    pub fn synthesize_pcm_stream<F>(
         &mut self,
         req_id: &str,
         text: &str,
@@ -1965,7 +2054,11 @@ impl SpeechWorkerProcess {
         instructions: Option<&str>,
         cancel_flag: &Arc<AtomicBool>,
         host_shutdown_flag: Option<&Arc<AtomicBool>>,
-    ) -> Result<Option<Vec<u8>>, String> {
+        mut on_chunk: F,
+    ) -> Result<Option<usize>, String>
+    where
+        F: FnMut(&[u8], u32) -> Result<(), String>,
+    {
         let mut obj = serde_json::Map::new();
         obj.insert("type".to_string(), serde_json::json!("synthesize"));
         obj.insert("id".to_string(), serde_json::json!(req_id));
@@ -1979,9 +2072,11 @@ impl SpeechWorkerProcess {
 
         Self::send_json_line(&self.stdin, &serde_json::Value::Object(obj))?;
 
-        let mut pcm_bytes: Vec<u8> = Vec::new();
+        let mut total_pcm_bytes: usize = 0;
         let mut last_activity = Instant::now();
         let mut cancel_seen_at: Option<Instant> = None;
+        let mut cancel_sent_to_worker = false;
+        let sample_rate = self.sample_rate;
 
         loop {
             if let Some(sf) = host_shutdown_flag {
@@ -2037,18 +2132,33 @@ impl SpeechWorkerProcess {
             match parse_worker_synth_line(&line, req_id)? {
                 WorkerSynthLineAction::Ignore | WorkerSynthLineAction::Progress => {}
                 WorkerSynthLineAction::Chunk(decoded) => {
-                    if !cancel_flag.load(Ordering::Acquire) {
-                        pcm_bytes.extend_from_slice(&decoded);
+                    if !cancel_flag.load(Ordering::Acquire) && !decoded.is_empty() {
+                        total_pcm_bytes = total_pcm_bytes.saturating_add(decoded.len());
+                        if on_chunk(&decoded, sample_rate).is_err() {
+                            // 配信先が中断・切断した場合は worker へ明示的に cancel を送信して終了を待つ
+                            cancel_flag.store(true, Ordering::Release);
+                            if cancel_seen_at.is_none() {
+                                cancel_seen_at = Some(Instant::now());
+                            }
+                            if !cancel_sent_to_worker {
+                                cancel_sent_to_worker = true;
+                                let cancel_msg = serde_json::json!({
+                                    "type": "cancel",
+                                    "id": req_id,
+                                });
+                                let _ = Self::send_json_line(&self.stdin, &cancel_msg);
+                            }
+                        }
                     }
                 }
                 WorkerSynthLineAction::Cancelled => {
                     return Ok(None);
                 }
                 WorkerSynthLineAction::End { stop } => {
-                    if cancel_flag.load(Ordering::Acquire) || stop == "cancelled" || pcm_bytes.is_empty() {
+                    if cancel_flag.load(Ordering::Acquire) || stop == "cancelled" || total_pcm_bytes == 0 {
                         return Ok(None);
                     }
-                    return Ok(Some(encode_pcm16_mono_to_wav(&pcm_bytes, self.sample_rate)));
+                    return Ok(Some(total_pcm_bytes));
                 }
                 WorkerSynthLineAction::Error { code, message } => {
                     if cancel_flag.load(Ordering::Acquire) || code == "cancelled" {
@@ -2057,6 +2167,36 @@ impl SpeechWorkerProcess {
                     return Err(format!("speech worker 合成エラー ({}): {}", code, message));
                 }
             }
+        }
+    }
+
+    /// 1 リクエストの合成を実行し、WAV バイト列を返す（`synthesize_pcm_stream` の薄いラッパー）。
+    pub fn synthesize_wav(
+        &mut self,
+        req_id: &str,
+        text: &str,
+        voice: &str,
+        instructions: Option<&str>,
+        cancel_flag: &Arc<AtomicBool>,
+        host_shutdown_flag: Option<&Arc<AtomicBool>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut pcm_bytes: Vec<u8> = Vec::new();
+        let sample_rate = self.sample_rate;
+        let outcome = self.synthesize_pcm_stream(
+            req_id,
+            text,
+            voice,
+            instructions,
+            cancel_flag,
+            host_shutdown_flag,
+            |chunk, _| {
+                pcm_bytes.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
+        match outcome {
+            Some(_) if !pcm_bytes.is_empty() => Ok(Some(encode_pcm16_mono_to_wav(&pcm_bytes, sample_rate))),
+            _ => Ok(None),
         }
     }
 
@@ -2936,5 +3076,53 @@ irodori-tts-v5-mf:q4_k                            q4_k    1.11 GB  yes      synt
         )
         .unwrap();
         assert!(w_bridge_loaded.contains("LocalTTSBridge"));
+    }
+
+    #[test]
+    fn test_pcm_chunk_coalescer_monotonic_seq_and_alignment() {
+        // 48kHz 16-bit mono: 50ms = 4800 bytes, 100ms = 9600 bytes
+        let mut c = PcmChunkCoalescer::new(48000);
+        // 3000 bytes では初回 50ms 閾値未満なので保留
+        assert!(c.push(&vec![1u8; 3000]).is_none());
+        // さらに 2001 bytes 追加（計 5001 bytes）→ 偶数 5000 bytes が seq=0 で出力され 1 byte 残留
+        let (seq0, out0) = c.push(&vec![2u8; 2001]).expect("first chunk");
+        assert_eq!(seq0, 0);
+        assert_eq!(out0.len(), 5000);
+
+        // 2 回目以降は 100ms = 9600 bytes 閾値
+        assert!(c.push(&vec![3u8; 5000]).is_none());
+        let (seq1, out1) = c.push(&vec![4u8; 4599]).expect("second chunk");
+        assert_eq!(seq1, 1);
+        assert_eq!(out1.len(), 9600);
+
+        // 残り 1200 bytes は flush() で seq=2 として出力
+        assert!(c.push(&vec![5u8; 1200]).is_none());
+        let (seq2, out2) = c.flush().expect("flush remainder");
+        assert_eq!(seq2, 2);
+        assert_eq!(out2.len(), 1200);
+        assert!(c.flush().is_none());
+    }
+
+    #[test]
+    fn test_speech_stream_event_ndjson_roundtrip() {
+        let meta = SpeechStreamEvent::Meta {
+            sample_rate: 48000,
+            channels: 1,
+            bits_per_sample: 16,
+        };
+        let chunk = SpeechStreamEvent::Chunk {
+            seq: 3,
+            pcm: "AAAB".to_string(),
+        };
+        let end = SpeechStreamEvent::End {
+            stop: "complete".to_string(),
+            total_pcm_bytes: 96000,
+        };
+        for ev in [meta, chunk, end, SpeechStreamEvent::Skipped] {
+            let line = serde_json::to_string(&ev).unwrap();
+            assert!(!line.contains('\n'));
+            let back: SpeechStreamEvent = serde_json::from_str(&line).unwrap();
+            assert_eq!(back, ev);
+        }
     }
 }
