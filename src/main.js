@@ -2495,8 +2495,97 @@ function recordPcmStreamingRtfx(audioDurationMs, elapsedMs) {
   }
 }
 
+function splitTextIntoTtsChunksWithEmotionCarry(text) {
+  const cleaned = cleanMascotMessageText(text);
+  if (!cleaned) return [];
+
+  const paragraphs = cleaned.split(/\r?\n+/).map((p) => p.trim()).filter(Boolean);
+  const allPieces = [];
+  let leadingChars = 0;
+
+  for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
+    const para = paragraphs[pIdx];
+    const matches = para.match(/[^。！？!?]+(?:[。！？!?]+[」』）\)]*)?|[。！？!?]+[」』）\)]*/g);
+    const sentences = matches
+      ? matches.map((m) => m.trim()).filter(Boolean)
+      : [para];
+
+    for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+      const s = sentences[sIdx];
+      const isLeadingCandidate = allPieces.length === 0 || leadingChars < TTS_CHUNK_MIN_CHARS;
+      const softLimit = isLeadingCandidate ? TTS_FIRST_CHUNK_SOFT_MAX_CHARS : TTS_CHUNK_SOFT_MAX_CHARS;
+      for (const piece of splitLongSentenceByComma(s, softLimit)) {
+        if (piece) {
+          allPieces.push({ text: piece, paraIdx: pIdx });
+          leadingChars += piece.length;
+        }
+      }
+    }
+  }
+
+  // 極端に短い断片（10文字未満）はハルシネーション防止のため隣接結合
+  // ただし感情タグを含む段落境界だけは跨いで結合しない（感情混在を防止しつつ、タグ無し短文の既存結合挙動を維持）
+  const tagDetectRe = /\[\/?[a-zA-Z][a-zA-Z0-9_-]{0,31}\]/;
+  const paraHasTag = new Set();
+  for (const p of allPieces) {
+    if (tagDetectRe.test(p.text)) paraHasTag.add(p.paraIdx);
+  }
+  const merged = [];
+  for (let i = 0; i < allPieces.length; i++) {
+    let curText = allPieces[i].text;
+    const curPara = allPieces[i].paraIdx;
+    const mergeLimit =
+      merged.length === 0 ? TTS_FIRST_CHUNK_SOFT_MAX_CHARS + 6 : TTS_CHUNK_SOFT_MAX_CHARS + 15;
+    while (curText.length < TTS_CHUNK_MIN_CHARS && i + 1 < allPieces.length) {
+      const nextPara = allPieces[i + 1].paraIdx;
+      if (nextPara !== curPara && (paraHasTag.has(curPara) || paraHasTag.has(nextPara))) {
+        break;
+      }
+      const nextText = allPieces[i + 1].text;
+      if ((curText + nextText).length <= mergeLimit) {
+        curText += nextText;
+        i++;
+      } else {
+        break;
+      }
+    }
+    merged.push({ text: curText, paraIdx: curPara });
+  }
+
+  // 同段落内で明示感情タグを後続チャンクへ引き継ぎ（改行・閉じタグ・[neutral]・別明示タグで上書き/終了）
+  const tagRegex = /\[(\/?)([a-zA-Z][a-zA-Z0-9_-]{0,31})\]/g;
+  const resetTagNames = new Set(['neutral', 'calm', 'normal']);
+  let lastParaIdx = -1;
+  let carriedTag = null;
+
+  return merged.map((item) => {
+    if (item.paraIdx !== lastParaIdx) {
+      lastParaIdx = item.paraIdx;
+      carriedTag = null;
+    }
+    const matches = Array.from(item.text.matchAll(tagRegex));
+    if (matches.length === 0) {
+      if (carriedTag) {
+        return `[${carriedTag}] ${item.text}`;
+      }
+      return item.text;
+    }
+    for (const m of matches) {
+      const isClosing = m[1] === '/';
+      const tagName = String(m[2] || '').trim();
+      const lower = tagName.toLowerCase();
+      if (isClosing || resetTagNames.has(lower)) {
+        carriedTag = null;
+      } else if (tagName) {
+        carriedTag = tagName;
+      }
+    }
+    return item.text;
+  });
+}
+
 async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio, mySeq, kind = 'message') {
-  const chunks = splitTextIntoTtsChunks(cleaned);
+  const chunks = splitTextIntoTtsChunksWithEmotionCarry(cleaned);
   if (chunks.length === 0) {
     if (mySeq === ttsRequestSeq) {
       setMascotTtsStatus('idle');
@@ -2823,6 +2912,14 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
       let underrunCount = 0;
       let drainResolve = null;
       const activeSources = new Set();
+      const scheduledEmotionTimers = new Set();
+
+      const clearScheduledEmotionTimers = () => {
+        for (const tid of scheduledEmotionTimers) {
+          clearTimeout(tid);
+        }
+        scheduledEmotionTimers.clear();
+      };
 
       const checkDrain = () => {
         if (drainResolve && activeSources.size === 0) {
@@ -2835,6 +2932,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
       const player = {
         stop() {
           aborted = true;
+          clearScheduledEmotionTimers();
           pendingBuffers = [];
           pendingMs = 0;
           for (const src of activeSources) {
@@ -2857,7 +2955,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
       );
       activeTtsStreamPlayer = player;
 
-      const scheduleFloat32 = (float32, sr, isSilence = false) => {
+      const scheduleFloat32 = (float32, sr, isSilence = false, chunkEmotion = null) => {
         if (aborted || mySeq !== ttsRequestSeq || !float32 || float32.length === 0) return;
         const safeSr = Number.isFinite(sr) && sr >= 8000 ? sr : 48000;
         // AudioBuffer 作成時に元 PCM の sampleRate を明示し、44.1kHz 等の環境ではブラウザ側リサンプルへ委譲
@@ -2879,6 +2977,21 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         hasStartedPlayback = true;
         if (!isSilence) {
           playedAnyChunk = true;
+          // Issue #130: 表情切替は合成開始時ではなく実再生開始時刻 (startAt) に同期する
+          if (chunkEmotion) {
+            const delayMs = Math.max(0, Math.round((startAt - now) * 1000));
+            if (delayMs <= 25) {
+              setActiveMascotEmotion(chunkEmotion);
+            } else {
+              const tid = setTimeout(() => {
+                scheduledEmotionTimers.delete(tid);
+                if (!aborted && mySeq === ttsRequestSeq) {
+                  setActiveMascotEmotion(chunkEmotion);
+                }
+              }, delayMs);
+              scheduledEmotionTimers.add(tid);
+            }
+          }
         }
         activeSources.add(src);
         src.onended = () => {
@@ -2894,7 +3007,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         pendingBuffers = [];
         pendingMs = 0;
         for (const item of queued) {
-          scheduleFloat32(item.float32, item.sr, item.isSilence);
+          scheduleFloat32(item.float32, item.sr, item.isSilence, item.chunkEmotion || null);
         }
       };
 
@@ -2905,6 +3018,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
           if (!canPlay) {
             turnSkipped = true;
             aborted = true;
+            clearScheduledEmotionTimers();
             pendingBuffers = [];
             pendingMs = 0;
             // Issue #118 & #119: skipped 時は worker 側の合成も即時キャンセルして VRAM/時間浪費を防ぐ
@@ -2919,14 +3033,14 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         });
       };
 
-      const enqueueFloat32 = (float32, sr, isSilence = false) => {
+      const enqueueFloat32 = (float32, sr, isSilence = false, chunkEmotion = null) => {
         if (aborted || mySeq !== ttsRequestSeq || !float32 || float32.length === 0) return;
         if (turnAcquired) {
           flushPendingBuffers();
-          scheduleFloat32(float32, sr, isSilence);
+          scheduleFloat32(float32, sr, isSilence, chunkEmotion);
           return;
         }
-        pendingBuffers.push({ float32, sr, isSilence });
+        pendingBuffers.push({ float32, sr, isSilence, chunkEmotion });
         if (!isSilence) {
           const safeSr = Number.isFinite(sr) && sr >= 8000 ? sr : 48000;
           pendingMs += (float32.length / safeSr) * 1000;
@@ -2967,7 +3081,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         if (!parsedChunk.ttsText) {
           continue;
         }
-        setActiveMascotEmotion(parsedChunk);
+        let emotionAttachedForChunk = false;
         let expectedSeq = 0;
         let receivedChunkForText = false;
 
@@ -2995,7 +3109,9 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
             const f32 = decodePcm16Base64ToFloat32(payload.pcm_b64);
             if (f32.length > 0) {
               receivedChunkForText = true;
-              enqueueFloat32(f32, sampleRate, false);
+              const chunkEmo = !emotionAttachedForChunk ? parsedChunk : null;
+              emotionAttachedForChunk = true;
+              enqueueFloat32(f32, sampleRate, false, chunkEmo);
             }
           } else if (evType === 'end') {
             // 200ms 未満の極短発話でも end 到着でターン取得＆再生開始させる
@@ -3085,6 +3201,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         );
       }
 
+      clearScheduledEmotionTimers();
       if (activeTtsStreamPlayer === player) {
         activeTtsStreamPlayer = null;
       }
