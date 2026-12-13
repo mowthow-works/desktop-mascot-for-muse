@@ -5252,6 +5252,7 @@ async fn synthesize_tts_audio(
         } else {
             speech_core::TtsPriority::Reply
         };
+        let (voice, voice_path) = resolve_request_voice(voice);
         let req = speech_core::SpeakRequest {
             request_id: None,
             client_id: effective_client,
@@ -5261,6 +5262,9 @@ async fn synthesize_tts_audio(
             voice,
             instructions: caption,
             max_wait_sec: if coord_on { max_wait_sec } else { None },
+            seed: None,
+            voice_path,
+            voice_caption: None,
         };
         let audio_opt = tokio::task::spawn_blocking(move || {
             speech_host::client_synthesize(&req, speech_model.as_deref(), speech_device.as_deref())
@@ -5372,6 +5376,7 @@ async fn synthesize_tts_stream(
         speech_core::TtsPriority::Reply
     };
 
+    let (voice, voice_path) = resolve_request_voice(voice);
     let req = speech_core::SpeakRequest {
         request_id: request_id
             .map(|s| s.trim().to_string())
@@ -5383,6 +5388,9 @@ async fn synthesize_tts_stream(
         voice,
         instructions: caption,
         max_wait_sec: None,
+        seed: None,
+        voice_path,
+        voice_caption: None,
     };
 
     let app_clone = app.clone();
@@ -5815,7 +5823,13 @@ pub struct SpeechCppEnvironmentInfo {
     pub devices: Vec<speech_core::SpeechDevice>,
     pub recommended_device: Option<String>,
     pub fetched_models: Vec<String>,
+    #[serde(default)]
+    pub voice_design_model: String,
+    #[serde(default)]
+    pub voice_design_model_fetched: bool,
     pub voices: Vec<String>,
+    #[serde(default)]
+    pub voice_entries: Vec<speech_core::VoiceEntryInfo>,
     pub voices_dir: String,
     pub legacy_voices: Vec<String>,
     pub host_running: bool,
@@ -5892,11 +5906,9 @@ async fn get_speech_cpp_environment(
             None
         };
 
-        let voices_dir = speech_core::shared_voices_dir();
-        let voices: Vec<String> = speech_core::list_shared_voices_in_dir(&voices_dir)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
+        let voices_dir = speech_core::profile_voices_dir();
+        let voice_entries = speech_core::list_voice_entries();
+        let voices: Vec<String> = voice_entries.iter().map(|e| e.name.clone()).collect();
         let legacy_voices: Vec<String> = speech_core::list_legacy_bridge_wav_voices()
             .into_iter()
             .map(|(name, _)| name)
@@ -5935,6 +5947,10 @@ async fn get_speech_cpp_environment(
             None
         };
 
+        let voice_design_model_fetched = fetched_models
+            .iter()
+            .any(|m| m == speech_core::VOICE_DESIGN_SPEECH_MODEL);
+
         Ok(SpeechCppEnvironmentInfo {
             binary_installed: exe_opt.is_some(),
             binary_path: exe_opt.map(|p| p.to_string_lossy().to_string()),
@@ -5944,7 +5960,10 @@ async fn get_speech_cpp_environment(
             devices,
             recommended_device,
             fetched_models,
+            voice_design_model: speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string(),
+            voice_design_model_fetched,
             voices,
+            voice_entries,
             voices_dir: voices_dir.to_string_lossy().to_string(),
             legacy_voices,
             host_running,
@@ -6047,15 +6066,15 @@ async fn import_legacy_tts_voices(
             "speech.cpp バイナリが未導入です。先に「speech.cpp をセットアップ」を実行してください。"
                 .to_string()
         })?;
-        let dest_dir = speech_core::shared_voices_dir();
+        let dest_dir = speech_core::profile_voices_dir();
         let legacy = speech_core::list_legacy_bridge_wav_voices();
         let mut imported = Vec::new();
         let mut skipped = Vec::new();
         let mut failed = Vec::new();
 
         for (name, wav_path) in legacy {
-            let out_gguf = dest_dir.join(format!("{}.voice.gguf", name));
-            if out_gguf.is_file() {
+            // プロファイル専用・共有フォルダのいずれかに同名があればスキップ（重複取り込み防止）
+            if speech_core::resolve_voice(&name).is_some() {
                 skipped.push(name);
                 continue;
             }
@@ -6066,8 +6085,8 @@ async fn import_legacy_tts_voices(
                 &wav_path,
                 &dest_dir,
             ) {
-                Ok(gguf_path) => {
-                    let _ = speech_host::client_add_voice_if_running(&name, &gguf_path);
+                Ok(_) => {
+                    register_voice_with_host(&name);
                     imported.push(name);
                 }
                 Err(e) => {
@@ -6113,7 +6132,7 @@ async fn import_speech_voice_file(
             return Err("音声ファイルサイズが不正です（WAV 形式・30MB 以下）".to_string());
         }
 
-        let dest_dir = speech_core::shared_voices_dir();
+        let dest_dir = speech_core::profile_voices_dir();
         fs::create_dir_all(&dest_dir)
             .map_err(|e| format!("音声保存フォルダの作成に失敗しました: {}", e))?;
 
@@ -6132,8 +6151,8 @@ async fn import_speech_voice_file(
                 &tmp_wav,
                 &dest_dir,
             ) {
-                Ok(gguf_path) => {
-                    let _ = speech_host::client_add_voice_if_running(&clean_name, &gguf_path);
+                Ok(_) => {
+                    register_voice_with_host(&clean_name);
                     Ok(clean_name.clone())
                 }
                 Err(e) => Err(e),
@@ -6150,6 +6169,343 @@ async fn import_speech_voice_file(
     })
     .await
     .map_err(|e| format!("参照音声ファイル取り込み失敗: {}", e))?
+}
+
+/// 設定上の参照音声名を、speech worker へ渡す voice ID とファイルパスへ解決する (Issue #122)。
+/// プロファイル専用フォルダを優先し、無ければ旧共有フォルダを参照する。解決できない名前はそのまま返す（ホスト側が none へ縮退）。
+fn resolve_request_voice(voice: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(name) = voice
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (voice, None);
+    };
+    if name.eq_ignore_ascii_case("none") {
+        return (Some(name), None);
+    }
+    match speech_core::resolve_voice(&name) {
+        Some(rv) => (
+            Some(rv.worker_id),
+            Some(rv.path.to_string_lossy().to_string()),
+        ),
+        None => (Some(name), None),
+    }
+}
+
+/// 稼働中の共有ホストへ参照音声を先読み登録する（失敗しても発話時に遅延登録されるため無視）。
+fn register_voice_with_host(name: &str) {
+    if let Some(rv) = speech_core::resolve_voice(name) {
+        let _ = speech_host::client_add_voice_if_running(&rv.worker_id, &rv.path);
+    }
+}
+
+const VOICE_CREATOR_MAX_VOICE_CAPTION_CHARS: usize = 200;
+const VOICE_CREATOR_MAX_INSTRUCTIONS_CHARS: usize = 200;
+const VOICE_CREATOR_MAX_MATERIAL_CHARS: usize = 300;
+
+static VOICE_DESIGN_SETUP_CANCEL_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+
+fn voice_design_setup_cancel_flag() -> std::sync::Arc<AtomicBool> {
+    VOICE_DESIGN_SETUP_CANCEL_FLAG
+        .get_or_init(|| std::sync::Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct ReferenceVoiceTake {
+    seed: u64,
+    wav_data_url: String,
+    duration_sec: f64,
+    model_name: String,
+    estimated_f0_hz: Option<f64>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct SavedReferenceVoice {
+    name: String,
+    scope: speech_core::VoiceScope,
+}
+
+/// 声質設計用モデル（`irodori-tts-v5:q8_0`・約 1.66 GB）をオンデマンド取得する (Issue #122)。
+#[tauri::command]
+async fn setup_voice_design_model(app: AppHandle) -> Result<String, String> {
+    let cancel_flag = voice_design_setup_cancel_flag();
+    cancel_flag.store(false, Ordering::Release);
+    let app_clone = app.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let emit_progress = |stage: &str, percent: u8, message: &str| {
+            let _ = app_clone.emit(
+                "voice-design-setup-progress",
+                serde_json::json!({
+                    "stage": stage,
+                    "percent": percent,
+                    "message": message,
+                }),
+            );
+        };
+        let exe_path = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先に上の「speech.cpp ＆ モデルをセットアップ」を完了してください。"
+                .to_string()
+        })?;
+        let fetched = speech_core::query_fetched_speech_models(&exe_path);
+        if fetched
+            .iter()
+            .any(|m| m == speech_core::VOICE_DESIGN_SPEECH_MODEL)
+        {
+            emit_progress(
+                "done",
+                100,
+                "声質設計モデル（irodori-tts-v5:q8_0）は取得済みです",
+            );
+            return Ok(speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string());
+        }
+        speech_core::pull_speech_model_with_cancel(
+            &exe_path,
+            speech_core::VOICE_DESIGN_SPEECH_MODEL,
+            &cancel_flag,
+            |stage, pct, msg| emit_progress(stage, pct, msg),
+        )?;
+        emit_progress(
+            "done",
+            100,
+            "声質設計モデル（irodori-tts-v5:q8_0）の取得が完了しました",
+        );
+        Ok(speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string())
+    })
+    .await
+    .map_err(|e| format!("声質設計モデル取得タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_voice_design_model_setup() -> Result<bool, String> {
+    voice_design_setup_cancel_flag().store(true, Ordering::Release);
+    Ok(true)
+}
+
+/// 声質設計用モデル（`irodori-tts-v5:q8_0`）を削除して 1.66 GB のディスク容量を解放する。
+/// 作成済みの参照音声（`.voice.gguf` / `.wav`）はそのまま残る。
+#[tauri::command]
+async fn remove_voice_design_model() -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let exe_path = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが見つかりません。".to_string()
+        })?;
+        // 共有ホストが声質設計モデルをロード中なら先にアンロードしてファイルロックを解放する
+        let _ = speech_host::client_finish_voice_design_if_running();
+        speech_core::remove_speech_model(&exe_path, speech_core::VOICE_DESIGN_SPEECH_MODEL)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("声質設計モデル削除タスク失敗: {}", e))?
+}
+
+/// 参照音声作成用の 1 テイクを共有ホストの `irodori-tts-v5:q8_0`（一時切替）で生成する (Issue #122)。
+/// `voice_caption`（声質設計）と任意 `instructions`（話し方スタイル）を分離して渡す。
+#[tauri::command]
+async fn generate_reference_voice_take(
+    request_id: String,
+    voice_caption: String,
+    instructions: Option<String>,
+    material_text: String,
+    seed: u64,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
+) -> Result<Option<ReferenceVoiceTake>, String> {
+    let vc = voice_caption.trim().to_string();
+    if vc.is_empty() {
+        return Err("作りたい声の説明（声質）を入力してください。".to_string());
+    }
+    if vc.chars().count() > VOICE_CREATOR_MAX_VOICE_CAPTION_CHARS {
+        return Err(format!(
+            "作りたい声の説明は {} 文字以内にしてください。",
+            VOICE_CREATOR_MAX_VOICE_CAPTION_CHARS
+        ));
+    }
+    let material = material_text.trim().to_string();
+    if material.is_empty() {
+        return Err("生成用の素材文を入力してください。".to_string());
+    }
+    if material.chars().count() > VOICE_CREATOR_MAX_MATERIAL_CHARS {
+        return Err(format!(
+            "素材文は {} 文字以内にしてください。",
+            VOICE_CREATOR_MAX_MATERIAL_CHARS
+        ));
+    }
+    let inst = instructions.unwrap_or_default().trim().to_string();
+    if inst.chars().count() > VOICE_CREATOR_MAX_INSTRUCTIONS_CHARS {
+        return Err(format!(
+            "話し方の指示は {} 文字以内にしてください。",
+            VOICE_CREATOR_MAX_INSTRUCTIONS_CHARS
+        ));
+    }
+    let clean_request_id = request_id.trim().to_string();
+    let used_seed = seed.min(speech_core::MAX_SYNTH_SEED);
+    speech_core::append_voice_design_trace(
+        "tauri_cmd",
+        &format!(
+            "provider={}, req_id={}, seed={}, voice_caption={:?}, instructions={:?}, material_chars={}, speech_model={:?}, speech_device={:?}",
+            provider::current_provider().key,
+            clean_request_id,
+            used_seed,
+            vc,
+            if inst.is_empty() { None } else { Some(inst.as_str()) },
+            material.chars().count(),
+            speech_model,
+            speech_device
+        ),
+    );
+    let req = speech_core::VoiceDesignTakeRequest {
+        request_id: Some(clean_request_id).filter(|s| !s.is_empty()),
+        client_id: format!("{}-voice-creator", provider::current_provider().key),
+        text: material,
+        voice_caption: vc,
+        instructions: if inst.is_empty() { None } else { Some(inst) },
+        seed: Some(used_seed),
+        max_wait_sec: Some(120.0),
+    };
+
+    let wav_with_model = tokio::task::spawn_blocking(move || {
+        // 自動ダウンロードは行わず、声質設計モデル取得済みを事前確認する
+        let exe = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先にセットアップを完了してください。".to_string()
+        })?;
+        let fetched = speech_core::query_fetched_speech_models(&exe);
+        if !fetched
+            .iter()
+            .any(|m| m == speech_core::VOICE_DESIGN_SPEECH_MODEL)
+        {
+            return Err(
+                "声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）が未取得です。先に「声質設計モデルを取得」を押してください。"
+                    .to_string(),
+            );
+        }
+        speech_host::client_synthesize_voice_design_take(
+            &req,
+            speech_model.as_deref(),
+            speech_device.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("参照音声テイク生成タスク失敗: {}", e))??;
+
+    let Some((wav_bytes, model_name_opt)) = wav_with_model else {
+        return Ok(None);
+    };
+    let duration_sec = speech_core::wav_duration_sec(&wav_bytes).unwrap_or(0.0);
+    let estimated_f0_hz = speech_core::estimate_wav_median_f0_hz(&wav_bytes)
+        .map(|v| (v * 10.0).round() / 10.0);
+    let model_name = model_name_opt.unwrap_or_else(|| speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string());
+    Ok(Some(ReferenceVoiceTake {
+        seed: used_seed,
+        wav_data_url: format!("data:audio/wav;base64,{}", BASE64_STANDARD.encode(&wav_bytes)),
+        duration_sec,
+        model_name,
+        estimated_f0_hz,
+    }))
+}
+
+/// 声質設計の一時切替を終了し、共有ホストを高速な通常モデル（`irodori-tts-v5-mf`）へ戻す。
+#[tauri::command]
+async fn finish_reference_voice_session() -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let _ = speech_host::client_finish_voice_design_if_running();
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("通常モデル復帰タスク失敗: {}", e))?
+}
+
+/// 参照音声テイク生成のキャンセル（リクエスト ID 指定のみ。通常発話は巻き込まない）。
+#[tauri::command]
+async fn cancel_reference_voice_take(request_id: String) -> Result<Vec<String>, String> {
+    let req = speech_core::CancelRequest {
+        request_id: Some(request_id),
+        client_id: None,
+    };
+    tokio::task::spawn_blocking(move || speech_host::client_cancel(&req))
+        .await
+        .map_err(|e| format!("参照音声テイク生成のキャンセル失敗: {}", e))?
+}
+
+fn profile_voice_exists(name: &str) -> bool {
+    speech_core::list_shared_voices_in_dir(&speech_core::profile_voices_dir())
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// このマスコット専用フォルダに同名の参照音声が既にあるか（上書き確認用）。
+#[tauri::command]
+fn reference_voice_exists(name: String) -> Result<bool, String> {
+    let clean = speech_core::validate_reference_voice_name(&name)?;
+    Ok(profile_voice_exists(&clean))
+}
+
+/// 選択したテイクをこのマスコット専用の参照音声として保存する（WAV 保存＋`.voice.gguf` 変換＋ホスト先読み登録）。
+#[tauri::command]
+async fn save_created_reference_voice(
+    name: String,
+    wav_data_url: String,
+    overwrite: bool,
+    model: Option<String>,
+) -> Result<SavedReferenceVoice, String> {
+    let clean_name = speech_core::validate_reference_voice_name(&name)?;
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        let existed = profile_voice_exists(&clean_name);
+        if existed && !overwrite {
+            return Err(format!("VOICE_EXISTS: 参照音声 '{}' は既に存在します。", clean_name));
+        }
+        let raw_b64 = wav_data_url
+            .split_once(',')
+            .map(|(_, b)| b)
+            .unwrap_or(&wav_data_url);
+        let bytes = BASE64_STANDARD
+            .decode(raw_b64.trim())
+            .map_err(|e| format!("音声データのデコードに失敗しました: {}", e))?;
+        if bytes.len() < 44 || bytes.len() > 30 * 1024 * 1024 {
+            return Err("音声データのサイズが不正です（WAV 形式・30MB 以下）".to_string());
+        }
+        match speech_core::wav_duration_sec(&bytes) {
+            Some(d) if (0.5..=60.0).contains(&d) => {}
+            _ => return Err("音声の長さが不正です（0.5〜60 秒の WAV が必要です）".to_string()),
+        }
+        let exe = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先に「speech.cpp をセットアップ」を実行してください。"
+                .to_string()
+        })?;
+
+        let dest_dir = speech_core::profile_voices_dir();
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("音声保存フォルダの作成に失敗しました: {}", e))?;
+        let wav_path = dest_dir.join(format!("{}.wav", clean_name));
+        let gguf_path = dest_dir.join(format!("{}.voice.gguf", clean_name));
+        if existed {
+            let _ = fs::remove_file(&gguf_path);
+        }
+        fs::write(&wav_path, &bytes)
+            .map_err(|e| format!("参照音声 WAV の保存に失敗しました: {}", e))?;
+        if let Err(e) = speech_core::convert_wav_to_voice_gguf(
+            &exe,
+            &normalized_model,
+            &clean_name,
+            &wav_path,
+            &dest_dir,
+        ) {
+            if !existed {
+                let _ = fs::remove_file(&wav_path);
+            }
+            return Err(e);
+        }
+        register_voice_with_host(&clean_name);
+        Ok(SavedReferenceVoice {
+            name: clean_name,
+            scope: speech_core::VoiceScope::Profile,
+        })
+    })
+    .await
+    .map_err(|e| format!("参照音声の保存タスク失敗: {}", e))?
 }
 
 #[tauri::command]
@@ -6179,7 +6535,7 @@ async fn reconfigure_speech_host(
 
 #[tauri::command]
 fn open_speech_voices_dir() -> Result<(), String> {
-    let dir = speech_core::shared_voices_dir();
+    let dir = speech_core::profile_voices_dir();
     let _ = fs::create_dir_all(&dir);
     #[cfg(target_os = "windows")]
     {
@@ -6780,6 +7136,10 @@ pub fn run() {
             // 3. バックエンド状態・データディレクトリ・安全ゲートを main ウィンドウ生成より先に完全初期化
             //    （動的 main 生成直後のフロント IPC 競合を防止）
             let provider_data_dir = provider::resolve_provider_data_dir(handle).ok();
+            if let Some(ref d) = provider_data_dir {
+                // 参照音声はプロバイダ（Muse / Gemini）ごとに分離保存する (Issue #122)
+                speech_core::init_profile_voices(spec.key, d.join("voices"));
+            }
             let mut rate_limiter_corrupted = false;
             if let Some(ref data_dir) = provider_data_dir {
                 rate_limiter_corrupted = safety::init_rate_limiter_path(data_dir);
@@ -7336,6 +7696,14 @@ pub fn run() {
             cancel_speech_cpp_setup,
             import_legacy_tts_voices,
             import_speech_voice_file,
+        setup_voice_design_model,
+        cancel_voice_design_model_setup,
+        remove_voice_design_model,
+        generate_reference_voice_take,
+        finish_reference_voice_session,
+        cancel_reference_voice_take,
+        reference_voice_exists,
+        save_created_reference_voice,
             cancel_speech_tts,
             reconfigure_speech_host,
             open_speech_voices_dir

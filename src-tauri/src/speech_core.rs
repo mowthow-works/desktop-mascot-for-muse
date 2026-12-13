@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const SPEECH_CPP_PINNED_VERSION: &str = "0.17.0";
 pub const SPEECH_CPP_WIN_ZIP_NAME: &str = "speech-0.17.0-windows-x64-vulkan.zip";
 pub const SPEECH_CPP_WIN_ZIP_SHA256: &str =
@@ -31,6 +31,8 @@ pub const SPEECH_CPP_WIN_ZIP_URL: &str =
 pub const DEFAULT_SPEECH_MODEL: &str = "irodori-tts-v5-mf:q8_0";
 pub const SPEECH_MODEL_Q8_0: &str = "irodori-tts-v5-mf:q8_0";
 pub const SPEECH_MODEL_F16: &str = "irodori-tts-v5-mf:f16";
+/// 参照音声の声質設計（Voice Design / `voice_caption`）専用モデル（通常版 v5・40 ステップ・1.66 GB）。
+pub const VOICE_DESIGN_SPEECH_MODEL: &str = "irodori-tts-v5:q8_0";
 pub const ALLOWED_SPEECH_MODELS: &[&str] = &[SPEECH_MODEL_Q8_0, SPEECH_MODEL_F16];
 
 pub const DEFAULT_MONOLOGUE_MAX_WAIT_SEC: f64 = 30.0;
@@ -94,10 +96,12 @@ pub fn validate_and_normalize_speech_model(raw: Option<&str>) -> Result<String, 
     }
 }
 
-/// `speech.cpp` へ渡すモデル名（既定 `irodori-tts-v5-mf:q8_0` は `irodori-tts-v5-mf` とも等価だが明示形式を渡す）
+/// `speech.cpp` へ渡すモデル名（既定 `irodori-tts-v5-mf:q8_0` / `irodori-tts-v5:q8_0` はカタログ名へ正規化）
 pub fn speech_cli_model_arg(normalized_model: &str) -> &str {
     if normalized_model == SPEECH_MODEL_Q8_0 {
         "irodori-tts-v5-mf"
+    } else if normalized_model == VOICE_DESIGN_SPEECH_MODEL {
+        "irodori-tts-v5"
     } else {
         normalized_model
     }
@@ -383,11 +387,21 @@ pub fn parse_fetched_models_table(raw: &str) -> Vec<String> {
             // 例: irodori-tts-v5-mf  q8_0  1.65  GB  yes  synthesis  ja
             let name = parts[0];
             let has_yes = parts.iter().any(|p| p.eq_ignore_ascii_case("yes"));
-            if has_yes && (name.starts_with("irodori-tts-v5-mf")) {
+            if !has_yes {
+                continue;
+            }
+            if name.starts_with("irodori-tts-v5-mf") {
                 if let Ok(norm) = validate_and_normalize_speech_model(Some(name)) {
                     if !fetched.contains(&norm) {
                         fetched.push(norm);
                     }
+                }
+            } else if name.eq_ignore_ascii_case("irodori-tts-v5")
+                || name.eq_ignore_ascii_case(VOICE_DESIGN_SPEECH_MODEL)
+            {
+                let vd = VOICE_DESIGN_SPEECH_MODEL.to_string();
+                if !fetched.contains(&vd) {
+                    fetched.push(vd);
                 }
             }
         }
@@ -506,6 +520,32 @@ pub struct SpeakRequest {
     pub voice: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
+    #[serde(default)]
+    pub max_wait_sec: Option<f64>,
+    /// 乱数 seed（参照音声作成のテイク生成用。同一 seed・同一入力で同一音声が再現される）。
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// 参照音声ファイル（`.voice.gguf` / `.wav`）の絶対パス。ホスト側で未ロード時に `voice` 名で遅延登録する。
+    #[serde(default)]
+    pub voice_path: Option<String>,
+    /// 声質設計テキスト（`irodori-tts-v5` 通常版の `voice_caption`。`voice="none"` のみ有効）。
+    #[serde(default)]
+    pub voice_caption: Option<String>,
+}
+
+/// 声質設計（Voice Design：`irodori-tts-v5:q8_0` 一時切替）専用のリクエスト。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct VoiceDesignTakeRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub client_id: String,
+    pub text: String,
+    pub voice_caption: String,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub seed: Option<u64>,
     #[serde(default)]
     pub max_wait_sec: Option<f64>,
 }
@@ -637,6 +677,8 @@ pub struct SpeechHostStatus {
     pub local_tts_bridge_running: bool,
     #[serde(default)]
     pub vram_warning: Option<String>,
+    #[serde(default)]
+    pub voice_design_active: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1811,6 +1853,10 @@ pub struct SpeechWorkerProcess {
     _job: Option<win_job::WinJobObject>,
     pub sample_rate: u32,
     pub speech_version: Option<String>,
+    /// 起動時に要求した正規化モデル ID（例: `irodori-tts-v5:q8_0` / `irodori-tts-v5-mf:q8_0`）
+    pub loaded_model_id: String,
+    /// `speech worker` の `ready` メッセージが返した実モデル名（例: `Irodori-TTS-v5-Small`）
+    pub ready_model_name: String,
     pub loaded_voices: HashMap<String, PathBuf>,
 }
 
@@ -1950,6 +1996,11 @@ impl SpeechWorkerProcess {
             .get("version")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let ready_model_name = val
+            .pointer("/model/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(normalized_model)
+            .to_string();
 
         Ok(Self {
             child,
@@ -1958,6 +2009,8 @@ impl SpeechWorkerProcess {
             _job: job,
             sample_rate,
             speech_version,
+            loaded_model_id: normalized_model.to_string(),
+            ready_model_name,
             loaded_voices,
         })
     }
@@ -2052,6 +2105,9 @@ impl SpeechWorkerProcess {
         text: &str,
         voice: &str,
         instructions: Option<&str>,
+        voice_caption: Option<&str>,
+        cfg_scale_voice_caption: Option<f32>,
+        seed: Option<u64>,
         cancel_flag: &Arc<AtomicBool>,
         host_shutdown_flag: Option<&Arc<AtomicBool>>,
         mut on_chunk: F,
@@ -2069,8 +2125,32 @@ impl SpeechWorkerProcess {
                 obj.insert("instructions".to_string(), serde_json::json!(inst));
             }
         }
+        // `voice_caption` は `voice="none"` かつ `irodori-tts-v5` 通常版でのみ有効（参照音声と同時指定は拒否される）
+        let mut sent_voice_caption = false;
+        if voice.eq_ignore_ascii_case("none") {
+            if let Some(vc) = voice_caption.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                obj.insert("voice_caption".to_string(), serde_json::json!(vc));
+                sent_voice_caption = true;
+                if let Some(scale) = cfg_scale_voice_caption.filter(|v| v.is_finite() && *v > 0.0) {
+                    obj.insert("cfg_scale_voice_caption".to_string(), serde_json::json!(scale));
+                }
+            }
+        }
+        if let Some(s) = seed {
+            obj.insert("seed".to_string(), serde_json::json!(s.min(MAX_SYNTH_SEED)));
+        }
 
-        Self::send_json_line(&self.stdin, &serde_json::Value::Object(obj))?;
+        let req_val = serde_json::Value::Object(obj);
+        if sent_voice_caption {
+            append_voice_design_trace(
+                "worker_stdin",
+                &format!(
+                    "loaded_model_id={}, ready_model_name={}, json={}",
+                    self.loaded_model_id, self.ready_model_name, req_val
+                ),
+            );
+        }
+        Self::send_json_line(&self.stdin, &req_val)?;
 
         let mut total_pcm_bytes: usize = 0;
         let mut last_activity = Instant::now();
@@ -2177,6 +2257,9 @@ impl SpeechWorkerProcess {
         text: &str,
         voice: &str,
         instructions: Option<&str>,
+        voice_caption: Option<&str>,
+        cfg_scale_voice_caption: Option<f32>,
+        seed: Option<u64>,
         cancel_flag: &Arc<AtomicBool>,
         host_shutdown_flag: Option<&Arc<AtomicBool>>,
     ) -> Result<Option<Vec<u8>>, String> {
@@ -2187,6 +2270,9 @@ impl SpeechWorkerProcess {
             text,
             voice,
             instructions,
+            voice_caption,
+            cfg_scale_voice_caption,
+            seed,
             cancel_flag,
             host_shutdown_flag,
             |chunk, _| {
@@ -2246,8 +2332,313 @@ pub fn shared_voices_dir() -> PathBuf {
     shared_speech_data_root().join("voices")
 }
 
+// ==========================================
+// 参照音声のプロファイル分離（Issue #122）
+// ==========================================
+
+/// speech worker が受け付ける seed の上限（2^53 - 1）。
+pub const MAX_SYNTH_SEED: u64 = 9_007_199_254_740_991;
+/// 参照音声名の最大文字数。
+pub const MAX_VOICE_NAME_LEN: usize = 40;
+
+static PROFILE_VOICE_CONTEXT: std::sync::OnceLock<(String, PathBuf)> = std::sync::OnceLock::new();
+
+/// 起動時に現在のプロバイダ（`muse` / `gemini`）とそのデータディレクトリ配下の `voices` を登録する。
+pub fn init_profile_voices(provider_key: &str, profile_voices_dir: PathBuf) {
+    let _ = PROFILE_VOICE_CONTEXT.set((provider_key.to_string(), profile_voices_dir));
+}
+
+/// プロファイル（Muse / Gemini）専用の参照音声フォルダ。未初期化時（テスト等）は共有フォルダへフォールバックする。
+pub fn profile_voices_dir() -> PathBuf {
+    PROFILE_VOICE_CONTEXT
+        .get()
+        .map(|(_, d)| d.clone())
+        .unwrap_or_else(shared_voices_dir)
+}
+
+pub fn profile_provider_key() -> String {
+    PROFILE_VOICE_CONTEXT
+        .get()
+        .map(|(k, _)| k.clone())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceScope {
+    /// このマスコット専用（`<データディレクトリ>/voices`）
+    Profile,
+    /// 旧来の共有フォルダ（Muse / Gemini 両方から読み取り専用で利用）
+    Shared,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedVoice {
+    /// UI / 設定ファイル上の名前（素の名前）
+    pub name: String,
+    /// speech worker へ登録する ID（プロファイル音声は名前空間＋更新時刻付き）
+    pub worker_id: String,
+    pub path: PathBuf,
+    pub scope: VoiceScope,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VoiceEntryInfo {
+    pub name: String,
+    pub scope: VoiceScope,
+}
+
+fn voice_file_stamp(path: &Path) -> u128 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// プロファイル音声の worker 登録 ID。同名上書き時は更新時刻が変わるため新 ID となり、
+/// 稼働中の worker（同名の重複登録を拒否する）でも再起動なしで新しい声に切り替わる。
+pub fn profile_worker_voice_id(provider_key: &str, name: &str, path: &Path) -> String {
+    format!("{}__{}__{:x}", provider_key, name, voice_file_stamp(path))
+}
+
+/// 参照音声名の厳格検証（半角英数字・`_`・`-` のみ、予約名・Windows 予約デバイス名は不可）。
+pub fn validate_reference_voice_name(name: &str) -> Result<String, String> {
+    let cleaned = name.trim();
+    if cleaned.is_empty() {
+        return Err("参照音声の名前を入力してください。".to_string());
+    }
+    if cleaned.chars().count() > MAX_VOICE_NAME_LEN {
+        return Err(format!("名前は {} 文字以内にしてください。", MAX_VOICE_NAME_LEN));
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("名前に使えるのは半角英数字・アンダースコア（_）・ハイフン（-）のみです。".to_string());
+    }
+    let low = cleaned.to_ascii_lowercase();
+    if matches!(low.as_str(), "none" | "no_ref" | "no-ref" | "null" | "text-only") {
+        return Err(format!("'{}' は予約名のため使用できません。別の名前を指定してください。", cleaned));
+    }
+    let win_reserved = matches!(low.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((low.starts_with("com") || low.starts_with("lpt"))
+            && low.len() == 4
+            && low.chars().nth(3).map(|c| ('1'..='9').contains(&c)).unwrap_or(false));
+    if win_reserved {
+        return Err(format!("'{}' は Windows の予約名のため使用できません。", cleaned));
+    }
+    Ok(cleaned.to_string())
+}
+
+/// 名前から参照音声を解決する（プロファイル専用フォルダを優先し、なければ共有フォルダを参照）。
+pub fn resolve_voice_in_dirs(
+    provider_key: &str,
+    profile_dir: &Path,
+    shared_dir: &Path,
+    name: &str,
+) -> Option<ResolvedVoice> {
+    let wanted = name.trim();
+    if wanted.is_empty() || wanted.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Some((n, p)) = list_shared_voices_in_dir(profile_dir)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
+    {
+        return Some(ResolvedVoice {
+            worker_id: profile_worker_voice_id(provider_key, &n, &p),
+            name: n,
+            path: p,
+            scope: VoiceScope::Profile,
+        });
+    }
+    list_shared_voices_in_dir(shared_dir)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
+        .map(|(n, p)| ResolvedVoice {
+            worker_id: n.clone(),
+            name: n,
+            path: p,
+            scope: VoiceScope::Shared,
+        })
+}
+
+/// プロファイル音声＋共有音声の一覧（同名はプロファイル側が優先）。
+pub fn list_voice_entries_in_dirs(profile_dir: &Path, shared_dir: &Path) -> Vec<VoiceEntryInfo> {
+    let mut out: Vec<VoiceEntryInfo> = Vec::new();
+    let same_dir = profile_dir == shared_dir;
+    for (name, _) in list_shared_voices_in_dir(profile_dir) {
+        out.push(VoiceEntryInfo {
+            name,
+            scope: if same_dir { VoiceScope::Shared } else { VoiceScope::Profile },
+        });
+    }
+    if !same_dir {
+        for (name, _) in list_shared_voices_in_dir(shared_dir) {
+            if !out.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
+                out.push(VoiceEntryInfo {
+                    name,
+                    scope: VoiceScope::Shared,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+pub fn resolve_voice(name: &str) -> Option<ResolvedVoice> {
+    resolve_voice_in_dirs(
+        &profile_provider_key(),
+        &profile_voices_dir(),
+        &shared_voices_dir(),
+        name,
+    )
+}
+
+pub fn list_voice_entries() -> Vec<VoiceEntryInfo> {
+    list_voice_entries_in_dirs(&profile_voices_dir(), &shared_voices_dir())
+}
+
+/// WAV バイト列（PCM）の再生秒数を返す。
+pub fn wav_duration_sec(wav: &[u8]) -> Option<f64> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut byte_rate: u32 = 0;
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        if id == b"fmt " && pos + 8 + 16 <= wav.len() {
+            byte_rate = u32::from_le_bytes([wav[pos + 16], wav[pos + 17], wav[pos + 18], wav[pos + 19]]);
+        } else if id == b"data" {
+            let avail = wav.len().saturating_sub(pos + 8);
+            let data_len = if size == 0 || size > avail { avail } else { size };
+            if byte_rate == 0 {
+                return None;
+            }
+            return Some(data_len as f64 / byte_rate as f64);
+        }
+        pos = pos.saturating_add(8).saturating_add(size + (size & 1));
+    }
+    None
+}
+
 pub fn speech_host_info_file_path() -> PathBuf {
     shared_speech_data_root().join("speech_host.json")
+}
+
+/// 声質設計（Voice Design）の全段トレースログパス（設定画面 → Tauri → speech-host → worker）。
+pub fn voice_design_trace_log_path() -> PathBuf {
+    shared_speech_data_root()
+        .join("logs")
+        .join("voice_design_trace.log")
+}
+
+/// Voice Design の診断トレースを UTF-8 で 1 行追記する（512 KiB 超過時は簡易ローテーション）。
+pub fn append_voice_design_trace(stage: &str, detail: &str) {
+    let path = voice_design_trace_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let prev = path.with_extension("log.1");
+            let _ = fs::remove_file(&prev);
+            let _ = fs::rename(&path, &prev);
+        }
+    }
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let clean_detail = detail.replace(['\r', '\n'], " ");
+    let line = format!("[{}] [{}] {}\n", ts, stage, clean_detail);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 16-bit PCM モノラル WAV から有声フレームの基本周波数（F0 中央値・Hz）を簡易推定する。
+pub fn estimate_wav_median_f0_hz(wav: &[u8]) -> Option<f64> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut sample_rate: u32 = 0;
+    let mut channels: u16 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        if id == b"fmt " && pos + 8 + 16 <= wav.len() {
+            channels = u16::from_le_bytes([wav[pos + 10], wav[pos + 11]]);
+            sample_rate = u32::from_le_bytes([wav[pos + 12], wav[pos + 13], wav[pos + 14], wav[pos + 15]]);
+            bits_per_sample = u16::from_le_bytes([wav[pos + 22], wav[pos + 23]]);
+        } else if id == b"data" {
+            let start = pos + 8;
+            let avail = wav.len().saturating_sub(start);
+            let len = if size == 0 || size > avail { avail } else { size };
+            data_slice = Some(&wav[start..start + len]);
+            break;
+        }
+        pos = pos.saturating_add(8).saturating_add(size + (size & 1));
+    }
+    let pcm = data_slice?;
+    if sample_rate < 8000 || channels != 1 || bits_per_sample != 16 || pcm.len() < 2000 {
+        return None;
+    }
+    // 48kHz -> 12kHz 相当へ間引いて軽量な自己相関 F0 推定を行う
+    let step = ((sample_rate / 12000).max(1)) as usize;
+    let ds_sr = sample_rate as f64 / step as f64;
+    let total_samples = pcm.len() / 2;
+    let ds_len = total_samples / step;
+    if ds_len < 600 {
+        return None;
+    }
+    let mut ds = Vec::with_capacity(ds_len);
+    for i in 0..ds_len {
+        let off = i * step * 2;
+        let s = i16::from_le_bytes([pcm[off], pcm[off + 1]]) as f64 / 32768.0;
+        ds.push(s);
+    }
+    let frame_len = (ds_sr * 0.04) as usize;
+    let hop = (ds_sr * 0.02) as usize;
+    let min_lag = (ds_sr / 420.0).max(4.0) as usize;
+    let max_lag = (ds_sr / 65.0).min((frame_len / 2) as f64) as usize;
+    if frame_len <= max_lag + 1 || hop == 0 {
+        return None;
+    }
+    let mut f0s = Vec::new();
+    let mut start = 0usize;
+    while start + frame_len < ds.len() {
+        let frame = &ds[start..start + frame_len];
+        let energy: f64 = frame.iter().map(|v| v * v).sum();
+        if energy / frame_len as f64 >= 0.002 {
+            let mut best_lag = 0usize;
+            let mut best_corr = 0.0f64;
+            for lag in min_lag..=max_lag {
+                let mut sum = 0.0f64;
+                for i in 0..(frame_len - lag) {
+                    sum += frame[i] * frame[i + lag];
+                }
+                if sum > best_corr {
+                    best_corr = sum;
+                    best_lag = lag;
+                }
+            }
+            if best_lag > 0 && best_corr / energy > 0.35 {
+                f0s.push(ds_sr / best_lag as f64);
+            }
+        }
+        start += hop;
+    }
+    if f0s.is_empty() {
+        return None;
+    }
+    f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(CmpOrdering::Equal));
+    Some(f0s[f0s.len() / 2])
 }
 
 pub fn legacy_local_tts_bridge_voices_dir() -> Option<PathBuf> {
@@ -2527,6 +2918,8 @@ where
 {
     let size_hint = if normalized_model == SPEECH_MODEL_F16 {
         "2.73 GB"
+    } else if normalized_model == VOICE_DESIGN_SPEECH_MODEL {
+        "1.66 GB"
     } else {
         "1.65 GB"
     };
@@ -2592,6 +2985,32 @@ where
         100,
         &format!("モデル {} の取得・SHA-256 検証が完了しました", normalized_model),
     );
+    Ok(())
+}
+
+/// `speech.exe rm <model>` で取得済みモデルファイルを削除し、ディスク容量を解放する。
+/// 作成済みの参照音声（`.voice.gguf` / `.wav`）には一切触れない。
+pub fn remove_speech_model(speech_exe: &Path, normalized_model: &str) -> Result<(), String> {
+    let mut cmd = Command::new(speech_exe);
+    cmd.arg("rm")
+        .arg(speech_cli_model_arg(normalized_model))
+        .env("SPEECH_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("speech rm の実行に失敗しました: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("モデル {} の削除に失敗しました", normalized_model)
+        } else {
+            format!("モデル {} の削除に失敗しました: {}", normalized_model, stderr)
+        });
+    }
     Ok(())
 }
 
@@ -3124,5 +3543,207 @@ irodori-tts-v5-mf:q4_k                            q4_k    1.11 GB  yes      synt
             let back: SpeechStreamEvent = serde_json::from_str(&line).unwrap();
             assert_eq!(back, ev);
         }
+    }
+
+    // ==========================================
+    // Issue #122: 参照音声の作成・プロファイル分離
+    // ==========================================
+
+    fn voice_test_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mascot_voice_test_{}_{}", tag, Uuid::new_v4().simple()));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_validate_reference_voice_name_rules() {
+        assert_eq!(validate_reference_voice_name("  male_announcer-1 ").unwrap(), "male_announcer-1");
+        assert!(validate_reference_voice_name("").is_err());
+        assert!(validate_reference_voice_name("   ").is_err());
+        assert!(validate_reference_voice_name("日本語").is_err());
+        assert!(validate_reference_voice_name("a b").is_err());
+        assert!(validate_reference_voice_name("a/b").is_err());
+        assert!(validate_reference_voice_name("a.b").is_err());
+        // 予約名（大文字小文字を問わない）
+        for reserved in ["none", "NONE", "no_ref", "no-ref", "null", "text-only"] {
+            assert!(validate_reference_voice_name(reserved).is_err(), "{}", reserved);
+        }
+        // Windows 予約デバイス名
+        for dev in ["con", "PRN", "aux", "nul", "com1", "LPT9"] {
+            assert!(validate_reference_voice_name(dev).is_err(), "{}", dev);
+        }
+        assert!(validate_reference_voice_name("com0").is_ok());
+        assert!(validate_reference_voice_name("console").is_ok());
+        assert!(validate_reference_voice_name(&"a".repeat(MAX_VOICE_NAME_LEN)).is_ok());
+        assert!(validate_reference_voice_name(&"a".repeat(MAX_VOICE_NAME_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn test_resolve_voice_profile_priority_and_shared_fallback() {
+        let root = voice_test_dir("resolve");
+        let profile = root.join("muse_profile");
+        let shared = root.join("shared");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(profile.join("mine.voice.gguf"), b"p").unwrap();
+        fs::write(shared.join("mine.voice.gguf"), b"s").unwrap();
+        fs::write(shared.join("legacy.wav"), b"w").unwrap();
+
+        // 同名はプロファイル専用が優先され、worker ID は名前空間付き
+        let mine = resolve_voice_in_dirs("muse", &profile, &shared, "mine").unwrap();
+        assert_eq!(mine.scope, VoiceScope::Profile);
+        assert_eq!(mine.name, "mine");
+        assert!(mine.worker_id.starts_with("muse__mine__"));
+        assert_eq!(mine.path, profile.join("mine.voice.gguf"));
+
+        // プロファイルに無い名前は共有フォルダへフォールバック（worker ID は素の名前のまま）
+        let legacy = resolve_voice_in_dirs("muse", &profile, &shared, "LEGACY").unwrap();
+        assert_eq!(legacy.scope, VoiceScope::Shared);
+        assert_eq!(legacy.worker_id, "legacy");
+
+        // none / 空 / 存在しない名前は解決しない
+        assert!(resolve_voice_in_dirs("muse", &profile, &shared, "none").is_none());
+        assert!(resolve_voice_in_dirs("muse", &profile, &shared, "").is_none());
+        assert!(resolve_voice_in_dirs("muse", &profile, &shared, "missing").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_profile_worker_voice_ids_are_isolated_between_muse_and_gemini() {
+        let root = voice_test_dir("isolate");
+        let muse_dir = root.join("muse");
+        let gemini_dir = root.join("gemini");
+        let shared = root.join("shared");
+        fs::create_dir_all(&muse_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(muse_dir.join("my_voice.voice.gguf"), b"muse").unwrap();
+        fs::write(gemini_dir.join("my_voice.voice.gguf"), b"gemini").unwrap();
+
+        let m = resolve_voice_in_dirs("muse", &muse_dir, &shared, "my_voice").unwrap();
+        let g = resolve_voice_in_dirs("gemini", &gemini_dir, &shared, "my_voice").unwrap();
+        // 同じ表示名でも 1 つの worker 内で衝突しない
+        assert_eq!(m.name, g.name);
+        assert_ne!(m.worker_id, g.worker_id);
+        assert_ne!(m.path, g.path);
+        assert!(m.worker_id.starts_with("muse__"));
+        assert!(g.worker_id.starts_with("gemini__"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_profile_worker_voice_id_changes_when_voice_is_overwritten() {
+        let root = voice_test_dir("overwrite");
+        let profile = root.join("p");
+        let shared = root.join("s");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let path = profile.join("v.voice.gguf");
+        fs::write(&path, b"one").unwrap();
+        let first = resolve_voice_in_dirs("muse", &profile, &shared, "v").unwrap();
+
+        // 上書き（更新時刻が変わる）後は新しい worker ID になる（worker は同名の重複登録を拒否するため）
+        fs::write(&path, b"two").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        drop(f);
+        let second = resolve_voice_in_dirs("muse", &profile, &shared, "v").unwrap();
+        assert_ne!(first.worker_id, second.worker_id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_list_voice_entries_marks_scope_and_dedupes() {
+        let root = voice_test_dir("entries");
+        let profile = root.join("p");
+        let shared = root.join("s");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(profile.join("beta.voice.gguf"), b"x").unwrap();
+        fs::write(profile.join("dup.voice.gguf"), b"x").unwrap();
+        fs::write(shared.join("alpha.voice.gguf"), b"x").unwrap();
+        fs::write(shared.join("Dup.voice.gguf"), b"x").unwrap();
+
+        let entries = list_voice_entries_in_dirs(&profile, &shared);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta", "dup"]);
+        let scope = |n: &str| entries.iter().find(|e| e.name == n).unwrap().scope;
+        assert_eq!(scope("alpha"), VoiceScope::Shared);
+        assert_eq!(scope("beta"), VoiceScope::Profile);
+        assert_eq!(scope("dup"), VoiceScope::Profile);
+
+        // プロファイルと共有が同一ディレクトリ（未初期化フォールバック）の場合は全て共有扱い
+        let same = list_voice_entries_in_dirs(&shared, &shared);
+        assert!(same.iter().all(|e| e.scope == VoiceScope::Shared));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wav_duration_sec_matches_encoded_pcm() {
+        let pcm = vec![0u8; 48000 * 2 * 2]; // 48kHz / 16bit mono で 2.0 秒
+        let wav = encode_pcm16_mono_to_wav(&pcm, 48000);
+        let d = wav_duration_sec(&wav).expect("duration");
+        assert!((d - 2.0).abs() < 1e-6, "{}", d);
+        assert!(wav_duration_sec(b"not a wav").is_none());
+        assert!(wav_duration_sec(&[]).is_none());
+    }
+
+    #[test]
+    fn test_speak_request_accepts_legacy_json_and_new_fields() {
+        // 旧形式（seed / voice_path なし）は既定値 None で受理される
+        let legacy: SpeakRequest =
+            serde_json::from_str(r#"{"client_id":"muse","text":"こんにちは","voice":"x"}"#).unwrap();
+        assert!(legacy.seed.is_none());
+        assert!(legacy.voice_path.is_none());
+
+        let new_req: SpeakRequest = serde_json::from_str(
+            r#"{"client_id":"muse","text":"t","voice":"none","seed":42,"voice_path":"C:\\v.voice.gguf","priority":"monologue"}"#,
+        )
+        .unwrap();
+        assert_eq!(new_req.seed, Some(42));
+        assert_eq!(new_req.voice_path.as_deref(), Some("C:\\v.voice.gguf"));
+        assert_eq!(new_req.priority, TtsPriority::Monologue);
+        assert!(MAX_SYNTH_SEED < (1u64 << 53));
+    }
+
+    #[test]
+    fn test_voice_design_model_table_parsing_and_cli_arg() {
+        let table = r#"
+NAME                      TYPE  SIZE    FETCHED  TASK       LANGUAGES
+irodori-tts-v5            q8_0  1.66 GB yes      synthesis  ja
+irodori-tts-v5:f16        f16   2.75 GB no       synthesis  ja
+irodori-tts-v5-mf         q8_0  1.65 GB yes      synthesis  ja
+irodori-tts-v5-mf:f16     f16   2.73 GB no       synthesis  ja
+"#;
+        let fetched = parse_fetched_models_table(table);
+        assert!(fetched.contains(&VOICE_DESIGN_SPEECH_MODEL.to_string()));
+        assert!(fetched.contains(&SPEECH_MODEL_Q8_0.to_string()));
+        assert!(!fetched.contains(&SPEECH_MODEL_F16.to_string()));
+        assert_eq!(speech_cli_model_arg(VOICE_DESIGN_SPEECH_MODEL), "irodori-tts-v5");
+
+        let vd: VoiceDesignTakeRequest = serde_json::from_str(
+            r#"{"client_id":"muse","text":"こんにちは","voice_caption":"落ち着いた低い男性の声","instructions":"丁寧に","seed":77}"#,
+        )
+        .unwrap();
+        assert_eq!(vd.voice_caption, "落ち着いた低い男性の声");
+        assert_eq!(vd.instructions.as_deref(), Some("丁寧に"));
+        assert_eq!(vd.seed, Some(77));
+    }
+
+    #[test]
+    fn test_estimate_wav_median_f0_hz_detects_sine_pitch() {
+        let sr = 48000u32;
+        let freq = 240.0f64;
+        let samples = sr as usize; // 1 秒
+        let mut pcm = Vec::with_capacity(samples * 2);
+        for i in 0..samples {
+            let t = i as f64 / sr as f64;
+            let v = (2.0 * std::f64::consts::PI * freq * t).sin();
+            let s = (v * 16000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = encode_pcm16_mono_to_wav(&pcm, sr);
+        let f0 = estimate_wav_median_f0_hz(&wav).expect("f0");
+        assert!((f0 - freq).abs() < 8.0, "expected ~{}Hz, got {}Hz", freq, f0);
     }
 }
