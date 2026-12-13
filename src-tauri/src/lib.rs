@@ -5705,12 +5705,17 @@ async fn get_speech_cpp_environment(
         let (vram_free_mib, vram_total_mib) =
             speech_core::query_live_gpu_vram_mib(selected_dev.as_ref());
         let local_tts_bridge_running = speech_core::is_local_tts_bridge_running();
+        let loaded_model = host_status
+            .as_ref()
+            .filter(|s| s.worker_state == "ready")
+            .map(|s| s.model.as_str());
         let vram_warning = if vulkan_warning.is_none() {
             speech_core::evaluate_speech_vram_warning(
                 &normalized_model,
                 vram_free_mib,
                 vram_total_mib,
                 local_tts_bridge_running,
+                loaded_model,
             )
         } else {
             None
