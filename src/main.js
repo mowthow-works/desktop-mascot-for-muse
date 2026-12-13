@@ -128,6 +128,56 @@ const healthR3 = document.getElementById('health-r3');
 const healthR5 = document.getElementById('health-r5');
 
 let isSessionVisible = false;
+let isSessionFocused = false;
+const MASCOT_ORIGINATED_REPLY_TTL_MS = 120000;
+let mascotOriginatedReplyPending = null; // { expiresAt: number } | null (Issue #120)
+let deferredMascotReply = null; // { text: string, committedByTimer: boolean } | null (Issue #120)
+let lastReplySuppressedLogAt = 0;
+
+function markMascotOriginatedReplyPending() {
+  mascotOriginatedReplyPending = {
+    expiresAt: Date.now() + MASCOT_ORIGINATED_REPLY_TTL_MS,
+  };
+  deferredMascotReply = null;
+}
+
+function isMascotOriginatedReplyPending(now = Date.now()) {
+  if (!mascotOriginatedReplyPending) return false;
+  if (now >= mascotOriginatedReplyPending.expiresAt) {
+    mascotOriginatedReplyPending = null;
+    return false;
+  }
+  return true;
+}
+
+function clearMascotOriginatedReplyPending() {
+  mascotOriginatedReplyPending = null;
+  deferredMascotReply = null;
+}
+
+function canDisplayAssistantBubbleNow() {
+  if (!document.body.classList.contains('mode-mascot')) return false;
+  const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+  if (isInputActive) return false;
+  if (!isSessionVisible) return true;
+  // Issue #120 パターンB: 裏側でセッション画面が開いている（非フォーカス）状態でも、
+  // マスコット入力バー／選択肢起点の返信待ち中は吹き出し・TTS を許可する
+  return !isSessionFocused && isMascotOriginatedReplyPending();
+}
+
+function logReplyDisplaySuppressed(reason) {
+  const now = Date.now();
+  if (now - lastReplySuppressedLogAt < 5000) return;
+  lastReplySuppressedLogAt = now;
+  try {
+    Promise.resolve(
+      invoke('log_session_recovery_event', {
+        event: 'reply_display_suppressed',
+        detail: `reason=${reason}, visible=${isSessionVisible}, focused=${isSessionFocused}, mascot_pending=${isMascotOriginatedReplyPending(now)}`,
+      })
+    ).catch(() => {});
+  } catch (_) {}
+}
 let currentLimit = 5;
 let lastSeenAssistantText = null;
 let consecutiveEmptyChatPollCount = 0;
@@ -1730,9 +1780,11 @@ async function handleSelectOption(optionText) {
       isWakingForLiveQuotes = false;
       await restoreSessionUrlAfterWake();
     }
+    markMascotOriginatedReplyPending();
     await invoke('send_chat_message', { text: optionText });
     startManualDeliveryMonitor();
   } catch (err) {
+    clearMascotOriginatedReplyPending();
     console.error('Failed to send option:', err);
     playLupinTyping(`送信エラー: ${err?.message || err}`);
   }
@@ -1797,10 +1849,11 @@ function normalizeChatTitleText(raw) {
  * チャット名ラベル表示を同期する (Issue #94)
  */
 function syncMascotChatNameDisplays() {
+  const isSessionForeground = isSessionVisible && isSessionFocused;
   if (mascotBubbleChatNameEl) {
     const showBubbleChat =
       currentBubbleKind === 'message' &&
-      !isSessionVisible &&
+      !isSessionForeground &&
       Boolean(bubbleSnapshotChatTitle);
     if (showBubbleChat) {
       mascotBubbleChatNameEl.textContent = bubbleSnapshotChatTitle;
@@ -1815,7 +1868,7 @@ function syncMascotChatNameDisplays() {
 
   if (mascotInputChatHeaderEl && mascotInputChatNameEl) {
     const wasHidden = mascotInputChatHeaderEl.classList.contains('hidden');
-    const showInputChat = !isSessionVisible && Boolean(currentChatTitle);
+    const showInputChat = !isSessionForeground && Boolean(currentChatTitle);
     if (showInputChat) {
       mascotInputChatNameEl.textContent = currentChatTitle;
       mascotInputChatNameEl.title = currentChatTitle;
@@ -2254,6 +2307,9 @@ function openMascotInput(options = {}) {
   }
   scheduleSyncMascotHitRects();
   playTouchReactionSound();
+  // Issue #120: 入力バー展開時にセッション状態・最新チャット名を非同期で即時再同期
+  Promise.resolve(updateSessionStatus()).catch(() => {});
+  Promise.resolve(syncAvatarStateWithMuse()).catch(() => {});
   setTimeout(() => {
     if (!mascotInputBar || mascotInputBar.classList.contains('hidden')) return;
     const wasFocused = document.activeElement === mascotInputField;
@@ -2279,6 +2335,19 @@ function closeMascotInput() {
   try {
     window.focus();
   } catch (_) {}
+  // Issue #120: 入力バー展開中に保留されたマスコット起点の返信があれば閉じた瞬間に即時表示＆TTS再生
+  if (deferredMascotReply && canDisplayAssistantBubbleNow()) {
+    const pending = deferredMascotReply;
+    deferredMascotReply = null;
+    lastSeenAssistantText = pending.text;
+    lastCommittedAssistantText = pending.text;
+    clearMascotOriginatedReplyPending();
+    playLupinTyping(pending.text, [], {
+      speakOnCommit: true,
+      committedByTimer: pending.committedByTimer,
+    });
+    return;
+  }
   flushPendingUpdateBubble(300);
 }
 
@@ -2653,9 +2722,11 @@ async function sendMascotQuickMessage() {
     }
     // Issue #106 シグナル1: 新規チャット（履歴0件）からの1発目送信時は初回ロード済み扱いへ確定
     markEmptyChatBaselineIfUnset();
+    markMascotOriginatedReplyPending();
     await invoke('send_chat_message', { text });
     startManualDeliveryMonitor();
   } catch (err) {
+    clearMascotOriginatedReplyPending();
     console.error('sendMascotQuickMessage error:', err);
     playLupinTyping('送信エラー: ' + err);
     setAvatarState('idle');
@@ -2845,10 +2916,18 @@ function commitPendingAssistantMessage({ committedByTimer = false } = {}) {
     return;
   }
   const textToPlay = pendingAssistantText;
+  const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(textToPlay);
+  const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
+  // Issue #120: マスコット起点の返信確定時に入力バーが開いていた場合は既読進行せず保留し、閉じた瞬間に表示する
+  if (!isWakeMsg && isInputActive && isMascotOriginatedReplyPending()) {
+    deferredMascotReply = { text: textToPlay, committedByTimer };
+    pendingAssistantText = null;
+    return;
+  }
   const isExtension = !!(lastCommittedAssistantText && textToPlay.startsWith(lastCommittedAssistantText));
   lastSeenAssistantText = textToPlay;
   lastCommittedAssistantText = textToPlay;
-  if (isWakingForLiveQuotes || isLiveQuotesResponse(textToPlay)) {
+  if (isWakeMsg) {
     pendingAssistantText = null;
     const count = extractAndStoreLiveQuotes(textToPlay);
     isWakingForLiveQuotes = false;
@@ -2869,10 +2948,12 @@ function commitPendingAssistantMessage({ committedByTimer = false } = {}) {
       loadUsageLimit(true);
     }
   }, 2000);
-  // ただしセッション画面表示中やクイック入力バー展開中は入力阻害を防ぐため吹き出し再生を抑止 (Issue #29)
-  const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
-  if (document.body.classList.contains('mode-mascot') && !isSessionVisible && !isInputActive) {
+  // セッション前面表示中やクイック入力バー展開中は抑止。ただし裏側セッション＋マスコット起点送信は表示する (Issue #29, #120)
+  if (canDisplayAssistantBubbleNow()) {
+    clearMascotOriginatedReplyPending();
     playLupinTyping(textToPlay, [], { speakOnCommit: true, committedByTimer });
+  } else {
+    logReplyDisplaySuppressed(isInputActive ? 'input_active' : 'session_visible');
   }
 
   // セッション画面が表に出ていない場合は未読バッジをカウントアップ (同一メッセージのストリーミング延長なら二重加算しない)
@@ -4174,9 +4255,8 @@ async function loadChatMessages() {
             if (!isWakeMsg && textActuallyChanged) recordInteraction();
 
             // マスコットモード時は即座に吹き出しに最新返答テキストを表示（「考え中…」から最新回答へ即座に更新・シームレス追記）
-            // ただしセッション画面表示中・クイック入力バー展開中・ウェイク中は入力阻害を防ぐため吹き出し再生を抑止 (Issue #29, #46, #106)
-            const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
-            if (textActuallyChanged && document.body.classList.contains('mode-mascot') && !isSessionVisible && !isInputActive) {
+            // ただしセッション画面前面表示中・クイック入力バー展開中・ウェイク中は吹き出し再生を抑止 (Issue #29, #46, #106, #120)
+            if (textActuallyChanged && canDisplayAssistantBubbleNow()) {
               if (!isWakeMsg) playLupinTyping(latestAssistant, latestOptions, { skipTts: true });
             }
 
@@ -4594,7 +4674,13 @@ async function toggleSessionWindow() {
 async function updateSessionStatus() {
   try {
     const status = await invoke('get_session_status');
-    isSessionVisible = status.visible;
+    isSessionVisible = Boolean(status && status.visible);
+    isSessionFocused = typeof status?.focused === 'boolean'
+      ? status.focused
+      : isSessionVisible;
+    if (isSessionFocused) {
+      clearMascotOriginatedReplyPending();
+    }
     syncMascotChatNameDisplays();
     if (isSessionVisible) {
       clearUnreadBadge();
@@ -5252,12 +5338,18 @@ window.addEventListener('DOMContentLoaded', async () => {
   if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
     window.__TAURI__.event.listen('clear-unread', () => {
       isSessionVisible = true;
+      isSessionFocused = true;
+      clearMascotOriginatedReplyPending();
       clearMascotHoverState();
       hideMascotBubble();
       clearUnreadBadge();
     });
     window.__TAURI__.event.listen('session-visibility-changed', (event) => {
       isSessionVisible = !!event.payload;
+      isSessionFocused = isSessionVisible;
+      if (isSessionFocused) {
+        clearMascotOriginatedReplyPending();
+      }
       clearMascotHoverState();
       syncMascotChatNameDisplays();
       if (isSessionVisible) {

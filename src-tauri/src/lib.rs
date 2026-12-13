@@ -646,12 +646,27 @@ fn get_mascot_avatar_size(scale_str: &str) -> f64 {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SessionStatus {
     pub exists: bool,
     pub visible: bool,
+    pub focused: bool,
+    pub minimized: bool,
     pub title: Option<String>,
     pub url: Option<String>,
+}
+
+/// セッションウィンドウの可視・最小化・フォーカス状態から有効フラグを算出する純粋関数 (Issue #120)。
+/// - 最小化中（`is_minimized == true`）は実質非表示として `visible = false, focused = false` に正規化する。
+/// - 非表示時は `focused = false` に正規化する。
+fn resolve_session_status_flags(
+    raw_visible: bool,
+    is_minimized: bool,
+    is_focused: bool,
+) -> (bool, bool, bool) {
+    let effective_visible = raw_visible && !is_minimized;
+    let effective_focused = effective_visible && is_focused;
+    (effective_visible, effective_focused, is_minimized)
 }
 
 fn get_config_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -3512,6 +3527,8 @@ async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
     Ok(SessionStatus {
         exists: true,
         visible: true,
+        focused: true,
+        minimized: false,
         title,
         url,
     })
@@ -3557,9 +3574,12 @@ async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
 
         let title = session.title().ok();
         let url = session.url().ok().map(|u| u.to_string());
+        let minimized = session.is_minimized().unwrap_or(false);
         Ok(SessionStatus {
             exists: true,
             visible: false,
+            focused: false,
+            minimized,
             title,
             url,
         })
@@ -3567,6 +3587,8 @@ async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
         Ok(SessionStatus {
             exists: false,
             visible: false,
+            focused: false,
+            minimized: false,
             title: None,
             url: None,
         })
@@ -3621,12 +3643,18 @@ async fn open_session_devtools(app: AppHandle) -> Result<bool, String> {
 #[tauri::command]
 async fn get_session_status(app: AppHandle) -> Result<SessionStatus, String> {
     let session = ensure_session_window(&app)?;
-    let visible = session.is_visible().unwrap_or(false);
+    let raw_visible = session.is_visible().unwrap_or(false);
+    let raw_minimized = session.is_minimized().unwrap_or(false);
+    let raw_focused = session.is_focused().unwrap_or(false);
+    let (visible, focused, minimized) =
+        resolve_session_status_flags(raw_visible, raw_minimized, raw_focused);
     let title = session.title().ok();
     let url = session.url().ok().map(|u| u.to_string());
     Ok(SessionStatus {
         exists: true,
         visible,
+        focused,
+        minimized,
         title,
         url,
     })
@@ -8427,5 +8455,20 @@ mod tests {
         assert!(!gemini_info_with_videos.legacy_fallback_has_videos);
 
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_resolve_session_status_flags() {
+        // 非表示は常に visible=false, focused=false
+        assert_eq!(resolve_session_status_flags(false, false, false), (false, false, false));
+        assert_eq!(resolve_session_status_flags(false, false, true), (false, false, false));
+        assert_eq!(resolve_session_status_flags(false, true, true), (false, false, true));
+        // 最小化中は raw_visible=true でも実質非表示扱い (Issue #120)
+        assert_eq!(resolve_session_status_flags(true, true, false), (false, false, true));
+        assert_eq!(resolve_session_status_flags(true, true, true), (false, false, true));
+        // 裏側で開いたまま（visible=true, minimized=false, focused=false）
+        assert_eq!(resolve_session_status_flags(true, false, false), (true, false, false));
+        // 前面フォーカス中（visible=true, minimized=false, focused=true）
+        assert_eq!(resolve_session_status_flags(true, false, true), (true, true, false));
     }
 }
