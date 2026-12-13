@@ -238,6 +238,28 @@ const btnImportLegacyVoices = document.getElementById('btn-import-legacy-voices'
 const btnUploadSpeechVoice = document.getElementById('btn-upload-speech-voice');
 const inputSpeechVoiceFile = document.getElementById('input-speech-voice-file');
 const btnOpenSpeechVoicesDir = document.getElementById('btn-open-speech-voices-dir');
+const voiceCreatorDetails = document.getElementById('voice-creator-details');
+const voiceDesignModelSummary = document.getElementById('voice-design-model-summary');
+const btnSetupVoiceDesignModel = document.getElementById('btn-setup-voice-design-model');
+const btnCancelVoiceDesignSetup = document.getElementById('btn-cancel-voice-design-setup');
+const btnRemoveVoiceDesignModel = document.getElementById('btn-remove-voice-design-model');
+const voiceDesignRemoveNote = document.getElementById('voice-design-remove-note');
+const voiceDesignProgressWrap = document.getElementById('voice-design-progress-wrap');
+const voiceDesignProgressBar = document.getElementById('voice-design-progress-bar');
+const voiceDesignProgressText = document.getElementById('voice-design-progress-text');
+const inputVoiceCreatorVoiceCaption = document.getElementById('input-voice-creator-voice-caption');
+const inputVoiceCreatorInstructions = document.getElementById('input-voice-creator-instructions');
+const inputVoiceCreatorMaterial = document.getElementById('input-voice-creator-material');
+const selectVoiceCreatorTakeCount = document.getElementById('select-voice-creator-take-count');
+const btnVoiceCreatorGenerate = document.getElementById('btn-voice-creator-generate');
+const btnVoiceCreatorCancel = document.getElementById('btn-voice-creator-cancel');
+const voiceCreatorStatus = document.getElementById('voice-creator-status');
+const voiceCreatorTakeRows = Array.from(document.querySelectorAll('.voice-creator-take'));
+const inputVoiceCreatorName = document.getElementById('input-voice-creator-name');
+const checkVoiceCreatorApplyInstructions = document.getElementById('check-voice-creator-apply-instructions');
+const btnVoiceCreatorSave = document.getElementById('btn-voice-creator-save');
+const voiceCreatorVoiceChips = document.getElementById('voice-creator-voice-chips');
+const voiceCreatorStyleChips = document.getElementById('voice-creator-style-chips');
 const ttsExternalUrlGroup = document.getElementById('tts-external-url-group');
 const ttsExternalSpeakerGroup = document.getElementById('tts-external-speaker-group');
 const ttsExternalTestActions = document.getElementById('tts-external-test-actions');
@@ -1136,12 +1158,14 @@ function renderSpeechCppEnvironment(env, { silent = false } = {}) {
   // 参照音声ドロップダウンを更新
   if (selectSpeechVoicePreset) {
     const curVoice = (inputTtsVoice?.value || '').trim();
-    const voices = Array.isArray(env?.voices) ? env.voices : [];
+    const entries = Array.isArray(env?.voice_entries) ? env.voice_entries : null;
+    const voices = entries ? entries.map((e) => e.name) : (Array.isArray(env?.voices) ? env.voices : []);
     selectSpeechVoicePreset.innerHTML = '<option value="">（参照音声なし / ランダム声）</option>';
-    voices.forEach((v) => {
+    voices.forEach((v, idx) => {
       const opt = document.createElement('option');
       opt.value = v;
-      opt.textContent = v;
+      const isShared = entries && entries[idx] && entries[idx].scope === 'shared';
+      opt.textContent = isShared ? `${v}（共有）` : v;
       selectSpeechVoicePreset.appendChild(opt);
     });
     if (curVoice && voices.includes(curVoice)) {
@@ -1163,6 +1187,7 @@ function renderSpeechCppEnvironment(env, { silent = false } = {}) {
   }
 
   updateSpeechVoiceNoneWarning();
+  updateVoiceDesignModelUi(env);
 
   if (!silent) {
     if (protoErr) {
@@ -1378,6 +1403,470 @@ if (btnOpenSpeechVoicesDir) {
     }
   });
 }
+
+// ==========================================
+// 参照音声の作成（声質設計モデル irodori-tts-v5 による Voice Design → 試聴 → 保存して適用） (Issue #122)
+// ==========================================
+const VOICE_DESIGN_MODEL_ID = 'irodori-tts-v5:q8_0';
+const VOICE_CREATOR_MAX_TAKES = 3;
+const VOICE_CREATOR_NAME_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
+const voiceCreator = {
+  running: false,
+  modelBusy: false,
+  sessionSwitched: false,
+  cancelled: false,
+  currentRequestId: null,
+  takes: new Array(VOICE_CREATOR_MAX_TAKES).fill(null),
+  instructionsAtGeneration: '',
+};
+
+function isVoiceDesignModelFetched(env) {
+  if (!env) return false;
+  if (typeof env.voice_design_model_fetched === 'boolean') return env.voice_design_model_fetched;
+  const fetched = Array.isArray(env.fetched_models) ? env.fetched_models : [];
+  return fetched.includes(VOICE_DESIGN_MODEL_ID);
+}
+
+function getSelectedVoiceCreatorTakeCount() {
+  const n = parseInt(selectVoiceCreatorTakeCount?.value || '1', 10);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(1, Math.min(VOICE_CREATOR_MAX_TAKES, n));
+}
+
+function syncVoiceCreatorTakeCountUi() {
+  const count = getSelectedVoiceCreatorTakeCount();
+  if (btnVoiceCreatorGenerate) {
+    btnVoiceCreatorGenerate.textContent = `🎲 ${count} テイク生成`;
+  }
+  voiceCreatorTakeRows.forEach((row, i) => {
+    const visible = i < count || !!voiceCreator.takes[i];
+    row.style.display = visible ? '' : 'none';
+  });
+}
+
+function setVoiceCreatorStatus(text, isError = false) {
+  if (!voiceCreatorStatus) return;
+  voiceCreatorStatus.textContent = text;
+  voiceCreatorStatus.classList.toggle('is-error', !!isError);
+}
+
+function updateVoiceDesignModelUi(env = lastSpeechCppEnv) {
+  const binReady = !!env?.binary_installed;
+  const vdFetched = isVoiceDesignModelFetched(env);
+  const busy = voiceCreator.running || voiceCreator.modelBusy;
+
+  if (voiceDesignModelSummary) {
+    if (!env) {
+      voiceDesignModelSummary.textContent = '声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）の状態を確認中…';
+    } else if (!binReady) {
+      voiceDesignModelSummary.textContent = '先に上の「speech.cpp ＆ モデルをセットアップ」を完了してから、声質設計モデル（約 1.66 GB）を取得してください。';
+    } else if (vdFetched) {
+      voiceDesignModelSummary.textContent = '✅ 声質設計モデル（irodori-tts-v5:q8_0）取得済み（生成時のみ自動で一時切替します）';
+    } else {
+      voiceDesignModelSummary.textContent = '声質設計には通常版モデル irodori-tts-v5:q8_0（約 1.66 GB・初回のみ／ダウンロード目安 1〜3 分）が必要です。取得前は生成を実行しません。';
+    }
+  }
+  if (btnSetupVoiceDesignModel) {
+    btnSetupVoiceDesignModel.style.display = !vdFetched ? '' : 'none';
+    btnSetupVoiceDesignModel.disabled = !binReady || busy;
+  }
+  if (btnCancelVoiceDesignSetup) {
+    btnCancelVoiceDesignSetup.style.display = voiceCreator.modelBusy ? '' : 'none';
+  }
+  if (btnRemoveVoiceDesignModel) {
+    btnRemoveVoiceDesignModel.style.display = vdFetched ? '' : 'none';
+    btnRemoveVoiceDesignModel.disabled = busy;
+  }
+  if (voiceDesignRemoveNote) {
+    voiceDesignRemoveNote.style.display = vdFetched ? '' : 'none';
+  }
+  if (btnVoiceCreatorGenerate) {
+    btnVoiceCreatorGenerate.disabled = busy || !binReady || !vdFetched;
+  }
+  if (selectVoiceCreatorTakeCount) {
+    selectVoiceCreatorTakeCount.disabled = busy;
+  }
+  refreshVoiceCreatorSelectionUi();
+}
+
+function finishVoiceDesignSessionAsync() {
+  if (!voiceCreator.sessionSwitched) return;
+  voiceCreator.sessionSwitched = false;
+  try {
+    Promise.resolve(invoke('finish_reference_voice_session')).catch(() => {});
+  } catch (_) {}
+}
+
+function pickDistinctVoiceSeeds(count) {
+  const seeds = new Set();
+  while (seeds.size < count) {
+    let n;
+    if (window.crypto && window.crypto.getRandomValues) {
+      const buf = new Uint32Array(1);
+      window.crypto.getRandomValues(buf);
+      n = buf[0] % 2147483646;
+    } else {
+      n = Math.floor(Math.random() * 2147483646);
+    }
+    seeds.add(n + 1);
+  }
+  return Array.from(seeds);
+}
+
+function getSelectedVoiceCreatorTake() {
+  const checked = document.querySelector('input[name="voice-creator-take"]:checked');
+  const idx = checked ? parseInt(checked.value, 10) : -1;
+  return idx >= 0 && idx < VOICE_CREATOR_MAX_TAKES && voiceCreator.takes[idx] ? idx : -1;
+}
+
+function renderVoiceCreatorTake(idx) {
+  const row = voiceCreatorTakeRows[idx];
+  if (!row) return;
+  const radio = row.querySelector('input[type="radio"]');
+  const info = row.querySelector('.voice-creator-take-info');
+  const audio = row.querySelector('audio');
+  const take = voiceCreator.takes[idx];
+  if (take) {
+    if (radio) radio.disabled = false;
+    const modelTag = take.model_name ? ` / ${take.model_name}` : '';
+    if (info) info.textContent = `約 ${take.duration_sec.toFixed(1)} 秒 / seed=${take.seed}${modelTag}`;
+    if (audio) {
+      try { audio.pause(); } catch (_) {}
+      audio.src = take.wav_data_url;
+      audio.style.display = '';
+      try { audio.load(); } catch (_) {}
+    }
+  } else {
+    if (radio) {
+      radio.disabled = true;
+      radio.checked = false;
+    }
+    if (info) info.textContent = '未生成';
+    if (audio) {
+      try { audio.pause(); } catch (_) {}
+      audio.removeAttribute('src');
+      try { audio.load(); } catch (_) {}
+      audio.style.display = 'none';
+    }
+    row.classList.remove('is-selected');
+  }
+}
+
+function refreshVoiceCreatorSelectionUi() {
+  const sel = getSelectedVoiceCreatorTake();
+  voiceCreatorTakeRows.forEach((row, i) => row.classList.toggle('is-selected', i === sel));
+  if (btnVoiceCreatorSave) btnVoiceCreatorSave.disabled = voiceCreator.running || voiceCreator.modelBusy || sel < 0;
+}
+
+function setVoiceCreatorRunning(running) {
+  voiceCreator.running = running;
+  if (btnVoiceCreatorCancel) btnVoiceCreatorCancel.style.display = running ? '' : 'none';
+  updateVoiceDesignModelUi();
+}
+
+function checkVoiceCreatorPrerequisites() {
+  const env = lastSpeechCppEnv;
+  if (!env) return null;
+  if (!env.binary_installed) {
+    return '先に上の「speech.cpp ＆ モデルをセットアップ」を完了してください。';
+  }
+  if (!isVoiceDesignModelFetched(env)) {
+    return '先に「📦 声質設計モデルを取得（1.66 GB）」を実行してください。';
+  }
+  return null;
+}
+
+async function runVoiceCreatorGeneration() {
+  if (voiceCreator.running || voiceCreator.modelBusy) return;
+  const voiceCaption = (inputVoiceCreatorVoiceCaption?.value || '').trim();
+  const instructions = (inputVoiceCreatorInstructions?.value || '').trim();
+  const material = (inputVoiceCreatorMaterial?.value || '').trim();
+  if (!voiceCaption) {
+    setVoiceCreatorStatus('作りたい声（声質）の説明を入力してください。', true);
+    inputVoiceCreatorVoiceCaption?.focus();
+    return;
+  }
+  if (!material) {
+    setVoiceCreatorStatus('生成用の素材文を入力してください。', true);
+    inputVoiceCreatorMaterial?.focus();
+    return;
+  }
+  const prereq = checkVoiceCreatorPrerequisites();
+  if (prereq) {
+    setVoiceCreatorStatus(prereq, true);
+    return;
+  }
+
+  const takeCount = getSelectedVoiceCreatorTakeCount();
+  voiceCreator.cancelled = false;
+  voiceCreator.instructionsAtGeneration = instructions;
+  for (let i = 0; i < VOICE_CREATOR_MAX_TAKES; i += 1) {
+    voiceCreator.takes[i] = null;
+    renderVoiceCreatorTake(i);
+  }
+  syncVoiceCreatorTakeCountUi();
+  setVoiceCreatorRunning(true);
+
+  const seeds = pickDistinctVoiceSeeds(takeCount);
+  const speechModel = selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0';
+  const speechDevice = selectSpeechDevice?.value || 'auto';
+  let generated = 0;
+
+  try {
+    voiceCreator.sessionSwitched = true;
+    for (let i = 0; i < takeCount; i += 1) {
+      if (voiceCreator.cancelled) break;
+      const row = voiceCreatorTakeRows[i];
+      const info = row?.querySelector('.voice-creator-take-info');
+      if (info) info.textContent = '生成中…';
+      setVoiceCreatorStatus(
+        i === 0
+          ? `テイク 1/${takeCount} を生成中…（声質設計モデルへ一時切替・約 15〜20 秒／この間マスコットの通常読み上げは待機します）`
+          : `テイク ${i + 1}/${takeCount} を生成中…（約 15 秒）`
+      );
+
+      const requestId = `voice-creator-${Date.now()}-${i}`;
+      voiceCreator.currentRequestId = requestId;
+      const take = await invoke('generate_reference_voice_take', {
+        requestId,
+        voiceCaption,
+        instructions: instructions || null,
+        materialText: material,
+        seed: seeds[i],
+        speechModel,
+        speechDevice,
+      });
+      voiceCreator.currentRequestId = null;
+
+      if (take) {
+        voiceCreator.takes[i] = take;
+        generated += 1;
+        renderVoiceCreatorTake(i);
+        const radio = row?.querySelector('input[type="radio"]');
+        if (radio && getSelectedVoiceCreatorTake() < 0) radio.checked = true;
+        refreshVoiceCreatorSelectionUi();
+      } else if (info) {
+        info.textContent = voiceCreator.cancelled ? '中断' : '生成できませんでした';
+      }
+    }
+
+    if (voiceCreator.cancelled) {
+      setVoiceCreatorStatus(generated > 0 ? `キャンセルしました（${generated} テイク生成済み）。高速モデルへ戻します。` : 'キャンセルしました。高速モデルへ戻します。');
+    } else if (generated === takeCount) {
+      setVoiceCreatorStatus('生成完了！各テイクを試聴して、気に入ったものを選んで保存してください（高速モデルへ復帰済み）。');
+    } else if (generated > 0) {
+      setVoiceCreatorStatus(`${generated} テイクを生成しました。足りない場合はもう一度生成できます。`, true);
+    } else {
+      setVoiceCreatorStatus('生成できませんでした。もう一度お試しください。', true);
+    }
+  } catch (err) {
+    const msg = err?.message || String(err);
+    setVoiceCreatorStatus(`生成に失敗しました: ${msg}`, true);
+    for (let i = 0; i < VOICE_CREATOR_MAX_TAKES; i += 1) {
+      if (!voiceCreator.takes[i]) renderVoiceCreatorTake(i);
+    }
+  } finally {
+    voiceCreator.currentRequestId = null;
+    setVoiceCreatorRunning(false);
+    // 生成終了・キャンセル後に非同期で高速モデル（MF）へ自動復帰させる
+    finishVoiceDesignSessionAsync();
+  }
+}
+
+async function saveVoiceCreatorSelection() {
+  const sel = getSelectedVoiceCreatorTake();
+  if (sel < 0) {
+    setVoiceCreatorStatus('保存するテイクを選択してください。', true);
+    return;
+  }
+  const name = (inputVoiceCreatorName?.value || '').trim();
+  if (!VOICE_CREATOR_NAME_PATTERN.test(name)) {
+    setVoiceCreatorStatus('保存名は半角英数字・アンダースコア（_）・ハイフン（-）のみ、40 文字以内で入力してください。', true);
+    inputVoiceCreatorName?.focus();
+    return;
+  }
+
+  btnVoiceCreatorSave.disabled = true;
+  const origSaveLabel = btnVoiceCreatorSave.textContent;
+  try {
+    let overwrite = false;
+    const exists = await invoke('reference_voice_exists', { name });
+    if (exists) {
+      if (!window.confirm(`参照音声「${name}」は既に存在します。上書きしてもよろしいですか？`)) {
+        refreshVoiceCreatorSelectionUi();
+        return;
+      }
+      overwrite = true;
+    }
+    btnVoiceCreatorSave.textContent = '⏳ 保存・変換中…（十数秒かかります）';
+    setVoiceCreatorStatus('保存して高速ロード形式へ変換中…（十数秒かかります）');
+    const saved = await invoke('save_created_reference_voice', {
+      name,
+      wavDataUrl: voiceCreator.takes[sel].wav_data_url,
+      overwrite,
+      model: selectSpeechModel?.value || 'irodori-tts-v5-mf:q8_0',
+    });
+    const savedName = saved?.name || name;
+
+    if (inputTtsVoice) {
+      inputTtsVoice.value = savedName;
+    }
+    // 話し方の指示（instructions）のみ普段の Style 欄へ引き継ぐ（声質 voice_caption は参照音声に焼き込まれるため混ぜない）
+    const applyInstructions = !!checkVoiceCreatorApplyInstructions?.checked;
+    if (applyInstructions && inputTtsCaption && voiceCreator.instructionsAtGeneration) {
+      inputTtsCaption.value = voiceCreator.instructionsAtGeneration;
+    }
+    await refreshSpeechCppEnvironment({ silent: true });
+    if (selectSpeechVoicePreset) selectSpeechVoicePreset.value = savedName;
+    updateSpeechVoiceNoneWarning();
+    setVoiceCreatorStatus(`参照音声「${savedName}」を保存し、このマスコットの声に設定しました。画面下の「保存して適用」で確定してください。`);
+    showStatus(`参照音声「${savedName}」を保存しました。「保存して適用」で確定します。`, 'success', 5000);
+  } catch (err) {
+    const msg = err?.message || String(err);
+    setVoiceCreatorStatus(`保存に失敗しました: ${msg}`, true);
+    showStatus(`参照音声の保存に失敗しました: ${msg}`, 'error', 6000);
+  } finally {
+    btnVoiceCreatorSave.textContent = origSaveLabel;
+    refreshVoiceCreatorSelectionUi();
+  }
+}
+
+if (btnSetupVoiceDesignModel) {
+  btnSetupVoiceDesignModel.addEventListener('click', async () => {
+    if (voiceCreator.running || voiceCreator.modelBusy) return;
+    voiceCreator.modelBusy = true;
+    updateVoiceDesignModelUi();
+    if (voiceDesignProgressWrap) voiceDesignProgressWrap.style.display = 'flex';
+    if (voiceDesignProgressBar) voiceDesignProgressBar.style.width = '5%';
+    if (voiceDesignProgressText) voiceDesignProgressText.textContent = '声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）の取得を開始しています…';
+    try {
+      await invoke('setup_voice_design_model');
+      if (voiceDesignProgressBar) voiceDesignProgressBar.style.width = '100%';
+      if (voiceDesignProgressText) voiceDesignProgressText.textContent = '声質設計モデルの取得が完了しました！';
+      showStatus('声質設計モデル（irodori-tts-v5:q8_0）を取得しました！', 'success', 4500);
+      await refreshSpeechCppEnvironment({ silent: true });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (voiceDesignProgressText) voiceDesignProgressText.textContent = `中断／失敗: ${msg}`;
+      showStatus(`声質設計モデルの取得に失敗しました: ${msg}`, 'error', 6000);
+    } finally {
+      voiceCreator.modelBusy = false;
+      updateVoiceDesignModelUi();
+    }
+  });
+}
+
+if (btnCancelVoiceDesignSetup) {
+  btnCancelVoiceDesignSetup.addEventListener('click', async () => {
+    try {
+      await invoke('cancel_voice_design_model_setup');
+      if (voiceDesignProgressText) voiceDesignProgressText.textContent = 'キャンセルを要求しています…';
+    } catch (_) {}
+  });
+}
+
+if (btnRemoveVoiceDesignModel) {
+  btnRemoveVoiceDesignModel.addEventListener('click', async () => {
+    if (voiceCreator.running || voiceCreator.modelBusy) return;
+    if (!window.confirm('声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）を削除してディスク容量を解放しますか？\n※作成・保存済みの参照音声（.voice.gguf）はそのまま残ります。')) {
+      return;
+    }
+    voiceCreator.modelBusy = true;
+    updateVoiceDesignModelUi();
+    try {
+      await invoke('remove_voice_design_model');
+      if (voiceDesignProgressWrap) voiceDesignProgressWrap.style.display = 'none';
+      showStatus('声質設計モデルを削除し、約 1.66 GB を解放しました（保存済みの参照音声は残っています）。', 'success', 5000);
+      await refreshSpeechCppEnvironment({ silent: true });
+    } catch (err) {
+      showStatus(`声質設計モデルの削除に失敗しました: ${err?.message || err}`, 'error', 6000);
+    } finally {
+      voiceCreator.modelBusy = false;
+      updateVoiceDesignModelUi();
+    }
+  });
+}
+
+if (selectVoiceCreatorTakeCount) {
+  selectVoiceCreatorTakeCount.addEventListener('change', () => {
+    syncVoiceCreatorTakeCountUi();
+  });
+}
+
+if (btnVoiceCreatorGenerate) {
+  btnVoiceCreatorGenerate.addEventListener('click', () => {
+    runVoiceCreatorGeneration();
+  });
+}
+
+if (btnVoiceCreatorCancel) {
+  btnVoiceCreatorCancel.addEventListener('click', async () => {
+    voiceCreator.cancelled = true;
+    setVoiceCreatorStatus('キャンセルしています…');
+    const rid = voiceCreator.currentRequestId;
+    if (rid) {
+      try {
+        await invoke('cancel_reference_voice_take', { requestId: rid });
+      } catch (_) {}
+    }
+  });
+}
+
+if (btnVoiceCreatorSave) {
+  btnVoiceCreatorSave.addEventListener('click', () => {
+    saveVoiceCreatorSelection();
+  });
+}
+
+voiceCreatorTakeRows.forEach((row) => {
+  const radio = row.querySelector('input[type="radio"]');
+  if (radio) radio.addEventListener('change', refreshVoiceCreatorSelectionUi);
+  // 他のテイクの再生を開始したら、再生中の別テイクを止める（重なり防止）
+  const audio = row.querySelector('audio');
+  if (audio) {
+    audio.addEventListener('play', () => {
+      voiceCreatorTakeRows.forEach((other) => {
+        const oa = other.querySelector('audio');
+        if (oa && oa !== audio) {
+          try { oa.pause(); } catch (_) {}
+        }
+      });
+    });
+  }
+});
+
+if (voiceCreatorVoiceChips && inputVoiceCreatorVoiceCaption) {
+  voiceCreatorVoiceChips.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('button[data-voice-example]') : null;
+    if (!btn) return;
+    inputVoiceCreatorVoiceCaption.value = btn.getAttribute('data-voice-example') || '';
+    inputVoiceCreatorVoiceCaption.focus();
+  });
+}
+
+if (voiceCreatorStyleChips && inputVoiceCreatorInstructions) {
+  voiceCreatorStyleChips.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('button[data-style-example]') : null;
+    if (!btn) return;
+    inputVoiceCreatorInstructions.value = btn.getAttribute('data-style-example') || '';
+    inputVoiceCreatorInstructions.focus();
+  });
+}
+
+if (voiceCreatorDetails) {
+  voiceCreatorDetails.addEventListener('toggle', () => {
+    if (!voiceCreatorDetails.open && !voiceCreator.running) {
+      finishVoiceDesignSessionAsync();
+    }
+  });
+}
+
+window.addEventListener('beforeunload', () => {
+  finishVoiceDesignSessionAsync();
+});
+
+syncVoiceCreatorTakeCountUi();
+updateVoiceDesignModelUi();
 
 // ==========================================
 // 外部 TTS ブリッジ 状態検出・導入導線 (Issue #88)
@@ -3537,6 +4026,16 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (speechSetupProgressText && payload.message) {
         speechSetupProgressText.textContent = payload.message;
+      }
+    });
+    window.__TAURI__.event.listen('voice-design-setup-progress', (event) => {
+      const payload = event?.payload || {};
+      if (voiceDesignProgressWrap) voiceDesignProgressWrap.style.display = 'flex';
+      if (voiceDesignProgressBar && typeof payload.percent === 'number') {
+        voiceDesignProgressBar.style.width = `${Math.max(0, Math.min(100, payload.percent))}%`;
+      }
+      if (voiceDesignProgressText && payload.message) {
+        voiceDesignProgressText.textContent = payload.message;
       }
     });
     window.__TAURI__.event.listen('settings-updated', async () => {

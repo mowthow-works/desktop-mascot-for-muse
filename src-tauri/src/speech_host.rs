@@ -8,18 +8,19 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use crate::ipc_sync;
 use crate::speech_core::{
-    check_ipc_protocol_compatibility, enumerate_speech_devices, evaluate_speech_vram_warning,
-    is_local_tts_bridge_running, is_vulkan_loader_available, list_shared_voices_in_dir,
-    query_live_gpu_vram_mib, query_speech_binary_version, required_vram_mib_for_model,
-    resolve_speech_exe_path, select_best_speech_device, shared_speech_data_root, shared_voices_dir,
-    speech_host_info_file_path, validate_and_normalize_speech_model, AddVoiceRequest, CancelRequest,
-    PcmChunkCoalescer, PlaybackAcquireRequest, PlaybackLeaseGrant, PlaybackLeaseRenew,
-    PlaybackLeaseWatchResult, PlaybackReleaseRequest, PlaybackRenewRequest, PlaybackTurnManager,
-    PrioritySynthQueue, ReconfigureRequest, SpeakRequest, SpeechDevice, SpeechHostStatus,
-    SpeechStreamEvent, SpeechWorkerProcess, SynthSlotAcquireOutcome,
-    DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC, DEFAULT_PREEMPT_GRACE_SEC, DEFAULT_SPEECH_MODEL,
-    DEFAULT_SYNTH_QUEUE_MAX_SIZE, IPC_PROTOCOL_VERSION, WORKER_BACKOFF_DELAYS_MS,
-    WORKER_MAX_CONSECUTIVE_FAILURES,
+    append_voice_design_trace, check_ipc_protocol_compatibility, enumerate_speech_devices,
+    estimate_wav_median_f0_hz, evaluate_speech_vram_warning, is_local_tts_bridge_running,
+    is_vulkan_loader_available, list_shared_voices_in_dir, query_live_gpu_vram_mib,
+    query_speech_binary_version, required_vram_mib_for_model, resolve_speech_exe_path,
+    select_best_speech_device, shared_speech_data_root, shared_voices_dir,
+    speech_host_info_file_path, validate_and_normalize_speech_model, wav_duration_sec,
+    AddVoiceRequest, CancelRequest, PcmChunkCoalescer, PlaybackAcquireRequest, PlaybackLeaseGrant,
+    PlaybackLeaseRenew, PlaybackLeaseWatchResult, PlaybackReleaseRequest, PlaybackRenewRequest,
+    PlaybackTurnManager, PrioritySynthQueue, ReconfigureRequest, SpeakRequest, SpeechDevice,
+    SpeechHostStatus, SpeechStreamEvent, SpeechWorkerProcess, SynthSlotAcquireOutcome, TtsPriority,
+    VoiceDesignTakeRequest, DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC, DEFAULT_PREEMPT_GRACE_SEC,
+    DEFAULT_SPEECH_MODEL, DEFAULT_SYNTH_QUEUE_MAX_SIZE, IPC_PROTOCOL_VERSION,
+    VOICE_DESIGN_SPEECH_MODEL, WORKER_BACKOFF_DELAYS_MS, WORKER_MAX_CONSECUTIVE_FAILURES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -67,8 +68,20 @@ pub enum SynthesizeOutcome {
     Error(String),
 }
 
+pub enum VoiceDesignTakeOutcome {
+    AudioWav { wav: Vec<u8>, model_name: String },
+    Skipped,
+    QueueFull,
+    Error(String),
+}
+
 struct HostRuntimeState {
+    /// 通常の読み上げに使うモデル（`irodori-tts-v5-mf:q8_0` / `f16`）。Voice Design 一時切替では書き換えない。
+    primary_model: String,
+    /// 現在ワーカーにロード中（またはロード予定）のモデル。
     model: String,
+    /// 声質設計（`irodori-tts-v5:q8_0`）へ一時切替中か。
+    voice_design_active: bool,
     preferred_device: Option<String>,
     selected_device: Option<String>,
     available_devices: Vec<SpeechDevice>,
@@ -128,7 +141,9 @@ impl SpeechCoordinator {
             active_worker_pid: Mutex::new(None),
             host_shutdown_flag: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(HostRuntimeState {
+                primary_model: model.clone(),
                 model,
+                voice_design_active: false,
                 preferred_device: pref_dev,
                 selected_device: None,
                 available_devices: Vec::new(),
@@ -237,22 +252,41 @@ impl SpeechCoordinator {
         self.playback_turns.notify_shutdown();
     }
 
-    fn ensure_worker_ready(&self, worker_guard: &mut Option<SpeechWorkerProcess>) -> Result<(), String> {
+    fn ensure_worker_ready_for_model(
+        &self,
+        worker_guard: &mut Option<SpeechWorkerProcess>,
+        target_model: &str,
+        voice_design: bool,
+    ) -> Result<(), String> {
+        let model_matches = self
+            .state
+            .lock()
+            .map(|st| st.model == target_model)
+            .unwrap_or(false);
+
         if let Some(ref mut w) = *worker_guard {
-            if w.is_alive() {
+            let worker_model_matches = w.loaded_model_id == target_model;
+            if w.is_alive() && model_matches && worker_model_matches {
+                if let Ok(mut st) = self.state.lock() {
+                    st.voice_design_active = voice_design;
+                }
                 return Ok(());
             }
-            // ワーカーが予期せず終了していた場合はクリアして再起動へ進む
+            // モデル切替（MF ⇄ v5 通常版）または予期せぬ終了時は既存ワーカーを終了して VRAM を確実に解放
             w.shutdown();
             *worker_guard = None;
             self.set_active_stdin(None);
             self.set_active_worker_pid(None);
+            if let Ok(mut st) = self.state.lock() {
+                st.worker_state = "stopped".to_string();
+                st.loaded_voices.clear();
+            }
         }
 
         // 環境を再確認（未導入だった speech.exe が後からセットアップされたケースにも対応）
         self.refresh_environment_locked_safe();
 
-        let (exe, model, device, failures) = {
+        let (exe, device, failures) = {
             let mut st = self.state.lock().unwrap();
             if st.consecutive_failures >= WORKER_MAX_CONSECUTIVE_FAILURES {
                 let reason = st
@@ -270,13 +304,10 @@ impl SpeechCoordinator {
                 st.last_error = Some(msg.clone());
                 return Err(msg);
             };
+            st.model = target_model.to_string();
+            st.voice_design_active = voice_design;
             st.worker_state = "starting".to_string();
-            (
-                exe,
-                st.model.clone(),
-                st.selected_device.clone(),
-                st.consecutive_failures,
-            )
+            (exe, st.selected_device.clone(), st.consecutive_failures)
         };
 
         if failures > 0 {
@@ -284,17 +315,33 @@ impl SpeechCoordinator {
             std::thread::sleep(Duration::from_millis(WORKER_BACKOFF_DELAYS_MS[idx]));
         }
 
-        let initial_voices = list_shared_voices_in_dir(&shared_voices_dir());
-        match SpeechWorkerProcess::spawn(&exe, &model, device.as_deref(), &initial_voices) {
+        // 声質設計モードは `voice="none"` のみ使用するため初期参照音声のロードを省略して高速化する
+        let initial_voices = if voice_design {
+            Vec::new()
+        } else {
+            list_shared_voices_in_dir(&shared_voices_dir())
+        };
+        match SpeechWorkerProcess::spawn(&exe, target_model, device.as_deref(), &initial_voices) {
             Ok(w) => {
                 let stdin_h = w.stdin_handle();
                 let worker_pid = w.pid();
                 let mut voice_names: Vec<String> = w.loaded_voices.keys().cloned().collect();
                 voice_names.sort();
                 let ver = w.speech_version.clone();
+                let ready_name = w.ready_model_name.clone();
                 self.set_active_stdin(Some(stdin_h));
                 self.set_active_worker_pid(Some(worker_pid));
                 *worker_guard = Some(w);
+
+                if voice_design {
+                    append_voice_design_trace(
+                        "host_worker_ready",
+                        &format!(
+                            "target_model={}, ready_model_name={}, pid={}, device={:?}",
+                            target_model, ready_name, worker_pid, device
+                        ),
+                    );
+                }
 
                 let mut st = self.state.lock().unwrap();
                 st.worker_state = "ready".to_string();
@@ -312,14 +359,84 @@ impl SpeechCoordinator {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
                 st.worker_state = "error".to_string();
                 st.last_error = Some(err.clone());
+                if voice_design {
+                    // 声質設計起動失敗時は通常モデル指定へ戻しておく（次回発話で MF 復帰）
+                    st.model = st.primary_model.clone();
+                    st.voice_design_active = false;
+                }
                 Err(err)
             }
         }
     }
 
+    fn ensure_primary_worker_ready(
+        &self,
+        worker_guard: &mut Option<SpeechWorkerProcess>,
+    ) -> Result<(), String> {
+        let primary = self
+            .state
+            .lock()
+            .map(|st| st.primary_model.clone())
+            .unwrap_or_else(|_| DEFAULT_SPEECH_MODEL.to_string());
+        self.ensure_worker_ready_for_model(worker_guard, &primary, false)
+    }
+
+    /// 要求された参照音声を worker へ確実にロードし、合成に使う voice ID を返す（失敗時は `none`）。
+    /// `voice_path` があればそのファイルを `requested_voice` の名前で登録し、無ければ共有フォルダから名前検索する。
+    fn ensure_voice_loaded(
+        &self,
+        w: &mut SpeechWorkerProcess,
+        requested_voice: &str,
+        voice_path: Option<&str>,
+    ) -> String {
+        if requested_voice.eq_ignore_ascii_case("none") {
+            return "none".to_string();
+        }
+        if w.loaded_voices.contains_key(requested_voice) {
+            return requested_voice.to_string();
+        }
+        let explicit = voice_path
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        let (voice_id, path) = if let Some(p) = explicit {
+            (requested_voice.to_string(), p)
+        } else {
+            let candidates = list_shared_voices_in_dir(&shared_voices_dir());
+            match candidates
+                .into_iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(requested_voice))
+            {
+                Some((n, p)) => (n, p),
+                None => return "none".to_string(),
+            }
+        };
+        if w.add_voice(&voice_id, &path).is_err() {
+            return "none".to_string();
+        }
+        if let Ok(mut st) = self.state.lock() {
+            if !st.loaded_voices.contains(&voice_id) {
+                st.loaded_voices.push(voice_id.clone());
+                st.loaded_voices.sort();
+            }
+        }
+        voice_id
+    }
+
     pub fn synthesize(&self, req: SpeakRequest) -> SynthesizeOutcome {
         let text = req.text.trim();
         if text.is_empty() {
+            return SynthesizeOutcome::Skipped;
+        }
+        // 声質設計セッション中（複数テイク生成の合間を含む）は裏の独り言で MF へ戻さない
+        if req.priority == TtsPriority::Monologue
+            && self
+                .state
+                .lock()
+                .map(|st| st.voice_design_active)
+                .unwrap_or(false)
+        {
             return SynthesizeOutcome::Skipped;
         }
         let req_id = req
@@ -376,7 +493,7 @@ impl SpeechCoordinator {
             }
 
             let mut worker_guard = self.worker.lock().unwrap();
-            if let Err(e) = self.ensure_worker_ready(&mut worker_guard) {
+            if let Err(e) = self.ensure_primary_worker_ready(&mut worker_guard) {
                 return SynthesizeOutcome::Error(e);
             }
 
@@ -384,38 +501,18 @@ impl SpeechCoordinator {
                 return SynthesizeOutcome::Error("speech worker が初期化されていません".to_string());
             };
 
-            // 要求された参照音声が未ロードなら共有フォルダから遅延ロードを試行
-            let effective_voice = if requested_voice.eq_ignore_ascii_case("none") {
-                "none".to_string()
-            } else if w.loaded_voices.contains_key(requested_voice) {
-                requested_voice.to_string()
-            } else {
-                let candidates = list_shared_voices_in_dir(&shared_voices_dir());
-                if let Some((found_name, found_path)) = candidates
-                    .into_iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(requested_voice))
-                {
-                    if w.add_voice(&found_name, &found_path).is_ok() {
-                        if let Ok(mut st) = self.state.lock() {
-                            if !st.loaded_voices.contains(&found_name) {
-                                st.loaded_voices.push(found_name.clone());
-                                st.loaded_voices.sort();
-                            }
-                        }
-                        found_name
-                    } else {
-                        "none".to_string()
-                    }
-                } else {
-                    "none".to_string()
-                }
-            };
+            // 要求された参照音声が未ロードなら遅延ロード（voice_path 優先、無ければ共有フォルダを検索）
+            let effective_voice =
+                self.ensure_voice_loaded(w, requested_voice, req.voice_path.as_deref());
 
             match w.synthesize_wav(
                 &req_id,
                 text,
                 &effective_voice,
                 req.instructions.as_deref(),
+                req.voice_caption.as_deref(),
+                None,
+                req.seed,
                 &cancel_flag,
                 Some(&self.host_shutdown_flag),
             ) {
@@ -468,6 +565,17 @@ impl SpeechCoordinator {
     {
         let text = req.text.trim();
         if text.is_empty() {
+            let _ = on_event(SpeechStreamEvent::Skipped);
+            return;
+        }
+        // 声質設計セッション中は裏の独り言で MF へ切り戻さない
+        if req.priority == TtsPriority::Monologue
+            && self
+                .state
+                .lock()
+                .map(|st| st.voice_design_active)
+                .unwrap_or(false)
+        {
             let _ = on_event(SpeechStreamEvent::Skipped);
             return;
         }
@@ -528,7 +636,7 @@ impl SpeechCoordinator {
             }
 
             let mut worker_guard = self.worker.lock().unwrap();
-            if let Err(e) = self.ensure_worker_ready(&mut worker_guard) {
+            if let Err(e) = self.ensure_primary_worker_ready(&mut worker_guard) {
                 let _ = on_event(SpeechStreamEvent::Error { message: e });
                 return;
             }
@@ -540,31 +648,8 @@ impl SpeechCoordinator {
                 return;
             };
 
-            let effective_voice = if requested_voice.eq_ignore_ascii_case("none") {
-                "none".to_string()
-            } else if w.loaded_voices.contains_key(requested_voice) {
-                requested_voice.to_string()
-            } else {
-                let candidates = list_shared_voices_in_dir(&shared_voices_dir());
-                if let Some((found_name, found_path)) = candidates
-                    .into_iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(requested_voice))
-                {
-                    if w.add_voice(&found_name, &found_path).is_ok() {
-                        if let Ok(mut st) = self.state.lock() {
-                            if !st.loaded_voices.contains(&found_name) {
-                                st.loaded_voices.push(found_name.clone());
-                                st.loaded_voices.sort();
-                            }
-                        }
-                        found_name
-                    } else {
-                        "none".to_string()
-                    }
-                } else {
-                    "none".to_string()
-                }
-            };
+            let effective_voice =
+                self.ensure_voice_loaded(w, requested_voice, req.voice_path.as_deref());
 
             let sample_rate = w.sample_rate;
             if on_event(SpeechStreamEvent::Meta {
@@ -586,6 +671,9 @@ impl SpeechCoordinator {
                 text,
                 &effective_voice,
                 req.instructions.as_deref(),
+                req.voice_caption.as_deref(),
+                None,
+                req.seed,
                 &cancel_flag,
                 Some(&self.host_shutdown_flag),
                 |pcm, _| {
@@ -667,6 +755,189 @@ impl SpeechCoordinator {
         });
     }
 
+    /// 声質設計（`irodori-tts-v5:q8_0` へ一時切替して `voice_caption` 付き WAV を 1 テイク生成）。
+    /// - VRAM 競合を防ぐため、既存 MF ワーカーをアンロードして 1 モデル分のみで動作する。
+    /// - ユーザーが明示開始した生成を勝手に壊さないよう `Notice` 優先で直列化し、通常 `reply` は完了まで待機する。
+    /// - ユーザーキャンセル（`/v1/cancel`）には即応する。
+    /// - `cfg_scale_voice_caption = 5.0` を明示指定し、`instructions`（既定 5.0）に声質が負けないようにする。
+    pub fn synthesize_voice_design_take(&self, req: VoiceDesignTakeRequest) -> VoiceDesignTakeOutcome {
+        let text = req.text.trim();
+        let voice_caption = req.voice_caption.trim();
+        if text.is_empty() || voice_caption.is_empty() {
+            return VoiceDesignTakeOutcome::Error(
+                "素材文と作りたい声（声質）の両方を入力してください。".to_string(),
+            );
+        }
+        let req_id = req
+            .request_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("vd-{}", Uuid::new_v4().simple()));
+        let client_id = if req.client_id.trim().is_empty() {
+            "voice-creator".to_string()
+        } else {
+            req.client_id.trim().to_string()
+        };
+
+        let (outcome, cancel_flag) = self.synth_queue.acquire_slot(
+            &req_id,
+            &client_id,
+            TtsPriority::Notice,
+            req.max_wait_sec.or(Some(120.0)),
+        );
+        match outcome {
+            SynthSlotAcquireOutcome::Acquired => {}
+            SynthSlotAcquireOutcome::Expired | SynthSlotAcquireOutcome::Cancelled => {
+                return VoiceDesignTakeOutcome::Skipped;
+            }
+            SynthSlotAcquireOutcome::QueueFull => {
+                return VoiceDesignTakeOutcome::QueueFull;
+            }
+        }
+
+        struct SlotReleaseGuard<'a> {
+            queue: &'a PrioritySynthQueue,
+            req_id: String,
+        }
+        impl Drop for SlotReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.queue.release_slot(&self.req_id);
+            }
+        }
+        let _release_guard = SlotReleaseGuard {
+            queue: &self.synth_queue,
+            req_id: req_id.clone(),
+        };
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return VoiceDesignTakeOutcome::Skipped;
+        }
+
+        let started = Instant::now();
+        let mut worker_guard = self.worker.lock().unwrap();
+        if let Err(e) =
+            self.ensure_worker_ready_for_model(&mut worker_guard, VOICE_DESIGN_SPEECH_MODEL, true)
+        {
+            return VoiceDesignTakeOutcome::Error(e);
+        }
+
+        let Some(ref mut w) = *worker_guard else {
+            return VoiceDesignTakeOutcome::Error("speech worker が初期化されていません".to_string());
+        };
+
+        // 実ワーカーが MF モデルでないことを厳密検証（MF では voice_caption が無視されるため）
+        if w.ready_model_name.to_ascii_uppercase().contains("-MF") {
+            let bad_name = w.ready_model_name.clone();
+            append_voice_design_trace(
+                "host_model_guard_rejected",
+                &format!("req_id={}, ready_model_name={}", req_id, bad_name),
+            );
+            return VoiceDesignTakeOutcome::Error(format!(
+                "声質設計に非対応のモデル ({}) がロードされていたため生成を中断しました。再試行してください。",
+                bad_name
+            ));
+        }
+
+        let active_model_name = w.ready_model_name.clone();
+        let active_model_id = w.loaded_model_id.clone();
+
+        match w.synthesize_wav(
+            &req_id,
+            text,
+            "none",
+            req.instructions.as_deref(),
+            Some(voice_caption),
+            Some(5.0),
+            req.seed,
+            &cancel_flag,
+            Some(&self.host_shutdown_flag),
+        ) {
+            Ok(Some(wav)) => {
+                let dur = wav_duration_sec(&wav).unwrap_or(0.0);
+                let f0 = estimate_wav_median_f0_hz(&wav);
+                append_voice_design_trace(
+                    "host_take_done",
+                    &format!(
+                        "req_id={}, model_id={}, model_name={}, seed={:?}, voice_caption={:?}, instructions={:?}, wav_bytes={}, dur_sec={:.2}, f0_hz={:?}, elapsed_ms={}",
+                        req_id,
+                        active_model_id,
+                        active_model_name,
+                        req.seed,
+                        voice_caption,
+                        req.instructions,
+                        wav.len(),
+                        dur,
+                        f0.map(|v| (v * 10.0).round() / 10.0),
+                        started.elapsed().as_millis()
+                    ),
+                );
+                VoiceDesignTakeOutcome::AudioWav {
+                    wav,
+                    model_name: active_model_name,
+                }
+            }
+            Ok(None) => {
+                if !w.is_alive() {
+                    w.shutdown();
+                    *worker_guard = None;
+                    self.set_active_stdin(None);
+                    self.set_active_worker_pid(None);
+                    if let Ok(mut st) = self.state.lock() {
+                        st.worker_state = "stopped".to_string();
+                        st.loaded_voices.clear();
+                    }
+                }
+                VoiceDesignTakeOutcome::Skipped
+            }
+            Err(e) => {
+                append_voice_design_trace(
+                    "host_take_error",
+                    &format!("req_id={}, model_name={}, error={}", req_id, active_model_name, e),
+                );
+                if !w.is_alive() {
+                    w.shutdown();
+                    *worker_guard = None;
+                    self.set_active_stdin(None);
+                    self.set_active_worker_pid(None);
+                    if let Ok(mut st) = self.state.lock() {
+                        st.worker_state = "error".to_string();
+                        st.last_error = Some(e.clone());
+                    }
+                } else if let Ok(mut st) = self.state.lock() {
+                    st.last_error = Some(e.clone());
+                }
+                VoiceDesignTakeOutcome::Error(e)
+            }
+        }
+    }
+
+    /// 声質設計の一時切替を終了し、通常モデル（`primary_model` = MF）へ復帰できる状態に戻す。
+    /// Voice Design ワーカーを停止して VRAM を即時解放し、次回の通常発話で MF が起動する。
+    pub fn finish_voice_design(&self) -> SpeechHostStatus {
+        let mut worker_guard = self.worker.lock().unwrap();
+        let should_unload = {
+            let mut st = self.state.lock().unwrap();
+            let active = st.voice_design_active || st.model != st.primary_model;
+            st.voice_design_active = false;
+            st.model = st.primary_model.clone();
+            active
+        };
+        if should_unload {
+            if let Some(mut w) = worker_guard.take() {
+                w.shutdown();
+            }
+            self.set_active_stdin(None);
+            self.set_active_worker_pid(None);
+            if let Ok(mut st) = self.state.lock() {
+                st.worker_state = "stopped".to_string();
+                st.loaded_voices.clear();
+            }
+        }
+        drop(worker_guard);
+        self.refresh_environment_locked_safe();
+        self.status()
+    }
+
     pub fn cancel(&self, req: CancelRequest) -> Vec<String> {
         self.synth_queue.cancel(&req)
     }
@@ -696,6 +967,7 @@ impl SpeechCoordinator {
             vram_required_mib,
             local_tts_bridge_running: st.local_tts_bridge_running,
             vram_warning: st.vram_warning.clone(),
+            voice_design_active: st.voice_design_active,
         }
     }
 
@@ -759,8 +1031,10 @@ impl SpeechCoordinator {
             let mut st = self.state.lock().unwrap();
             let mut changed = false;
             if let Some(m) = next_model {
-                if st.model != m {
+                if st.primary_model != m || st.model != m {
+                    st.primary_model = m.clone();
                     st.model = m;
+                    st.voice_design_active = false;
                     changed = true;
                 }
             }
@@ -1106,6 +1380,56 @@ fn handle_http_connection(
                     .map_err(|e| format!("stream write error: {}", e))
             });
         }
+        ("POST", "/v1/voice-design/take") => {
+            let parsed: VoiceDesignTakeRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({ "error": format!("invalid request: {}", e) }),
+                    );
+                    return;
+                }
+            };
+            match coordinator.synthesize_voice_design_take(parsed) {
+                VoiceDesignTakeOutcome::AudioWav { wav, model_name } => {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nX-Mascot-IPC-Version: {}\r\nX-Mascot-Speech-Model: {}\r\nConnection: close\r\n\r\n",
+                        wav.len(),
+                        IPC_PROTOCOL_VERSION,
+                        model_name
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&wav);
+                    let _ = stream.flush();
+                }
+                VoiceDesignTakeOutcome::Skipped => {
+                    write_http_response(&mut stream, 204, "No Content", "application/json", &[]);
+                }
+                VoiceDesignTakeOutcome::QueueFull => {
+                    write_json_response(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        &serde_json::json!({ "error": "synth_queue_full" }),
+                    );
+                }
+                VoiceDesignTakeOutcome::Error(msg) => {
+                    write_json_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &serde_json::json!({ "error": msg }),
+                    );
+                }
+            }
+        }
+        ("POST", "/v1/voice-design/finish") => {
+            let st = coordinator.finish_voice_design();
+            write_json_response(&mut stream, 200, "OK", &st);
+        }
         ("POST", "/v1/cancel") => {
             let parsed: CancelRequest = serde_json::from_slice(&req.body).unwrap_or_default();
             let cancelled_ids = coordinator.cancel(parsed);
@@ -1438,6 +1762,7 @@ pub fn run_speech_host_from_cli() {
 pub struct HttpClientResponse {
     pub status_code: u16,
     pub body: Vec<u8>,
+    pub speech_model: Option<String>,
 }
 
 pub fn send_host_http_request(
@@ -1495,9 +1820,24 @@ pub fn send_host_http_request(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
+    let mut speech_model: Option<String> = None;
+    for hline in header_str.lines().skip(1) {
+        if let Some((k, v)) = hline.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("X-Mascot-Speech-Model") {
+                let mv = v.trim();
+                if !mv.is_empty() {
+                    speech_model = Some(mv.to_string());
+                }
+            }
+        }
+    }
     let body = raw[sep + 4..].to_vec();
 
-    Ok(HttpClientResponse { status_code, body })
+    Ok(HttpClientResponse {
+        status_code,
+        body,
+        speech_model,
+    })
 }
 
 pub fn read_speech_host_info() -> Option<SpeechHostInfo> {
@@ -1942,6 +2282,64 @@ pub fn client_add_voice_if_running(name: &str, path: &Path) -> Result<(), String
     Ok(())
 }
 
+pub fn client_synthesize_voice_design_take(
+    req: &VoiceDesignTakeRequest,
+    primary_model: Option<&str>,
+    device: Option<&str>,
+) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
+    let info = client_ensure_host_running(primary_model, device)?;
+    let body =
+        serde_json::to_vec(req).map_err(|e| format!("VoiceDesignTakeRequest JSON error: {}", e))?;
+    let resp = send_host_http_request(
+        info.port,
+        &info.token,
+        IPC_PROTOCOL_VERSION,
+        "POST",
+        "/v1/voice-design/take",
+        Some(&body),
+        Duration::from_secs(CLIENT_SYNTH_TIMEOUT_SEC),
+    )?;
+    check_client_response_protocol(&resp)?;
+    match resp.status_code {
+        200 => Ok(Some((resp.body, resp.speech_model))),
+        204 => Ok(None),
+        429 => Ok(None),
+        _ => {
+            let err_msg = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| format!("speech-host HTTP {}", resp.status_code));
+            Err(err_msg)
+        }
+    }
+}
+
+pub fn client_finish_voice_design_if_running() -> Result<Option<SpeechHostStatus>, String> {
+    let Some(info) = read_speech_host_info() else {
+        return Ok(None);
+    };
+    if check_ipc_protocol_compatibility(info.ipc_protocol_version).is_err() {
+        return Ok(None);
+    }
+    let resp = match send_host_http_request(
+        info.port,
+        &info.token,
+        IPC_PROTOCOL_VERSION,
+        "POST",
+        "/v1/voice-design/finish",
+        Some(b"{}"),
+        Duration::from_secs(15),
+    ) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    check_client_response_protocol(&resp)?;
+    if resp.status_code != 200 {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<SpeechHostStatus>(&resp.body).ok())
+}
+
 pub fn client_reconfigure_if_running(
     model: Option<String>,
     device: Option<String>,
@@ -2308,6 +2706,9 @@ mod tests {
             voice: None,
             instructions: None,
             max_wait_sec: Some(5.0),
+            seed: None,
+            voice_path: None,
+            voice_caption: None,
         })
         .unwrap();
 
@@ -2339,6 +2740,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(events, vec![SpeechStreamEvent::Skipped]);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn host_ipc_voice_design_finish_restores_primary_model() {
+        let coord = SpeechCoordinator::new(Some("irodori-tts-v5-mf:q8_0"), None);
+        {
+            let mut st = coord.state.lock().unwrap();
+            st.model = VOICE_DESIGN_SPEECH_MODEL.to_string();
+            st.voice_design_active = true;
+        }
+        let token = "test-vd-token-998877".to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        let server = start_host_http_server(coord.clone(), token.clone(), flag).expect("start server");
+
+        // 空の voice_caption は 503 エラー（ワーカー未起動でも安全に弾かれる）
+        let bad_req = serde_json::to_vec(&VoiceDesignTakeRequest {
+            request_id: Some("vd-bad-1".to_string()),
+            client_id: "muse-voice-creator".to_string(),
+            text: "こんにちは".to_string(),
+            voice_caption: "   ".to_string(),
+            instructions: None,
+            seed: Some(1),
+            max_wait_sec: Some(5.0),
+        })
+        .unwrap();
+        let bad_resp = send_host_http_request(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "POST",
+            "/v1/voice-design/take",
+            Some(&bad_req),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(bad_resp.status_code, 503);
+
+        // /v1/voice-design/finish で確実に通常モデル（MF）へ復帰する
+        let fin = send_host_http_request(
+            server.port,
+            &token,
+            IPC_PROTOCOL_VERSION,
+            "POST",
+            "/v1/voice-design/finish",
+            Some(b"{}"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(fin.status_code, 200);
+        let st: SpeechHostStatus = serde_json::from_slice(&fin.body).unwrap();
+        assert!(!st.voice_design_active);
+        assert_eq!(st.model, "irodori-tts-v5-mf:q8_0");
+
+        // voice_design_active 中は Monologue がスキップされ MF へ切り戻されないこと
+        {
+            let mut g = coord.state.lock().unwrap();
+            g.model = VOICE_DESIGN_SPEECH_MODEL.to_string();
+            g.voice_design_active = true;
+        }
+        let mono_outcome = coord.synthesize(SpeakRequest {
+            request_id: Some("mono-skip-1".to_string()),
+            client_id: "muse".to_string(),
+            caller_kind: crate::speech_core::CallerKind::InternalMascot,
+            priority: TtsPriority::Monologue,
+            text: "独り言テスト".to_string(),
+            voice: None,
+            instructions: None,
+            max_wait_sec: Some(5.0),
+            seed: None,
+            voice_path: None,
+            voice_caption: None,
+        });
+        assert!(matches!(mono_outcome, SynthesizeOutcome::Skipped));
+        assert!(coord.status().voice_design_active);
+        assert_eq!(coord.status().model, VOICE_DESIGN_SPEECH_MODEL);
 
         server.shutdown();
     }

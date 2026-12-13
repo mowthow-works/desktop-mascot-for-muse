@@ -150,6 +150,91 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
             if (cmd === 'reconfigure_speech_host') {
               return null;
             }
+            if (cmd === 'setup_voice_design_model') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) {
+                window.__MOCK_SPEECH_CPP_ENV__.voice_design_model_fetched = true;
+                const fm = Array.isArray(window.__MOCK_SPEECH_CPP_ENV__.fetched_models)
+                  ? window.__MOCK_SPEECH_CPP_ENV__.fetched_models
+                  : [];
+                if (!fm.includes('irodori-tts-v5:q8_0')) fm.push('irodori-tts-v5:q8_0');
+                window.__MOCK_SPEECH_CPP_ENV__.fetched_models = fm;
+              }
+              return 'irodori-tts-v5:q8_0';
+            }
+            if (cmd === 'cancel_voice_design_model_setup') {
+              return true;
+            }
+            if (cmd === 'remove_voice_design_model') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) {
+                window.__MOCK_SPEECH_CPP_ENV__.voice_design_model_fetched = false;
+                window.__MOCK_SPEECH_CPP_ENV__.fetched_models = (window.__MOCK_SPEECH_CPP_ENV__.fetched_models || []).filter(
+                  (m) => m !== 'irodori-tts-v5:q8_0'
+                );
+              }
+              return true;
+            }
+            if (cmd === 'finish_reference_voice_session') {
+              return true;
+            }
+            if (cmd === 'generate_reference_voice_take') {
+              window.__MOCK_VOICE_TAKE_CALLS__ = (window.__MOCK_VOICE_TAKE_CALLS__ || 0) + 1;
+              if (window.__MOCK_VOICE_HOLD__) {
+                return new Promise((resolve) => {
+                  window.__MOCK_VOICE_RESOLVE__ = resolve;
+                });
+              }
+              if ((window.__MOCK_VOICE_NULL_COUNT__ || 0) > 0) {
+                window.__MOCK_VOICE_NULL_COUNT__ -= 1;
+                return null;
+              }
+              if (window.__MOCK_VOICE_ERROR__) {
+                throw new Error(window.__MOCK_VOICE_ERROR__);
+              }
+              const bytes = new Uint8Array(44 + 960);
+              const dv = new DataView(bytes.buffer);
+              'RIFF'.split('').forEach((c, i) => dv.setUint8(i, c.charCodeAt(0)));
+              dv.setUint32(4, 36 + 960, true);
+              'WAVEfmt '.split('').forEach((c, i) => dv.setUint8(8 + i, c.charCodeAt(0)));
+              dv.setUint32(16, 16, true);
+              dv.setUint16(20, 1, true);
+              dv.setUint16(22, 1, true);
+              dv.setUint32(24, 48000, true);
+              dv.setUint32(28, 96000, true);
+              dv.setUint16(32, 2, true);
+              dv.setUint16(34, 16, true);
+              'data'.split('').forEach((c, i) => dv.setUint8(36 + i, c.charCodeAt(0)));
+              dv.setUint32(40, 960, true);
+              let bin = '';
+              bytes.forEach((b) => { bin += String.fromCharCode(b); });
+              return {
+                seed: args.seed,
+                wav_data_url: `data:audio/wav;base64,${btoa(bin)}`,
+                duration_sec: 8.5 + (args.seed % 7) / 10,
+              };
+            }
+            if (cmd === 'cancel_reference_voice_take') {
+              if (window.__MOCK_VOICE_RESOLVE__) {
+                window.__MOCK_VOICE_RESOLVE__(null);
+                window.__MOCK_VOICE_RESOLVE__ = null;
+              }
+              return [args?.requestId];
+            }
+            if (cmd === 'reference_voice_exists') {
+              return !!window.__MOCK_VOICE_EXISTS__;
+            }
+            if (cmd === 'save_created_reference_voice') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) {
+                const list = Array.isArray(window.__MOCK_SPEECH_CPP_ENV__.voice_entries)
+                  ? window.__MOCK_SPEECH_CPP_ENV__.voice_entries
+                  : [];
+                if (!list.some((e) => e.name === args.name)) {
+                  list.push({ name: args.name, scope: 'profile' });
+                  window.__MOCK_SPEECH_CPP_ENV__.voice_entries = list;
+                  window.__MOCK_SPEECH_CPP_ENV__.voices = list.map((e) => e.name);
+                }
+              }
+              return { name: args.name, scope: 'profile' };
+            }
             if (cmd === 'check_stt_bridge_health') {
               if (window.__MOCK_STT_HEALTH__) return window.__MOCK_STT_HEALTH__;
               return {
@@ -1683,5 +1768,191 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.locator('#btn-switch-to-external-bridge').click();
     await expect(page.locator('#speech-cpp-panel')).toBeHidden();
     await expect(page.locator('input[name="tts-engine"][value="external_bridge"]')).toBeChecked();
+  });
+
+  test('Issue #122: 参照音声作成ドロワーで声質設計モデルのオンデマンド取得・削除、voice_caption/instructions 2欄分離、テイク数選択、試聴・保存・MF自動復帰・（共有）ラベルが機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 700, height: 1100 });
+    await page.goto('/settings.html');
+    await page.locator('label.tts-engine-option:has(input[value="speech_cpp"])').click();
+    await expect(page.locator('#speech-cpp-panel')).toBeVisible();
+
+    // 旧 Voice Design 非対応の文言が消え、作成導線への案内に変わっていること
+    const warn = page.locator('#speech-voice-none-warning');
+    await expect(warn).toBeVisible();
+    await expect(warn).not.toContainText('Voice Design');
+    await expect(warn).toContainText('参照音声を作成');
+
+    // 共有（旧）フォルダの声には「（共有）」ラベルが付き、声質設計モデル未取得時は生成ボタンが無効化されること
+    await page.evaluate(() => {
+      window.__MOCK_SPEECH_CPP_ENV__ = {
+        binary_installed: true,
+        binary_path: 'C:\\mock\\speech.exe',
+        binary_version: 'speech.cpp 0.17.0',
+        pinned_version: '0.17.0',
+        vulkan_available: true,
+        devices: [],
+        recommended_device: 'Vulkan1',
+        fetched_models: ['irodori-tts-v5-mf:q8_0'],
+        voice_design_model: 'irodori-tts-v5:q8_0',
+        voice_design_model_fetched: false,
+        voices: ['lucky', 'mine'],
+        voice_entries: [
+          { name: 'lucky', scope: 'shared' },
+          { name: 'mine', scope: 'profile' },
+        ],
+        voices_dir: 'C:\\mock\\muse\\voices',
+        legacy_voices: [],
+        host_running: false,
+        host_status: null,
+        protocol_mismatch_error: null,
+        vulkan_warning: null,
+        vram_warning: null,
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    const optionTexts = await page.locator('#select-speech-voice-preset option').allTextContents();
+    expect(optionTexts).toContain('lucky（共有）');
+    expect(optionTexts).toContain('mine');
+
+    // ドロワーを開くとモデル取得ボタンが表示され、未取得のままでは生成ボタンが無効であること
+    await page.locator('#voice-creator-details > summary').click();
+    await expect(page.locator('#voice-design-model-summary')).toContainText('1.66 GB');
+    await expect(page.locator('#btn-setup-voice-design-model')).toBeVisible();
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeHidden();
+    await expect(page.locator('#btn-voice-creator-generate')).toBeDisabled();
+    await expect(page.locator('#btn-voice-creator-save')).toBeDisabled();
+
+    // ガイドに声質と話し方の分離・ニュアンス候補・一時待機・このマスコット専用が明記されていること
+    const guide = page.locator('#voice-creator-guide');
+    await expect(guide).toBeVisible();
+    await expect(guide).toContainText('作りたい声（声質）');
+    await expect(guide).toContainText('落ち着いた丁寧文');
+    await expect(guide).toContainText('普段の読み上げに近い口調');
+    await expect(guide).toContainText('2〜3 文・約 10 秒');
+    await expect(guide).toContainText('このマスコット専用');
+    await expect(guide).toContainText('通常読み上げが一時待機');
+
+    // オンデマンド取得ボタンで声質設計モデルを取得すると生成ボタンと削除ボタンが有効になること
+    await page.locator('#btn-setup-voice-design-model').click();
+    await expect(page.locator('#voice-design-model-summary')).toContainText('取得済み');
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeVisible();
+    await expect(page.locator('#voice-design-remove-note')).toContainText('そのまま残ります');
+    await expect(page.locator('#btn-voice-creator-generate')).toBeEnabled();
+
+    // 声質チップと話し方チップが別々の入力欄に入ること
+    await page.locator('#voice-creator-voice-chips button').first().click();
+    await page.locator('#voice-creator-style-chips button').first().click();
+    const voiceCaption = '落ち着いた低い男性の声。大人の男性らしい重厚で澄んだ響き。';
+    const styleInstructions = 'アナウンサーのように明瞭で丁寧な話し方。';
+    await expect(page.locator('#input-voice-creator-voice-caption')).toHaveValue(voiceCaption);
+    await expect(page.locator('#input-voice-creator-instructions')).toHaveValue(styleInstructions);
+    await expect(page.locator('#input-voice-creator-material')).toHaveValue(/秘書のアシスタント/);
+
+    // 既定は 1 テイク（1 行表示）、3 テイク選択でボタンと行数が連動すること
+    await expect(page.locator('#btn-voice-creator-generate')).toContainText('1 テイク生成');
+    await expect(page.locator('#voice-creator-takes .voice-creator-take:visible')).toHaveCount(1);
+    await page.locator('#select-voice-creator-take-count').selectOption('3');
+    await expect(page.locator('#btn-voice-creator-generate')).toContainText('3 テイク生成');
+    await expect(page.locator('#voice-creator-takes .voice-creator-take:visible')).toHaveCount(3);
+
+    // 3 テイク生成: voiceCaption / instructions が分離して渡り、完了後に finish_reference_voice_session で MF へ復帰すること
+    await page.evaluate(() => {
+      window.__TAURI_INVOKED__.length = 0;
+    });
+    await page.locator('#btn-voice-creator-generate').click();
+    await expect(page.locator('#voice-creator-takes input[type="radio"]:not([disabled])')).toHaveCount(3, { timeout: 10000 });
+    await expect(page.locator('#voice-creator-status')).toContainText('生成完了');
+    const takeCalls = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'generate_reference_voice_take').map((c) => c.args)
+    );
+    expect(takeCalls.length).toBe(3);
+    expect(new Set(takeCalls.map((c) => c.seed)).size).toBe(3);
+    expect(takeCalls.every((c) => c.voiceCaption === voiceCaption)).toBe(true);
+    expect(takeCalls.every((c) => c.instructions === styleInstructions)).toBe(true);
+    expect(takeCalls.every((c) => /秘書のアシスタント/.test(c.materialText))).toBe(true);
+    const finishCalled = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.some((c) => c.cmd === 'finish_reference_voice_session')
+    );
+    expect(finishCalled).toBe(true);
+
+    // 各テイクに試聴プレーヤーが表示され、最初のテイクが選択済みになること
+    await expect(page.locator('#voice-creator-takes audio').first()).toBeVisible();
+    await expect(page.locator('#voice-creator-takes input[type="radio"]').first()).toBeChecked();
+    await expect(page.locator('#btn-voice-creator-save')).toBeEnabled();
+
+    // 不正な名前では保存されないこと
+    await page.locator('#voice-creator-takes input[type="radio"]').nth(1).check();
+    await page.locator('#input-voice-creator-name').fill('bad name');
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#voice-creator-status')).toContainText('半角英数字');
+    expect(await page.evaluate(() => window.__TAURI_INVOKED__.some((c) => c.cmd === 'save_created_reference_voice'))).toBe(false);
+
+    // 保存して適用: 参照音声名が設定され、Style 欄には instructions のみが反映されること（voice_caption は混ぜない）
+    await page.locator('#input-voice-creator-name').fill('male_announcer');
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#voice-creator-status')).toContainText('male_announcer');
+    const saveCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_created_reference_voice')
+    );
+    expect(saveCall.args.name).toBe('male_announcer');
+    expect(saveCall.args.overwrite).toBe(false);
+    expect(saveCall.args.wavDataUrl.startsWith('data:audio/wav;base64,')).toBe(true);
+    await expect(page.locator('#input-tts-voice')).toHaveValue('male_announcer');
+    await expect(page.locator('#select-speech-voice-preset')).toHaveValue('male_announcer');
+    await expect(page.locator('#input-tts-caption')).toHaveValue(styleInstructions);
+
+    // 同名が存在する場合は上書き確認が出て、承諾時のみ overwrite=true で保存されること
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_EXISTS__ = true;
+      window.__TAURI_INVOKED__.length = 0;
+    });
+    page.once('dialog', (d) => d.dismiss());
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#btn-voice-creator-save')).toBeEnabled();
+    expect(await page.evaluate(() => window.__TAURI_INVOKED__.some((c) => c.cmd === 'save_created_reference_voice'))).toBe(false);
+    page.once('dialog', (d) => d.accept());
+    await page.locator('#btn-voice-creator-save').click();
+    await expect.poll(() =>
+      page.evaluate(() => window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_created_reference_voice')?.args?.overwrite)
+    ).toBe(true);
+
+    // instructions 反映チェックを外して保存すると caption は変更されないこと
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_EXISTS__ = false;
+    });
+    await page.locator('#tts-advanced-details > summary').click();
+    await page.locator('#input-tts-caption').fill('元の指示');
+    await page.locator('#check-voice-creator-apply-instructions').uncheck();
+    await page.locator('#input-voice-creator-name').fill('second_voice');
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#input-tts-voice')).toHaveValue('second_voice');
+    await expect(page.locator('#select-speech-voice-preset')).toHaveValue('second_voice');
+    await expect(page.locator('#input-tts-caption')).toHaveValue('元の指示');
+
+    // 生成中のキャンセルで中断でき、削除ボタンは生成中無効化され、キャンセル後に MF 復帰＆削除ボタン復帰すること
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_HOLD__ = true;
+      window.__TAURI_INVOKED__.length = 0;
+    });
+    await page.locator('#btn-voice-creator-generate').click();
+    await expect(page.locator('#btn-voice-creator-cancel')).toBeVisible();
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeDisabled();
+    await page.locator('#btn-voice-creator-cancel').click();
+    await expect(page.locator('#btn-voice-creator-generate')).toBeEnabled();
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeEnabled();
+    await expect(page.locator('#voice-creator-status')).toContainText('キャンセル');
+    const cancelCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'cancel_reference_voice_take')
+    );
+    expect(cancelCall.args.requestId).toMatch(/^voice-creator-/);
+
+    // 声質設計モデルの削除ボタンを押して確認承諾するとモデルが削除され生成ボタンが無効化されること
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_HOLD__ = false;
+    });
+    page.once('dialog', (d) => d.accept());
+    await page.locator('#btn-remove-voice-design-model').click();
+    await expect(page.locator('#btn-setup-voice-design-model')).toBeVisible();
+    await expect(page.locator('#btn-voice-creator-generate')).toBeDisabled();
   });
 });

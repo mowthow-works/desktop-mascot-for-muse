@@ -300,7 +300,7 @@
               </div>
 
               <div class="speech-cpp-alert is-warn" id="speech-voice-none-warning" style="display: none; margin-top: 8px;">
-                ⚠️ 参照音声が未設定（または <code>none</code>）です。Irodori-TTS v5 はテキストでの声質設計（Voice Design）に非対応のため、参照音声なしでは発話ごとに声色が変わります。安定した声を使うには下のボタンから参照 WAV（5〜15秒）を取り込んでください。
+                ⚠️ 参照音声が未設定（または <code>none</code>）です。参照音声なしでは発話ごとに声色が変わります。安定した声を使うには、下の「🎙️ 参照音声を作成」で声を作るか、参照 WAV（5〜15秒）を取り込んでください。
               </div>
 
               <div class="speech-cpp-actions" style="margin-top: 8px;">
@@ -309,7 +309,123 @@
                 <input type="file" id="input-speech-voice-file" accept=".wav,audio/wav" style="display: none;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-open-speech-voices-dir">📂 音声フォルダを開く</button>
               </div>
-              <p class="form-hint" id="speech-voices-dir-hint" style="margin-top: 6px;">取り込んだ WAV は自動的に高速ロード形式（.voice.gguf）へ変換されます。VOICEVOX を使いたい場合は「外部ブリッジ互換（LocalTTSBridge）」をご利用ください。</p>
+              <p class="form-hint" id="speech-voices-dir-hint" style="margin-top: 6px;">取り込んだ WAV は自動的に高速ロード形式（.voice.gguf）へ変換されます。参照音声はこのマスコット専用のフォルダに保存され、旧共有フォルダの声は「（共有）」付きで引き続き使えます。VOICEVOX を使いたい場合は「外部ブリッジ互換（LocalTTSBridge）」をご利用ください。</p>
+
+              <!-- 参照音声の作成（声質設計モデル irodori-tts-v5 による Voice Design → 試聴 → 保存して適用） (Issue #122) -->
+              <details class="voice-creator" id="voice-creator-details">
+                <summary class="voice-creator-summary">🎙️ 参照音声を作成（声の説明から新しい声を作る）</summary>
+                <div class="voice-creator-body">
+                  <!-- 声質設計モデル（irodori-tts-v5:q8_0 / 1.66 GB）オンデマンド取得・削除 -->
+                  <div class="voice-design-model-box" id="voice-design-model-box">
+                    <div class="speech-cpp-meta" id="voice-design-model-summary">声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）の状態を確認中…</div>
+                    <div class="speech-cpp-actions" style="margin-top: 6px;">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-setup-voice-design-model" style="display: none;">📦 声質設計モデルを取得（1.66 GB）</button>
+                      <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-voice-design-setup" style="display: none;">✕ キャンセル</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-remove-voice-design-model" style="display: none;">🗑️ 声質設計モデルを削除（1.66 GB 解放）</button>
+                    </div>
+                    <p class="form-hint" id="voice-design-remove-note" style="display: none; margin-top: 4px;">※モデルを削除しても、作成・保存済みの参照音声（.voice.gguf）はそのまま残ります。</p>
+                    <div class="speech-setup-progress-wrap" id="voice-design-progress-wrap" style="display: none;">
+                      <div class="speech-setup-progress-track">
+                        <div class="speech-setup-progress-bar" id="voice-design-progress-bar" style="width: 0%;"></div>
+                      </div>
+                      <div class="speech-setup-progress-text" id="voice-design-progress-text">準備中...</div>
+                    </div>
+                  </div>
+
+                  <div class="voice-creator-guide" id="voice-creator-guide">
+                    <b>作り方のコツ</b>
+                    <ul>
+                      <li><b>作りたい声（声質）</b>で性別・年齢感・響きを決め、<b>話し方の指示</b>で口調や雰囲気を調整します。</li>
+                      <li>女性声は<b>落ち着いた丁寧文（既定の秘書文など）</b>と<b>「可愛らしい女の子の声」「柔らかく清楚な女性の声」</b>または英語表現（例：<code>young female voice</code>）の組み合わせが安定しやすいです（日本語の「明るく元気な」＋元気な口語文は少年声に寄ることがあります）。</li>
+                      <li>素材文は <b>2〜3 文・約 10 秒</b>が目安です。声質だけでなく話し方の癖も参照音声に焼き付くため、<b>普段の読み上げに近い口調の文</b>がおすすめです。保存した声は<b>このマスコット専用</b>です（Muse / Gemini で別々の声を持てます）。</li>
+                      <li>まずは既定の <b>1 テイク（約 15 秒）</b>で試し、声の方向性を変えたいときは説明文を少し変えて再生成すると効率的です（じっくり比較したい場合は 2〜3 テイクも選べます）。</li>
+                      <li>※ 生成中は声質設計モデルへ一時切替するため、<b>マスコットの通常読み上げが一時待機（無音）</b>します。終了・画面を閉じると自動で高速モデルへ戻ります。</li>
+                    </ul>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-voice-creator-voice-caption">
+                      作りたい声（声質 / voice_caption）
+                      <span class="unit">必須・200 文字まで</span>
+                    </label>
+                    <textarea id="input-voice-creator-voice-caption" rows="2" maxlength="200" placeholder="例：落ち着いた低い男性の声。大人の男性らしい重厚で澄んだ響き。"></textarea>
+                    <div class="voice-creator-chips" id="voice-creator-voice-chips">
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="落ち着いた低い男性の声。大人の男性らしい重厚で澄んだ響き。">低い男性</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="可愛らしい女の子の声。高めで澄んだ若い女性の声質。">可愛らしい若い女性</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="優しく穏やかな大人の女性の声。温かみのある落ち着いた響き。">穏やかな大人の女性</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="少年のように元気で少し高めな、好奇心いっぱいの声質。">元気な少年</button>
+                    </div>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-voice-creator-instructions">
+                      話し方の指示（スタイル / instructions）
+                      <span class="unit">任意・200 文字まで</span>
+                    </label>
+                    <textarea id="input-voice-creator-instructions" rows="2" maxlength="200" placeholder="例：アナウンサーのように明瞭で丁寧な話し方。"></textarea>
+                    <div class="voice-creator-chips" id="voice-creator-style-chips">
+                      <button type="button" class="btn btn-secondary btn-sm" data-style-example="アナウンサーのように明瞭で丁寧な話し方。">明瞭で丁寧</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-style-example="はきはきと親しみやすい話し方。">はきはき親しみやすく</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-style-example="ゆっくりと穏やかで優しい話し方。">ゆっくり穏やかに</button>
+                    </div>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-voice-creator-material">
+                      生成用の素材文
+                      <span class="unit">2〜3 文・約 10 秒</span>
+                    </label>
+                    <textarea id="input-voice-creator-material" rows="3" maxlength="300">こんにちは、私は秘書のアシスタントです。今日は12月6日、日曜日ですね。明日の予定は午前10時から会議が1件入っています。</textarea>
+                  </div>
+
+                  <div class="speech-cpp-actions voice-creator-gen-row">
+                    <select id="select-voice-creator-take-count" class="voice-creator-take-select" aria-label="生成テイク数">
+                      <option value="1" selected>1 テイク（約 15 秒・おすすめ）</option>
+                      <option value="2">2 テイク（約 30 秒・比較用）</option>
+                      <option value="3">3 テイク（約 45 秒・じっくり比較）</option>
+                    </select>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-voice-creator-generate">🎲 1 テイク生成</button>
+                    <button type="button" class="btn btn-danger btn-sm" id="btn-voice-creator-cancel" style="display: none;">✕ キャンセル</button>
+                  </div>
+                  <div class="voice-creator-status" id="voice-creator-status">作りたい声（声質）を入力して生成ボタンを押してください。</div>
+
+                  <div class="voice-creator-takes" id="voice-creator-takes">
+                    <div class="voice-creator-take" data-take-index="0">
+                      <label class="voice-creator-take-label"><input type="radio" name="voice-creator-take" value="0" disabled> テイク 1</label>
+                      <span class="voice-creator-take-info">未生成</span>
+                      <audio controls preload="none" style="display: none;"></audio>
+                    </div>
+                    <div class="voice-creator-take" data-take-index="1" style="display: none;">
+                      <label class="voice-creator-take-label"><input type="radio" name="voice-creator-take" value="1" disabled> テイク 2</label>
+                      <span class="voice-creator-take-info">未生成</span>
+                      <audio controls preload="none" style="display: none;"></audio>
+                    </div>
+                    <div class="voice-creator-take" data-take-index="2" style="display: none;">
+                      <label class="voice-creator-take-label"><input type="radio" name="voice-creator-take" value="2" disabled> テイク 3</label>
+                      <span class="voice-creator-take-info">未生成</span>
+                      <audio controls preload="none" style="display: none;"></audio>
+                    </div>
+                  </div>
+
+                  <div class="voice-creator-save">
+                    <div class="form-group">
+                      <label for="input-voice-creator-name">
+                        保存名
+                        <span class="unit">半角英数字・_・-</span>
+                      </label>
+                      <input type="text" id="input-voice-creator-name" maxlength="40" placeholder="例：male_announcer">
+                    </div>
+                    <label class="voice-creator-check">
+                      <input type="checkbox" id="check-voice-creator-apply-instructions" checked>
+                      話し方の指示（スタイル）を普段の「話し方の指示」にも設定する
+                    </label>
+                    <div class="speech-cpp-actions">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-voice-creator-save" disabled>💾 保存してこのマスコットに適用</button>
+                    </div>
+                    <p class="form-hint" id="voice-creator-save-hint">保存すると参照音声に設定されます。「🗣️ テスト再生」で確認し、画面下の「保存して適用」で確定してください。</p>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
 
