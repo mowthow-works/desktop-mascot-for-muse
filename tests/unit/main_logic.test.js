@@ -4438,4 +4438,184 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       delete window.MascotEmotionTags;
     }
   });
+
+  it('Issue #129 回帰: baseImg 描画不可時に目・口パーツだけを浮かさず、happy ベース切替直後も eye_close を重ねず、保存直後の pack 再読込完了を待つこと', async () => {
+    window.eval(emotionTagsJs);
+    const OrigImage = window.Image;
+    let mockCloseBroken = true;
+    let packCallCount = 0;
+    let resolveDelayedPack = null;
+
+    class MockLipsyncImage {
+      constructor() {
+        this.complete = false;
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+        this.width = 0;
+        this.height = 0;
+        this._src = '';
+      }
+      set src(val) {
+        this._src = val;
+        const isBroken = mockCloseBroken && String(val).includes('BROKEN_CLOSE');
+        Promise.resolve().then(() => {
+          this.complete = true;
+          this.naturalWidth = isBroken ? 0 : 512;
+          this.naturalHeight = isBroken ? 0 : 512;
+          this.width = this.naturalWidth;
+          this.height = this.naturalHeight;
+          if (typeof this.onload === 'function') this.onload();
+        });
+      }
+      get src() {
+        return this._src;
+      }
+      decode() {
+        return this.naturalWidth > 0 ? Promise.resolve() : Promise.reject(new Error('broken'));
+      }
+    }
+
+    const drawnSrcs = [];
+    const scaleCalls = [];
+    const origProtoGetContext = window.HTMLCanvasElement.prototype.getContext;
+    const fakeCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn((sx, sy) => scaleCalls.push([sx, sy])),
+      drawImage: vi.fn((img) => {
+        if (img && img.src) drawnSrcs.push(img.src);
+      }),
+      createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      fillRect: vi.fn(),
+      beginPath: vi.fn(),
+      ellipse: vi.fn(),
+      arc: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      bezierCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+    };
+    window.HTMLCanvasElement.prototype.getContext = () => fakeCtx;
+    window.Image = MockLipsyncImage;
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Issue129回帰',
+        initialMessages: [{ role: 'assistant', text: '初期' }],
+      });
+      const origImpl = invokeMock.getMockImplementation();
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_lipsync_pack') {
+          packCallCount += 1;
+          if (packCallCount === 1) {
+            // 1回目: close.png が壊れて描画不可、eye_close.png は正常
+            return {
+              ready_mode: 'parts',
+              close: 'data:image/png;base64,BROKEN_CLOSE',
+              eye_close: 'data:image/png;base64,VALID_EYE_CLOSE',
+              mouth_open: 'data:image/png;base64,VALID_MOUTH_OPEN',
+              emotion_parts: {},
+            };
+          }
+          // 2回目: settings-updated 経由の遅延リロード（close + emotion_happy_base ともに正常）
+          return new Promise((resolve) => {
+            resolveDelayedPack = () =>
+              resolve({
+                ready_mode: 'parts',
+                close: 'data:image/png;base64,VALID_CLOSE',
+                eye_close: 'data:image/png;base64,VALID_EYE_CLOSE',
+                eye_half: 'data:image/png;base64,VALID_EYE_HALF',
+                mouth_open: 'data:image/png;base64,VALID_MOUTH_OPEN',
+                emotion_parts: {
+                  emotion_happy_base: 'data:image/png;base64,VALID_HAPPY_BASE',
+                },
+              });
+          });
+        }
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      // 1. close.png が描画不可のとき、eye_close / mouth_open だけを透過キャンバスへ浮かせて描画しないこと
+      drawnSrcs.length = 0;
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 500, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(120);
+      expect(drawnSrcs.some((s) => s.includes('VALID_EYE_CLOSE'))).toBe(false);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+
+      // 一度 neutral へ戻してクールダウン経過後に 2 回目の遷移を検証する
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'neutral', duration_ms: 500, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(1300);
+
+      // 2. 保存直後の settings-updated (loadLipsyncPack 実行中) に preview を呼ぶと、新 pack 完了後に emotion_happy_base で描画されること
+      mockCloseBroken = false;
+      drawnSrcs.length = 0;
+      scaleCalls.length = 0;
+      eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(typeof resolveDelayedPack).toBe('function');
+
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 1400, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      // まだ pack ロード中なので emotion_happy_base は未描画
+      expect(drawnSrcs.some((s) => s.includes('VALID_HAPPY_BASE'))).toBe(false);
+
+      // pack ロード完了 → 自動でプレビュー開始し、emotion_happy_base が描かれ、切替直後 (45〜90ms) も eye_close が重ならないこと
+      resolveDelayedPack();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(drawnSrcs.some((s) => s.includes('VALID_HAPPY_BASE'))).toBe(true);
+
+      // emotion_happy_base 描画フレームに eye_close / eye_half が混入していないこと
+      const firstHappyIdx = drawnSrcs.findIndex((s) => s.includes('VALID_HAPPY_BASE'));
+      expect(firstHappyIdx).toBeGreaterThanOrEqual(0);
+      const afterHappy = drawnSrcs.slice(firstHappyIdx);
+      expect(afterHappy.some((s) => s.includes('VALID_EYE_CLOSE') || s.includes('VALID_EYE_HALF'))).toBe(false);
+
+      // zoom 補間が effIntensity に応じて 1.00〜1.05 の間で滑らかに変化していること（開始直後から 1.05 固定スナップでないこと）
+      expect(scaleCalls.length).toBeGreaterThan(0);
+      expect(scaleCalls[0][0]).toBeLessThan(1.045);
+      expect(Math.max(...scaleCalls.map(([sx]) => sx))).toBeGreaterThanOrEqual(1.045);
+
+      // lipsync_demo=false（基本設定プレビュー）では mouth_open が描かれないこと
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+
+      // 3. lipsync_demo=true（STEP 2 実機確認）では冒頭 450ms は閉じ口、その後 mouth_open が描かれ、末尾 650ms は再び閉じ口へ戻ること
+      await vi.advanceTimersByTimeAsync(2200);
+      drawnSrcs.length = 0;
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 2600, marks_enabled: true, intensity: 100, lipsync_demo: true },
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(drawnSrcs.some((s) => s.includes('VALID_HAPPY_BASE'))).toBe(true);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(900);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1100);
+      drawnSrcs.length = 0;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+    } finally {
+      window.HTMLCanvasElement.prototype.getContext = origProtoGetContext;
+      window.Image = OrigImage;
+      delete window.MascotEmotionTags;
+    }
+  });
 });

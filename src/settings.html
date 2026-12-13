@@ -1137,13 +1137,13 @@
           </div>
         </div>
 
-        <!-- STEP 2: 目・口パーツの作成＆切り出し (Issue #81, #82) -->
+        <!-- STEP 2: 目・口パーツ＆感情パーツの作成＆切り出し (Issue #81, #82, #129) -->
         <div class="card" id="lipsync-part-cutout-card">
           <div class="card-header">
-            <h3>✂️ STEP 2：目・口パーツの作成＆切り出し（高精度・ブレゼロ方式）</h3>
+            <h3>✂️ STEP 2：目・口パーツ ＆ 感情パーツの作成＆切り出し（高精度・ブレゼロ方式）</h3>
           </div>
           <p class="card-desc">
-            STEP 1 の <code>close.png</code> をベースに、Nanobanana 3（Gemini の画像生成等）対応の専用プロンプトで作成した画像から「目だけ」「口だけ」の透過パーツを切り出して保存します（PNG / JPEG / WebP をそのまま読み込み、透過 PNG として自動保存）。背景・髪・輪郭が完全一致し、TTS 読み上げ中に自然な口パクと 3 段階まばたきが同時に動きます。
+            STEP 1 の <code>close.png</code> をベースに、Nanobanana 3（Gemini の画像生成等）対応の専用プロンプトで作成した画像から、基本パーツ（目・口）や案 4 の<b>感情ベース絵（完成顔・輪郭ごと保存）</b>・<b>感情パーツ（眉・目・口閉じ口角）</b>を作成して保存します。
           </p>
 
           <div class="part-cutout-layout">
@@ -1154,23 +1154,50 @@
               </div>
               <div class="part-preview-toolbar">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-part-blink-preview" disabled>👁️ 点滅比較</button>
-                <label class="part-guide-toggle">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-part-overlay-check" style="display: none;" disabled>👁️ 目・口重ね確認</button>
+                <label class="part-guide-toggle" id="part-guide-toggle-wrap">
                   <input type="checkbox" id="toggle-part-guide" checked>
                   <span>楕円枠を表示</span>
                 </label>
               </div>
-              <p class="form-hint" style="margin: 0; font-size: 11px;">プレビュー上の楕円をドラッグして位置調整できます（目の場合はクリックで左右切替）。</p>
+              <p class="form-hint" id="part-preview-hint" style="margin: 0; font-size: 11px;">プレビュー上の楕円をドラッグして位置調整できます（目・眉の場合はクリックで左右切替）。</p>
             </div>
 
             <div class="part-cutout-controls-col">
               <div class="form-group">
                 <label for="lipsync-part-target">作成するパーツを選択</label>
                 <select id="lipsync-part-target">
-                  <option value="mouth_small.png">mouth_small.png（口：小さく開く「い」）</option>
-                  <option value="mouth_mid.png">mouth_mid.png（口：半開き「え・お」）</option>
-                  <option value="mouth_open.png" selected>mouth_open.png（口：大きく開く「あ」）</option>
-                  <option value="eye_half.png">eye_half.png（目：半開き）</option>
-                  <option value="eye_close.png">eye_close.png（目：閉じる）</option>
+                  <optgroup label="基本パーツ（リップシンク・まばたき）">
+                    <option value="mouth_small.png">mouth_small.png（口：小さく開く「い」）</option>
+                    <option value="mouth_mid.png">mouth_mid.png（口：半開き「え・お」）</option>
+                    <option value="mouth_open.png" selected>mouth_open.png（口：大きく開く「あ」）</option>
+                    <option value="eye_half.png">eye_half.png（目：半開き）</option>
+                    <option value="eye_close.png">eye_close.png（目：閉じる）</option>
+                  </optgroup>
+                  <optgroup label="感情ベース絵（完成顔・輪郭ごと保存／まず happy・sad がおすすめ）">
+                    <option value="emotion_happy_base.png">emotion_happy_base.png（嬉しい：笑顔閉じ目＋微笑み輪郭）</option>
+                    <option value="emotion_sad_base.png">emotion_sad_base.png（悲しい：困り眉＋伏し目輪郭）</option>
+                    <option value="emotion_surprised_base.png">emotion_surprised_base.png（驚き：見開き目＋眉上げ輪郭）</option>
+                    <option value="emotion_serious_base.png">emotion_serious_base.png（真剣：引き締め眉＋半目輪郭）</option>
+                    <option value="emotion_gentle_base.png">emotion_gentle_base.png（穏やか：優しい微笑み輪郭・任意）</option>
+                  </optgroup>
+                  <optgroup label="感情パーツ：独立眉（左右2楕円・瞬き中も維持）">
+                    <option value="emotion_happy_brow.png">emotion_happy_brow.png（嬉しい：笑顔の眉）</option>
+                    <option value="emotion_sad_brow.png">emotion_sad_brow.png（悲しい：困り眉）</option>
+                    <option value="emotion_surprised_brow.png">emotion_surprised_brow.png（驚き：上げ眉）</option>
+                    <option value="emotion_serious_brow.png">emotion_serious_brow.png（真剣：引き締めた眉）</option>
+                  </optgroup>
+                  <optgroup label="感情パーツ：感情目（左右2楕円）">
+                    <option value="emotion_happy_eye.png">emotion_happy_eye.png（嬉しい：笑顔の閉じ目）</option>
+                    <option value="emotion_sad_eye.png">emotion_sad_eye.png（悲しい：伏し目）</option>
+                    <option value="emotion_surprised_eye.png">emotion_surprised_eye.png（驚き：見開き目）</option>
+                    <option value="emotion_serious_eye.png">emotion_serious_eye.png（真剣：引き締めた半目）</option>
+                  </optgroup>
+                  <optgroup label="感情パーツ：口閉じ口角（1楕円・ベース絵なし時の口角基準）">
+                    <option value="emotion_happy_mouth_close.png">emotion_happy_mouth_close.png（嬉しい：微笑みの閉じ口）</option>
+                    <option value="emotion_sad_mouth_close.png">emotion_sad_mouth_close.png（悲しい：口角を下げた閉じ口）</option>
+                    <option value="emotion_serious_mouth_close.png">emotion_serious_mouth_close.png（真剣：引き締めた閉じ口）</option>
+                  </optgroup>
                 </select>
               </div>
 
@@ -1181,18 +1208,18 @@
               </div>
 
               <div class="part-ellipse-select-row" id="part-eye-selector-row" style="display: none;">
-                <span class="part-control-label">調整中の目：</span>
+                <span class="part-control-label" id="part-dual-selector-label">調整中の目：</span>
                 <label class="radio-inline-label">
                   <input type="radio" name="part-active-ellipse" value="0" checked>
-                  <span>向かって左の目</span>
+                  <span id="part-dual-left-label">向かって左の目</span>
                 </label>
                 <label class="radio-inline-label">
                   <input type="radio" name="part-active-ellipse" value="1">
-                  <span>向かって右の目</span>
+                  <span id="part-dual-right-label">向かって右の目</span>
                 </label>
               </div>
 
-              <div class="part-sliders-box">
+              <div class="part-sliders-box" id="part-ellipse-sliders-box">
                 <div class="part-slider-row">
                   <label for="lipsync-mask-rx">横幅</label>
                   <input type="range" id="lipsync-mask-rx" min="4" max="38" step="0.5" value="11">
@@ -1210,6 +1237,16 @@
                 </div>
               </div>
 
+              <div class="part-sliders-box" id="part-base-scale-box" style="display: none;">
+                <div class="part-slider-row">
+                  <label for="lipsync-base-scale">微拡大縮小</label>
+                  <input type="range" id="lipsync-base-scale" min="96" max="104" step="0.5" value="100">
+                  <span id="lipsync-base-scale-val" class="part-val-label">100.0%</span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-scale-reset" title="拡大率を100%へ戻す">100%</button>
+                </div>
+                <p class="form-hint" style="margin: 0; font-size: 11px;">「👁️ 目・口重ね確認」を ON にして、既存の目・口パーツと 1px もズレない位置へ合わせてから保存してください。</p>
+              </div>
+
               <div class="part-nudge-row">
                 <span class="part-control-label">1px位置補正：</span>
                 <div class="part-nudge-buttons">
@@ -1224,7 +1261,19 @@
 
               <div class="part-save-row">
                 <button type="button" class="btn btn-save" id="btn-save-lipsync-part" disabled>✂️ パーツを切り出して保存</button>
+                <button type="button" class="btn btn-save" id="btn-preview-target-emotion" style="display: none;" disabled>🎭 この感情を実機確認</button>
               </div>
+              <p class="form-hint" id="btn-preview-target-emotion-hint" style="display: none; margin-top: 4px;"></p>
+            </div>
+          </div>
+
+          <div class="emotion-parts-installed-box" id="emotion-parts-installed-box">
+            <div class="emotion-parts-installed-header">
+              <span class="emotion-parts-installed-title">🎭 配置済みの感情パーツ（<code>avatars/lipsync/emotion_*.png</code>）</span>
+              <span class="form-hint">※ 削除できるのは感情パーツのみです（基本の <code>close.png</code>・目・口は保護されます）。</span>
+            </div>
+            <div class="emotion-parts-chip-list" id="emotion-parts-chip-list">
+              <span class="form-hint">感情パーツは未配置です（まずは <code>emotion_happy_base.png</code> と <code>emotion_sad_base.png</code> の 2 感情から試すのがおすすめです）。</span>
             </div>
           </div>
         </div>

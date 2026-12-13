@@ -2541,6 +2541,11 @@ function renderLipsyncStatus(status) {
         `<span class="lipsync-badge ${item.ok ? 'is-present' : ''}">${item.ok ? '✓' : '・'} ${item.label}</span>`
     )
     .join('');
+
+  if (typeof renderInstalledEmotionPartChips === 'function') {
+    const emoFiles = Array.isArray(st.emotion_part_files) ? st.emotion_part_files : [];
+    renderInstalledEmotionPartChips(emoFiles);
+  }
 }
 
 async function refreshLipsyncStatus() {
@@ -2845,7 +2850,7 @@ if (btnOpenLipsyncDir) {
 }
 
 // ==========================================
-// 目・口パーツ楕円マスク切り出しツール (Issue #81)
+// 目・口パーツ＆感情パーツ（案4 Phase 1b）作成・切り出しツール (Issue #81, #129)
 // ==========================================
 const partTargetSelect = document.getElementById('lipsync-part-target');
 const btnCopyPartPrompt = document.getElementById('btn-copy-part-prompt');
@@ -2854,9 +2859,20 @@ const partFileInput = document.getElementById('lipsync-part-file-input');
 const partCanvas = document.getElementById('lipsync-part-canvas');
 const partCanvasEmpty = document.getElementById('lipsync-part-canvas-empty');
 const btnPartBlinkPreview = document.getElementById('btn-part-blink-preview');
+const btnPartOverlayCheck = document.getElementById('btn-part-overlay-check');
+const partGuideToggleWrap = document.getElementById('part-guide-toggle-wrap');
+const partPreviewHint = document.getElementById('part-preview-hint');
 const togglePartGuide = document.getElementById('toggle-part-guide');
 const partEyeSelectorRow = document.getElementById('part-eye-selector-row');
+const partDualSelectorLabel = document.getElementById('part-dual-selector-label');
+const partDualLeftLabel = document.getElementById('part-dual-left-label');
+const partDualRightLabel = document.getElementById('part-dual-right-label');
 const partActiveEllipseRadios = document.querySelectorAll('input[name="part-active-ellipse"]');
+const partEllipseSlidersBox = document.getElementById('part-ellipse-sliders-box');
+const partBaseScaleBox = document.getElementById('part-base-scale-box');
+const inputPartBaseScale = document.getElementById('lipsync-base-scale');
+const partBaseScaleVal = document.getElementById('lipsync-base-scale-val');
+const btnPartScaleReset = document.getElementById('btn-part-scale-reset');
 const inputPartMaskRx = document.getElementById('lipsync-mask-rx');
 const inputPartMaskRy = document.getElementById('lipsync-mask-ry');
 const inputPartMaskFeather = document.getElementById('lipsync-mask-feather');
@@ -2870,9 +2886,14 @@ const btnPartNudgeRight = document.getElementById('btn-part-nudge-right');
 const btnPartNudgeReset = document.getElementById('btn-part-nudge-reset');
 const partOffsetLabel = document.getElementById('lipsync-part-offset-label');
 const btnSaveLipsyncPart = document.getElementById('btn-save-lipsync-part');
+const btnPreviewTargetEmotion = document.getElementById('btn-preview-target-emotion');
+const btnPreviewTargetEmotionHint = document.getElementById('btn-preview-target-emotion-hint');
+const emotionPartsChipList = document.getElementById('emotion-parts-chip-list');
 
 const partCutoutState = {
   baseImg: null,
+  overlayMouthImg: null,
+  overlayEyeImg: null,
   sourceImg: null,
   sourceObjectUrl: null,
   target: 'mouth_open.png',
@@ -2881,30 +2902,231 @@ const partCutoutState = {
   featherPx: 6,
   offsetX: 0,
   offsetY: 0,
+  baseScalePct: 100,
   blinkTimer: null,
   blinkShowBaseOnly: false,
+  overlayCheckTimer: null,
+  overlayCheckPhase: 0,
   dragging: false,
+  sourceToken: 0,
+  savedEditSignature: null,
+  installedEmotionParts: [],
 };
 
+function getPartTargetMode(target) {
+  const t = String(target || '');
+  if (/^emotion_[a-z]+_base\.png$/.test(t)) return 'base';
+  if (/^emotion_[a-z]+_brow\.png$/.test(t)) return 'brow';
+  if (t === 'eye_half.png' || t === 'eye_close.png' || /^emotion_[a-z]+_eye\.png$/.test(t)) return 'eye';
+  return 'mouth';
+}
+
 function isEyePartTarget(target) {
-  return target === 'eye_half.png' || target === 'eye_close.png';
+  const m = getPartTargetMode(target);
+  return m === 'eye' || m === 'brow';
+}
+
+function extractEmotionCategoryFromFilename(target) {
+  const m = String(target || '').match(/^emotion_(happy|gentle|surprised|sad|serious)_/);
+  return m ? m[1] : null;
+}
+
+function shouldSuppressEyeOverlayForTarget(target) {
+  if (getPartTargetMode(target) !== 'base') return false;
+  const cat = extractEmotionCategoryFromFilename(target);
+  if (!cat) return false;
+  const prof =
+    typeof window !== 'undefined' &&
+    window.MascotEmotionTags &&
+    window.MascotEmotionTags.EMOTION_PROFILES &&
+    window.MascotEmotionTags.EMOTION_PROFILES[cat];
+  if (prof && typeof prof.eyeBlinkPolicy === 'string') {
+    return prof.eyeBlinkPolicy === 'suppress_blink';
+  }
+  return cat === 'happy';
+}
+
+function computePartEditSignature() {
+  const roundedEllipses = Array.isArray(partCutoutState.ellipses)
+    ? partCutoutState.ellipses.map((el) => [
+        Math.round((Number(el.cx) || 0) * 10000),
+        Math.round((Number(el.cy) || 0) * 10000),
+        Math.round((Number(el.rx) || 0) * 10000),
+        Math.round((Number(el.ry) || 0) * 10000),
+      ])
+    : [];
+  return JSON.stringify({
+    target: partCutoutState.target,
+    sourceToken: partCutoutState.sourceToken,
+    offsetX: partCutoutState.offsetX,
+    offsetY: partCutoutState.offsetY,
+    baseScalePct: Math.round((Number(partCutoutState.baseScalePct) || 100) * 10),
+    featherPx: partCutoutState.featherPx,
+    ellipses: roundedEllipses,
+  });
+}
+
+function canPreviewTargetEmotion() {
+  const target = partCutoutState.target;
+  const emoCat = extractEmotionCategoryFromFilename(target);
+  if (!emoCat) return false;
+  const isInstalled = Array.isArray(partCutoutState.installedEmotionParts)
+    && partCutoutState.installedEmotionParts.includes(target);
+  if (!isInstalled) return false;
+  if (partCutoutState.sourceImg) {
+    return partCutoutState.savedEditSignature === computePartEditSignature();
+  }
+  return true;
+}
+
+function formatEmotionPartLabel(fileName) {
+  const catNames = {
+    happy: '嬉しい',
+    gentle: '穏やか',
+    surprised: '驚き',
+    sad: '悲しい',
+    serious: '真剣',
+  };
+  const partNames = {
+    base: 'ベース絵',
+    brow: '眉',
+    eye: '目',
+    mouth_close: '閉じ口',
+    mouth: '発話口',
+    blush: '頬赤み',
+  };
+  const m = String(fileName || '').match(/^emotion_(happy|gentle|surprised|sad|serious)_(base|brow|eye|mouth_close|mouth|blush)\.png$/);
+  if (m) {
+    return `${catNames[m[1]] || m[1]}・${partNames[m[2]] || m[2]}`;
+  }
+  if (fileName === 'emotion_blush.png') return '共通・頬赤み';
+  return fileName;
+}
+
+function renderInstalledEmotionPartChips(files) {
+  const list = Array.isArray(files) ? files.filter((f) => typeof f === 'string' && f.startsWith('emotion_')) : [];
+  partCutoutState.installedEmotionParts = list;
+  if (!emotionPartsChipList) return;
+  if (list.length === 0) {
+    emotionPartsChipList.innerHTML =
+      '<span class="form-hint">感情パーツは未配置です（まずは <code>emotion_happy_base.png</code> と <code>emotion_sad_base.png</code> の 2 感情から試すのがおすすめです）。</span>';
+    syncPartControlsFromState();
+    return;
+  }
+  emotionPartsChipList.innerHTML = list
+    .map((fname) => {
+      const cat = extractEmotionCategoryFromFilename(fname);
+      const label = formatEmotionPartLabel(fname);
+      const previewBtn = cat
+        ? `<button type="button" class="emotion-part-chip-btn" data-chip-preview="${cat}" title="${label}をマスコットで実機確認">🎭</button>`
+        : '';
+      return `<span class="emotion-part-chip" data-emotion-file="${fname}"><span>${label} (<code>${fname}</code>)</span>${previewBtn}<button type="button" class="emotion-part-chip-btn is-delete" data-chip-delete="${fname}" title="${fname}を削除">🗑️</button></span>`;
+    })
+    .join('');
+
+  emotionPartsChipList.querySelectorAll('[data-chip-preview]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const cat = btn.getAttribute('data-chip-preview');
+      if (!cat) return;
+      const intensity = Math.max(0, Math.min(100, parseInt(inputTtsEmotionIntensity?.value ?? '100', 10)));
+      const marksEnabled = toggleTtsEmotionMarks ? toggleTtsEmotionMarks.checked : true;
+      try {
+        await invoke('preview_emotion_expression', {
+          category: cat,
+          durationMs: 2600,
+          marksEnabled,
+          intensity,
+          lipsyncDemo: true,
+        });
+      } catch (err) {
+        console.warn('[Settings] chip preview_emotion_expression failed:', err);
+      }
+    });
+  });
+
+  emotionPartsChipList.querySelectorAll('[data-chip-delete]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const fname = btn.getAttribute('data-chip-delete');
+      if (!fname) return;
+      if (!window.confirm(`感情パーツ「${fname}」を削除してよろしいですか？（削除すると通常顔へ自動で戻ります）`)) {
+        return;
+      }
+      try {
+        const status = await invoke('delete_emotion_lipsync_image', { fileName: fname });
+        if (fname === partCutoutState.target) {
+          partCutoutState.savedEditSignature = null;
+        }
+        renderLipsyncStatus(status);
+        await loadPartCutoutBaseImage();
+        showStatus(`感情パーツ「${fname}」を削除しました。`, 'success', 4000);
+      } catch (err) {
+        console.error('delete_emotion_lipsync_image failed:', err);
+        showStatus(`削除に失敗しました: ${err}`, 'error', 5000);
+      }
+    });
+  });
+  syncPartControlsFromState();
 }
 
 function getPartPromptText(target) {
+  const t = String(target || '');
+  const mode = /^emotion_[a-z]+_base\.png$/.test(t)
+    ? 'base'
+    : /^emotion_[a-z]+_brow\.png$/.test(t)
+      ? 'brow'
+      : t === 'eye_half.png' || t === 'eye_close.png' || /^emotion_[a-z]+_eye\.png$/.test(t)
+        ? 'eye'
+        : 'mouth';
+
+  if (mode === 'base') {
+    const baseDescMap = {
+      'emotion_happy_base.png':
+        '表情を「嬉しい笑顔」に変えてください。両目は優しく弧を描く笑顔の閉じ目にし、口は必ず閉じたまま口角を自然に上げた微笑み口にしてください。笑顔に合わせて頬にほんのりふっくら感が出る程度の微妙な輪郭変化を加えてください。',
+      'emotion_sad_base.png':
+        '表情を「悲しい・困った表情」に変えてください。両眉は眉頭を少し上げて眉尻を下げた優しい困り眉、両目はやや伏し目（開いた目）にし、口は必ず閉じたまま口角をわずかに下げてください。表情に合わせて頬や顎の力をわずかに抜いた微妙な輪郭変化を加えてください。',
+      'emotion_surprised_base.png':
+        '表情を「驚いた表情」に変えてください。両目は大きく見開き、両眉は高く上げてください。口は必ず閉じたまま（開いた丸口や歯が見える口には絶対にしない）にして、驚きに合わせて頬・顎がわずかに引き締まる微妙な輪郭変化を加えてください。',
+      'emotion_serious_base.png':
+        '表情を「真剣で引き締まった表情」に変えてください。両眉は眉間をわずかに寄せてきりっと引き締め、両目はやや鋭い半目（開いた目）にし、口は必ず閉じたまままっすぐ引き締めてください。顎をわずかに引き締める微妙な輪郭変化を加えてください。',
+      'emotion_gentle_base.png':
+        '表情を「優しく穏やかな表情」に変えてください。両眉は柔らかく下げ、両目は温かみのある穏やかな開いた目にし、口は必ず閉じたまま優しく微笑ませてください。頬のラインにほんのり柔らかな丸みが出る微妙な輪郭変化を加えてください。',
+    };
+    const body = baseDescMap[target] || baseDescMap['emotion_happy_base.png'];
+    const anchorNote =
+      'あとから既存の目パーツ・口パーツ（まばたき・口パク）をこの画像の上に重ねるため、両目の中心座標・鼻先・口の中心位置（アンカー3点）はピクセル単位で元の画像と完全に一致させてください。口は無音時の基準になるため、歯や口の中が見えない「閉じた口」を厳守してください。';
+    const keepNote =
+      '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。頭の傾き・髪の外形・前髪・眼鏡などの小物・服装・背景・肌色・ライティング・画風タッチはすべて元の画像のまま維持し、表情に伴う目・眉・閉じた口角および頬〜顎の局所的な輪郭変化のみを加えてください。';
+    const baseOutputNote = '文字・枠線・エフェクト・記号・比較画像・グリッドは追加せず、編集後の画像を1枚だけ出力してください。';
+    return `添付したキャラクター画像を編集して、${body}\n${anchorNote}\n${keepNote}\n${baseOutputNote}`;
+  }
+
   const editDescMap = {
     'mouth_small.png': '口だけを「小さく開けた形（い）」に変えてください。口の中心位置と横幅は元のまま、唇の間をわずかに開ける程度（歯や口の中がほとんど見えないごく小さな縦の開き）にし、口角や元の表情を保ってください。あごのラインは動かさないでください。',
     'mouth_mid.png': '口だけを「中くらいに開けた形（え・お）」に変えてください。口の中心位置と横幅は元のまま、自然な会話中の中程度の縦の開き（小さな開きと大きな開きの中間で、上の歯が少し見える程度の楕円形）にしてください。あごのラインは下げないでください。',
     'mouth_open.png': '口だけを「大きく開けた形（あ）」に変えてください。口の中心位置と横幅は元のまま、はっきり発声している大きめの縦の開き（中くらいに開けた形より明らかに大きく、口の中が自然に見える形）にしてください。あごのラインや頬の輪郭は下げず、元の口位置を中心に開いてください。',
     'eye_half.png': '両目だけを「自然な半開き（まばたきの途中）」に変えてください。元の表情を保ったまま、上まぶただけを約半分下げてください。ジト目や不機嫌・眠そうな表情にせず、黒目の位置・視線・下まぶた・眉の位置と角度は変えないでください。',
     'eye_close.png': '両目だけを「自然なまばたきの閉じ目」に変えてください。上まぶたが自然な弧を描いて優しく閉じた形にし、「＞＜」のように強くつむる目や大笑いする目にはしないでください。眉の位置と角度・頬のラインは変えないでください。',
+    'emotion_happy_brow.png': '両眉だけを「嬉しそうに柔らかく弧を描いた笑顔の眉」に変えてください。目・口・輪郭は一切変えないでください。',
+    'emotion_sad_brow.png': '両眉だけを「眉頭を上げ、眉尻を下げた優しい困り眉（ハの字）」に変えてください。目・口・輪郭は一切変えないでください。',
+    'emotion_surprised_brow.png': '両眉だけを「驚いて高く上がった眉」に変えてください。目・口・輪郭は一切変えないでください。',
+    'emotion_serious_brow.png': '両眉だけを「眉間をわずかに寄せ、きりっと引き締めた真剣な眉」に変えてください。目・口・輪郭は一切変えないでください。',
+    'emotion_happy_eye.png': '両目だけを「嬉しそうに優しく弧を描く笑顔の閉じ目」に変えてください。眉の位置と角度・口・頬のラインは変えないでください。',
+    'emotion_sad_eye.png': '両目だけを「少し伏し目がちで寂しげな目（開いた目）」に変えてください。眉の位置と角度・口・頬のラインは変えないでください。',
+    'emotion_surprised_eye.png': '両目だけを「驚いて大きく見開いた目」に変えてください。眉の位置と角度・口・頬のラインは変えないでください。',
+    'emotion_serious_eye.png': '両目だけを「きりっと集中したやや鋭い半目」に変えてください。眉の位置と角度・口・頬のラインは変えないでください。',
+    'emotion_happy_mouth_close.png': '口だけを「閉じたまま口角を自然に上げた微笑みの口」に変えてください。歯や口の中が見えない閉じた口にし、口の中心位置とあごのラインは動かさないでください。',
+    'emotion_sad_mouth_close.png': '口だけを「閉じたまま口角をわずかに下げた寂しげな口」に変えてください。歯や口の中が見えない閉じた口にし、口の中心位置とあごのラインは動かさないでください。',
+    'emotion_serious_mouth_close.png': '口だけを「閉じたまままっすぐ引き締めた真剣な口」に変えてください。歯や口の中が見えない閉じた口にし、口の中心位置とあごのラインは動かさないでください。',
   };
   const body = editDescMap[target] || editDescMap['mouth_open.png'];
-  const isEye = isEyePartTarget(target);
-  const partRegion = isEye ? '目元' : '口元';
+  const partRegion = mode === 'brow' ? '眉' : mode === 'eye' ? '目元' : '口元';
   const cutoutNote = `あとから${partRegion}だけを透過パーツとして切り出して元画像に重ねるため、変更範囲の外側はピクセル単位で元画像と完全一致させてください。`;
-  const keepNote = isEye
-    ? '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。目元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、眉の位置と角度、口・鼻・頬・輪郭線、前髪・髪型、眼鏡フレームなどの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。'
-    : '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・眉・鼻・あごや輪郭線、前髪・髪型、眼鏡などの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。';
+  const keepNote =
+    mode === 'brow'
+      ? '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。眉以外は一切変更しないでください：顔の位置と大きさ、頭の角度、両目（形・視線・開き）、口・鼻・頬・輪郭線、前髪・髪型、眼鏡フレームなどの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。'
+      : mode === 'eye'
+        ? '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。目元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、眉の位置と角度、口・鼻・頬・輪郭線、前髪・髪型、眼鏡フレームなどの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。'
+        : '画像サイズ・アスペクト比・画角は元のまま変えず、拡大縮小・回転・トリミング・再フレーミングはしないでください。口元以外は一切変更しないでください：顔の位置と大きさ、頭の角度、目・眉・鼻・あごや輪郭線、前髪・髪型、眼鏡などの小物、服装、背景、肌色、ライティング、影、画風タッチはすべて元の画像のままにしてください。';
   const outputNote = '文字・枠線・エフェクト・比較画像・グリッドは追加せず、編集後の画像を1枚だけ出力してください。';
   return `添付したキャラクター画像を編集して、${body}\n${cutoutNote}\n${keepNote}\n${outputNote}`;
 }
@@ -2956,12 +3178,12 @@ function estimateTranslationOffset(target, baseImg, srcImg, outSize) {
     const d1 = ctx1.getImageData(0, 0, sampleSize, sampleSize).data;
     const d2 = ctx2.getImageData(0, 0, sampleSize, sampleSize).data;
 
-    // 編集部位に影響されない安定領域で SAD 探索
-    const isEye = isEyePartTarget(target);
-    const xStart = Math.floor(sampleSize * (isEye ? 0.22 : 0.20));
-    const xEnd = Math.floor(sampleSize * (isEye ? 0.78 : 0.80));
-    const yStart = Math.floor(sampleSize * (isEye ? 0.56 : 0.14));
-    const yEnd = Math.floor(sampleSize * (isEye ? 0.86 : 0.50));
+    // 編集部位に影響されない安定領域で SAD 探索（ベース絵は目・鼻・口アンカー帯を重視）
+    const mode = getPartTargetMode(target);
+    const xStart = Math.floor(sampleSize * (mode === 'base' ? 0.25 : mode === 'eye' || mode === 'brow' ? 0.22 : 0.20));
+    const xEnd = Math.floor(sampleSize * (mode === 'base' ? 0.75 : mode === 'eye' || mode === 'brow' ? 0.78 : 0.80));
+    const yStart = Math.floor(sampleSize * (mode === 'base' ? 0.32 : mode === 'brow' ? 0.48 : mode === 'eye' ? 0.56 : 0.14));
+    const yEnd = Math.floor(sampleSize * (mode === 'base' ? 0.72 : mode === 'brow' ? 0.84 : mode === 'eye' ? 0.86 : 0.50));
 
     const evalSad = (dx, dy) => {
       let sum = 0;
@@ -3025,13 +3247,20 @@ function estimateTranslationOffset(target, baseImg, srcImg, outSize) {
 }
 
 function estimateDefaultEllipsesForTarget(target, baseImg, srcImg, offsetX = 0, offsetY = 0, outSize = 512) {
-  const isEye = isEyePartTarget(target);
-  const fallback = isEye
-    ? [
-        { cx: 0.41, cy: 0.43, rx: 0.065, ry: 0.042 },
-        { cx: 0.59, cy: 0.43, rx: 0.065, ry: 0.042 },
-      ]
-    : [{ cx: 0.5, cy: 0.61, rx: 0.11, ry: 0.085 }];
+  const mode = getPartTargetMode(target);
+  if (mode === 'base') return [];
+  const fallback =
+    mode === 'brow'
+      ? [
+          { cx: 0.41, cy: 0.34, rx: 0.08, ry: 0.036 },
+          { cx: 0.59, cy: 0.34, rx: 0.08, ry: 0.036 },
+        ]
+      : mode === 'eye'
+        ? [
+            { cx: 0.41, cy: 0.43, rx: 0.065, ry: 0.042 },
+            { cx: 0.59, cy: 0.43, rx: 0.065, ry: 0.042 },
+          ]
+        : [{ cx: 0.5, cy: 0.61, rx: 0.11, ry: 0.085 }];
 
   if (!baseImg || !srcImg || typeof document === 'undefined') {
     return fallback;
@@ -3099,24 +3328,26 @@ function estimateDefaultEllipsesForTarget(target, baseImg, srcImg, offsetX = 0, 
       };
     };
 
-    if (isEye) {
-      const left = scanCentroid(0.22, 0.49, 0.24, 0.58);
-      const right = scanCentroid(0.51, 0.78, 0.24, 0.58);
+    if (mode === 'eye' || mode === 'brow') {
+      const yMin = mode === 'brow' ? 0.16 : 0.24;
+      const yMax = mode === 'brow' ? 0.44 : 0.58;
+      const left = scanCentroid(0.22, 0.49, yMin, yMax);
+      const right = scanCentroid(0.51, 0.78, yMin, yMax);
       return [
         left
           ? {
               cx: left.cx,
               cy: left.cy,
-              rx: Math.min(0.105, Math.max(0.05, left.spanX * 0.56)),
-              ry: Math.min(0.075, Math.max(0.032, left.spanY * 0.58)),
+              rx: Math.min(0.115, Math.max(0.05, left.spanX * 0.58)),
+              ry: Math.min(0.075, Math.max(0.03, left.spanY * 0.58)),
             }
           : fallback[0],
         right
           ? {
               cx: right.cx,
               cy: right.cy,
-              rx: Math.min(0.105, Math.max(0.05, right.spanX * 0.56)),
-              ry: Math.min(0.075, Math.max(0.032, right.spanY * 0.58)),
+              rx: Math.min(0.115, Math.max(0.05, right.spanX * 0.58)),
+              ry: Math.min(0.075, Math.max(0.03, right.spanY * 0.58)),
             }
           : fallback[1],
       ];
@@ -3135,6 +3366,28 @@ function estimateDefaultEllipsesForTarget(target, baseImg, srcImg, offsetX = 0, 
   } catch (_) {
     return fallback;
   }
+}
+
+function buildNormalizedBaseCanvas(outSize, srcImg, baseImg, offsetX, offsetY, scalePct = 100) {
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = outSize;
+  outCanvas.height = outSize;
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx || !srcImg) return outCanvas;
+
+  // 微縮小・位置補正で外周に隙間が出ないよう、下地に close.png を敷いてから正規化描画する
+  if (baseImg) {
+    const rb = getFittedSquareRect(baseImg);
+    outCtx.drawImage(baseImg, rb.sx, rb.sy, rb.edge, rb.edge, 0, 0, outSize, outSize);
+  }
+  const r = getFittedSquareRect(srcImg);
+  const scale = Math.max(0.9, Math.min(1.1, (Number(scalePct) || 100) / 100));
+  const dw = outSize * scale;
+  const dh = outSize * scale;
+  const dx = (outSize - dw) / 2 + offsetX;
+  const dy = (outSize - dh) / 2 + offsetY;
+  outCtx.drawImage(srcImg, r.sx, r.sy, r.edge, r.edge, dx, dy, dw, dh);
+  return outCanvas;
 }
 
 function buildCutoutPartCanvas(outSize, srcImg, ellipses, featherPx, offsetX, offsetY) {
@@ -3188,10 +3441,64 @@ function buildCutoutPartCanvas(outSize, srcImg, ellipses, featherPx, offsetX, of
 }
 
 function syncPartControlsFromState() {
-  const isEye = isEyePartTarget(partCutoutState.target);
+  const mode = getPartTargetMode(partCutoutState.target);
+  const isBase = mode === 'base';
+  const isDual = mode === 'eye' || mode === 'brow';
+  const emoCat = extractEmotionCategoryFromFilename(partCutoutState.target);
+
   if (partEyeSelectorRow) {
-    partEyeSelectorRow.style.display = isEye ? 'flex' : 'none';
+    partEyeSelectorRow.style.display = isDual ? 'flex' : 'none';
   }
+  if (partDualSelectorLabel) {
+    partDualSelectorLabel.textContent = mode === 'brow' ? '調整中の眉：' : '調整中の目：';
+  }
+  if (partDualLeftLabel) {
+    partDualLeftLabel.textContent = mode === 'brow' ? '向かって左の眉' : '向かって左の目';
+  }
+  if (partDualRightLabel) {
+    partDualRightLabel.textContent = mode === 'brow' ? '向かって右の眉' : '向かって右の目';
+  }
+  if (partEllipseSlidersBox) {
+    partEllipseSlidersBox.style.display = isBase ? 'none' : '';
+  }
+  if (partBaseScaleBox) {
+    partBaseScaleBox.style.display = isBase ? '' : 'none';
+  }
+  if (partGuideToggleWrap) {
+    partGuideToggleWrap.style.display = isBase ? 'none' : '';
+  }
+  const suppressEyeOverlay = shouldSuppressEyeOverlayForTarget(partCutoutState.target);
+  if (btnPartOverlayCheck) {
+    btnPartOverlayCheck.style.display = isBase ? '' : 'none';
+    const hasOverlayAsset = suppressEyeOverlay
+      ? Boolean(partCutoutState.overlayMouthImg)
+      : Boolean(partCutoutState.overlayMouthImg || partCutoutState.overlayEyeImg);
+    btnPartOverlayCheck.disabled = !(isBase && partCutoutState.sourceImg && hasOverlayAsset);
+    if (!partCutoutState.overlayCheckTimer) {
+      btnPartOverlayCheck.textContent = suppressEyeOverlay ? '👁️ 口パク重ね確認' : '👁️ 目・口重ね確認';
+    }
+    btnPartOverlayCheck.title = hasOverlayAsset
+      ? (suppressEyeOverlay
+          ? '笑顔閉じ目ベースのため既存の口パーツのみ重ねて位置ズレを保存前確認'
+          : '既存の目・口パーツを重ねて位置ズレを保存前確認')
+      : (suppressEyeOverlay
+          ? '先に基本の口パーツを作成すると口パク重ね確認が使えます'
+          : '先に基本の目・口パーツを作成すると重ね確認が使えます');
+  }
+  if (partPreviewHint) {
+    if (isBase && suppressEyeOverlay) {
+      partPreviewHint.textContent = '感情ベース絵モード（笑顔閉じ目）：実機では通常の閉じ目まばたきを抑止します。「👁️ 口パク重ね確認」で口パーツと 1px ズレがないか確認できます。';
+    } else if (isBase) {
+      partPreviewHint.textContent = '感情ベース絵モード：輪郭ごと正規化保存します。「👁️ 目・口重ね確認」で既存パーツと 1px ズレがないか確認できます。';
+    } else if (mode === 'brow') {
+      partPreviewHint.textContent = '眉モード：自動推定位置がずれている場合は、楕円枠をドラッグして両眉に合わせてください（クリックで左右切替）。';
+    } else {
+      partPreviewHint.textContent = 'プレビュー上の楕円をドラッグして位置調整できます（目の場合はクリックで左右切替）。';
+    }
+  }
+  if (inputPartBaseScale) inputPartBaseScale.value = String(partCutoutState.baseScalePct);
+  if (partBaseScaleVal) partBaseScaleVal.textContent = `${Number(partCutoutState.baseScalePct).toFixed(1)}%`;
+
   const active = partCutoutState.ellipses[partCutoutState.activeEllipseIdx] || partCutoutState.ellipses[0];
   if (active) {
     const rxPct = Math.round(active.rx * 100 * 2) / 2;
@@ -3208,8 +3515,31 @@ function syncPartControlsFromState() {
     r.checked = Number(r.value) === partCutoutState.activeEllipseIdx;
   });
   const hasSrc = Boolean(partCutoutState.sourceImg);
-  if (btnSaveLipsyncPart) btnSaveLipsyncPart.disabled = !hasSrc;
+  if (btnSaveLipsyncPart) {
+    btnSaveLipsyncPart.disabled = !hasSrc;
+    btnSaveLipsyncPart.textContent = isBase ? '💾 感情ベース絵を保存' : '✂️ パーツを切り出して保存';
+  }
   if (btnPartBlinkPreview) btnPartBlinkPreview.disabled = !(hasSrc && partCutoutState.baseImg);
+  if (btnPreviewTargetEmotion) {
+    btnPreviewTargetEmotion.style.display = emoCat ? '' : 'none';
+    const canPreview = Boolean(emoCat && canPreviewTargetEmotion());
+    btnPreviewTargetEmotion.disabled = !canPreview;
+    const disabledReason = hasSrc
+      ? '未保存の変更があります。先に保存してから実機確認してください。'
+      : '先に「保存」してから実機確認できます。';
+    btnPreviewTargetEmotion.title = canPreview
+      ? '保存済みの感情パーツをマスコットで口パク付き実機確認します'
+      : disabledReason;
+    if (btnPreviewTargetEmotionHint) {
+      if (emoCat && !canPreview) {
+        btnPreviewTargetEmotionHint.textContent = disabledReason;
+        btnPreviewTargetEmotionHint.style.display = '';
+      } else {
+        btnPreviewTargetEmotionHint.textContent = '';
+        btnPreviewTargetEmotionHint.style.display = 'none';
+      }
+    }
+  }
 }
 
 function renderPartCutoutPreview() {
@@ -3220,11 +3550,15 @@ function renderPartCutoutPreview() {
   const h = partCanvas.height || 280;
   ctx.clearRect(0, 0, w, h);
 
+  const mode = getPartTargetMode(partCutoutState.target);
+  const isBase = mode === 'base';
   const hasAnyImg = Boolean(partCutoutState.baseImg || partCutoutState.sourceImg);
   if (partCanvasEmpty) {
     partCanvasEmpty.style.display = partCutoutState.sourceImg ? 'none' : 'block';
     if (!partCutoutState.sourceImg) {
-      partCanvasEmpty.textContent = '「パーツを切り出す画像を選択する」から画像を読み込んでください';
+      partCanvasEmpty.textContent = isBase
+        ? '「パーツを切り出す画像を選択する」から感情ベース絵を読み込んでください'
+        : '「パーツを切り出す画像を選択する」から画像を読み込んでください';
     }
   }
   if (!hasAnyImg) return;
@@ -3236,18 +3570,46 @@ function renderPartCutoutPreview() {
 
   if (partCutoutState.sourceImg && !partCutoutState.blinkShowBaseOnly) {
     const scaleToPreview = w / getPartExportSize();
-    const partLayer = buildCutoutPartCanvas(
-      w,
-      partCutoutState.sourceImg,
-      partCutoutState.ellipses,
-      partCutoutState.featherPx * (w / 280),
-      partCutoutState.offsetX * scaleToPreview,
-      partCutoutState.offsetY * scaleToPreview
-    );
-    ctx.drawImage(partLayer, 0, 0);
+    if (isBase) {
+      const normLayer = buildNormalizedBaseCanvas(
+        w,
+        partCutoutState.sourceImg,
+        partCutoutState.baseImg,
+        partCutoutState.offsetX * scaleToPreview,
+        partCutoutState.offsetY * scaleToPreview,
+        partCutoutState.baseScalePct
+      );
+      ctx.drawImage(normLayer, 0, 0);
+
+      // 目・口重ね確認プレビュー（happy 等の笑顔閉じ目ベース時は口パーツのみ 0/1 交互、それ以外は 0:ベース / 1:口 / 2:口＋閉じ目）
+      if (partCutoutState.overlayCheckTimer) {
+        const suppressEyeOverlay = shouldSuppressEyeOverlayForTarget(partCutoutState.target);
+        const phase = suppressEyeOverlay
+          ? partCutoutState.overlayCheckPhase % 2
+          : partCutoutState.overlayCheckPhase % 3;
+        if (phase >= 1 && partCutoutState.overlayMouthImg) {
+          const rm = getFittedSquareRect(partCutoutState.overlayMouthImg);
+          ctx.drawImage(partCutoutState.overlayMouthImg, rm.sx, rm.sy, rm.edge, rm.edge, 0, 0, w, h);
+        }
+        if (!suppressEyeOverlay && phase === 2 && partCutoutState.overlayEyeImg) {
+          const re = getFittedSquareRect(partCutoutState.overlayEyeImg);
+          ctx.drawImage(partCutoutState.overlayEyeImg, re.sx, re.sy, re.edge, re.edge, 0, 0, w, h);
+        }
+      }
+    } else {
+      const partLayer = buildCutoutPartCanvas(
+        w,
+        partCutoutState.sourceImg,
+        partCutoutState.ellipses,
+        partCutoutState.featherPx * (w / 280),
+        partCutoutState.offsetX * scaleToPreview,
+        partCutoutState.offsetY * scaleToPreview
+      );
+      ctx.drawImage(partLayer, 0, 0);
+    }
   }
 
-  if (partCutoutState.sourceImg && (!togglePartGuide || togglePartGuide.checked)) {
+  if (!isBase && partCutoutState.sourceImg && (!togglePartGuide || togglePartGuide.checked)) {
     partCutoutState.ellipses.forEach((el, idx) => {
       const isSelected = idx === partCutoutState.activeEllipseIdx;
       ctx.save();
@@ -3274,6 +3636,19 @@ function getPartExportSize() {
   return 512;
 }
 
+function stopPartOverlayCheckPreview() {
+  if (partCutoutState.overlayCheckTimer) {
+    clearInterval(partCutoutState.overlayCheckTimer);
+    partCutoutState.overlayCheckTimer = null;
+  }
+  partCutoutState.overlayCheckPhase = 0;
+  if (btnPartOverlayCheck) {
+    btnPartOverlayCheck.textContent = shouldSuppressEyeOverlayForTarget(partCutoutState.target)
+      ? '👁️ 口パク重ね確認'
+      : '👁️ 目・口重ね確認';
+  }
+}
+
 function stopPartBlinkPreview() {
   if (partCutoutState.blinkTimer) {
     clearInterval(partCutoutState.blinkTimer);
@@ -3293,8 +3668,20 @@ async function loadPartCutoutBaseImage() {
     } else {
       partCutoutState.baseImg = null;
     }
+    const mouthSrc = pack?.mouth_open || pack?.mouth_mid || pack?.mouth_small || null;
+    const eyeSrc = pack?.eye_close || pack?.eye_half || null;
+    partCutoutState.overlayMouthImg =
+      typeof mouthSrc === 'string' && mouthSrc.startsWith('data:image/png')
+        ? await loadImageElement(mouthSrc)
+        : null;
+    partCutoutState.overlayEyeImg =
+      typeof eyeSrc === 'string' && eyeSrc.startsWith('data:image/png')
+        ? await loadImageElement(eyeSrc)
+        : null;
   } catch (_) {
     partCutoutState.baseImg = null;
+    partCutoutState.overlayMouthImg = null;
+    partCutoutState.overlayEyeImg = null;
   }
   syncPartControlsFromState();
   renderPartCutoutPreview();
@@ -3327,8 +3714,66 @@ function resetEllipsesForCurrentTarget(autoAlign = false) {
 
 if (partTargetSelect) {
   partTargetSelect.addEventListener('change', () => {
+    stopPartOverlayCheckPreview();
     partCutoutState.target = partTargetSelect.value;
+    partCutoutState.baseScalePct = 100;
     resetEllipsesForCurrentTarget(Boolean(partCutoutState.sourceImg));
+  });
+}
+
+if (inputPartBaseScale) {
+  inputPartBaseScale.addEventListener('input', () => {
+    partCutoutState.baseScalePct = Math.max(96, Math.min(104, parseFloat(inputPartBaseScale.value) || 100));
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+}
+
+if (btnPartScaleReset) {
+  btnPartScaleReset.addEventListener('click', () => {
+    partCutoutState.baseScalePct = 100;
+    syncPartControlsFromState();
+    renderPartCutoutPreview();
+  });
+}
+
+if (btnPartOverlayCheck) {
+  btnPartOverlayCheck.addEventListener('click', () => {
+    if (partCutoutState.overlayCheckTimer) {
+      stopPartOverlayCheckPreview();
+      renderPartCutoutPreview();
+      return;
+    }
+    stopPartBlinkPreview();
+    partCutoutState.overlayCheckPhase = 1;
+    btnPartOverlayCheck.textContent = '⏹️ 重ね確認停止';
+    renderPartCutoutPreview();
+    partCutoutState.overlayCheckTimer = setInterval(() => {
+      const mod = shouldSuppressEyeOverlayForTarget(partCutoutState.target) ? 2 : 3;
+      partCutoutState.overlayCheckPhase = (partCutoutState.overlayCheckPhase + 1) % mod;
+      renderPartCutoutPreview();
+    }, 650);
+  });
+}
+
+if (btnPreviewTargetEmotion) {
+  btnPreviewTargetEmotion.addEventListener('click', async () => {
+    const targetName = partTargetSelect ? partTargetSelect.value : partCutoutState.target;
+    const cat = extractEmotionCategoryFromFilename(targetName);
+    if (!cat) return;
+    const intensity = Math.max(0, Math.min(100, parseInt(inputTtsEmotionIntensity?.value ?? '100', 10)));
+    const marksEnabled = toggleTtsEmotionMarks ? toggleTtsEmotionMarks.checked : true;
+    try {
+      await invoke('preview_emotion_expression', {
+        category: cat,
+        durationMs: 2600,
+        marksEnabled,
+        intensity,
+        lipsyncDemo: true,
+      });
+    } catch (err) {
+      console.warn('[Settings] target emotion preview failed:', err);
+    }
   });
 }
 
@@ -3355,6 +3800,8 @@ if (btnLoadPartSource && partFileInput) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     stopPartBlinkPreview();
+    stopPartOverlayCheckPreview();
+    partCutoutState.baseScalePct = 100;
     if (partCutoutState.sourceObjectUrl) {
       try {
         URL.revokeObjectURL(partCutoutState.sourceObjectUrl);
@@ -3372,6 +3819,8 @@ if (btnLoadPartSource && partFileInput) {
     }
     partCutoutState.sourceObjectUrl = objUrl;
     partCutoutState.sourceImg = img;
+    partCutoutState.sourceToken += 1;
+    partCutoutState.savedEditSignature = null;
     partCutoutState.offsetX = 0;
     partCutoutState.offsetY = 0;
     resetEllipsesForCurrentTarget(true);
@@ -3454,6 +3903,7 @@ if (btnPartBlinkPreview) {
       renderPartCutoutPreview();
       return;
     }
+    stopPartOverlayCheckPreview();
     partCutoutState.blinkShowBaseOnly = false;
     btnPartBlinkPreview.textContent = '⏹️ 比較停止';
     partCutoutState.blinkTimer = setInterval(() => {
@@ -3507,7 +3957,10 @@ if (partCanvas) {
   });
 
   const endDrag = () => {
-    partCutoutState.dragging = false;
+    if (partCutoutState.dragging) {
+      partCutoutState.dragging = false;
+      syncPartControlsFromState();
+    }
   };
   partCanvas.addEventListener('pointerup', endDrag);
   partCanvas.addEventListener('pointercancel', endDrag);
@@ -3519,33 +3972,57 @@ if (btnSaveLipsyncPart) {
       showStatus('先にパーツを切り出す画像を選択してください', 'error');
       return;
     }
+    const targetName = partTargetSelect ? partTargetSelect.value : partCutoutState.target;
+    const mode = getPartTargetMode(targetName);
+    if (targetName.startsWith('emotion_') && partCutoutState.installedEmotionParts.includes(targetName)) {
+      if (!window.confirm(`既存の感情パーツ「${targetName}」を上書きしてもよろしいですか？`)) {
+        return;
+      }
+    }
     btnSaveLipsyncPart.disabled = true;
     const origText = btnSaveLipsyncPart.textContent;
-    btnSaveLipsyncPart.textContent = '切り出し中...';
+    btnSaveLipsyncPart.textContent = mode === 'base' ? '保存中...' : '切り出し中...';
     try {
       const outSize = getPartExportSize();
-      const outCanvas = buildCutoutPartCanvas(
-        outSize,
-        partCutoutState.sourceImg,
-        partCutoutState.ellipses,
-        partCutoutState.featherPx,
-        partCutoutState.offsetX,
-        partCutoutState.offsetY
-      );
+      const outCanvas =
+        mode === 'base'
+          ? buildNormalizedBaseCanvas(
+              outSize,
+              partCutoutState.sourceImg,
+              partCutoutState.baseImg,
+              partCutoutState.offsetX,
+              partCutoutState.offsetY,
+              partCutoutState.baseScalePct
+            )
+          : buildCutoutPartCanvas(
+              outSize,
+              partCutoutState.sourceImg,
+              partCutoutState.ellipses,
+              partCutoutState.featherPx,
+              partCutoutState.offsetX,
+              partCutoutState.offsetY
+            );
       const dataUrl = outCanvas.toDataURL('image/png');
-      const targetName = partTargetSelect ? partTargetSelect.value : partCutoutState.target;
       const status = await invoke('save_lipsync_image', {
         fileName: targetName,
         dataUrl,
       });
+      partCutoutState.savedEditSignature = computePartEditSignature();
       renderLipsyncStatus(status);
-      showStatus(`avatars/lipsync/${targetName} を切り出して保存しました！`, 'success', 5000);
+      await loadPartCutoutBaseImage();
+      showStatus(
+        mode === 'base'
+          ? `感情ベース絵 avatars/lipsync/${targetName} を保存しました！`
+          : `avatars/lipsync/${targetName} を切り出して保存しました！`,
+        'success',
+        5000
+      );
     } catch (err) {
       console.error('Failed to save lipsync cutout part:', err);
       showStatus(`パーツ保存エラー: ${err?.message || err}`, 'error', 5000);
     } finally {
-      btnSaveLipsyncPart.disabled = !partCutoutState.sourceImg;
       btnSaveLipsyncPart.textContent = origText;
+      syncPartControlsFromState();
     }
   });
 }

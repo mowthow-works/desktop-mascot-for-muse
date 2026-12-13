@@ -338,7 +338,7 @@ body {
   display: none;
 }
 
-/* TTS連動 PNGTuber リップシンクレイヤー (Issue #80: canvas同期描画でフラッシュゼロ) */
+/* TTS連動 PNGTuber リップシンクレイヤー (Issue #80: canvas同期描画でフラッシュゼロ、動画↔静止画の二重露光防止のため即時切替) */
 .avatar-lipsync-canvas {
   position: absolute;
   top: 0;
@@ -348,7 +348,7 @@ body {
   opacity: 0;
   pointer-events: none !important;
   z-index: 3;
-  transition: opacity 0.16s ease;
+  transition: none;
   user-select: none;
 }
 
