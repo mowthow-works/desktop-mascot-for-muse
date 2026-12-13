@@ -386,7 +386,12 @@
 
     cleanup(nonce) {
       delete window.__MASCOT_STORE__[nonce];
-      if (document.title.startsWith('__MASCOT_')) {
+      if (
+        nonce &&
+        (document.title.startsWith(`__MASCOT_RES__:${nonce}:`) ||
+          document.title.startsWith(`__MASCOT_CHUNK_READY__:${nonce}:`) ||
+          document.title.startsWith(`__MASCOT_CHUNK__:${nonce}:`))
+      ) {
         document.title = defaultSessionTitle();
       }
     },

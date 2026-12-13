@@ -5601,7 +5601,10 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (activeProviderInfo?.capabilities?.supports_live_quotes !== false) {
         maybeTriggerLiveQuotesWake();
       }
-      loadUsageLimit(false);
+      // Issue #124: 利用枠非対応プロバイダ（Gemini等）は直上の syncAvatarStateWithMuse() で既にモデル名・状態を更新済みのため重複 get_avatar_state 呼び出しを抑止
+      if (activeProviderInfo?.capabilities?.supports_usage_limit !== false) {
+        loadUsageLimit(false);
+      }
       ensureActiveAvatarSlot(); // 定期自己修復チェック (Issue #31)
     }
   }, 3000);
