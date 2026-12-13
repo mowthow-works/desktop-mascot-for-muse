@@ -383,6 +383,19 @@
               </div>
             </div>
 
+            <div class="sound-volume-row">
+              <div class="sound-label-area">
+                <label for="input-tts-emotion-intensity">
+                  感情演出の強さ
+                  <span class="unit" id="tts-emotion-intensity-display">100%</span>
+                </label>
+                <span class="form-hint">発話中の枠・光・表情の感情演出の強さを調整します（0% で OFF / 既定 100%）</span>
+              </div>
+              <div class="volume-slider-wrapper">
+                <input type="range" id="input-tts-emotion-intensity" min="0" max="100" step="5" value="100">
+              </div>
+            </div>
+
             <!-- 詳細設定（折りたたみ） (Issue #88) -->
             <details class="stt-advanced-details" id="tts-advanced-details">
               <summary class="stt-advanced-summary">⚙️ 詳細設定（参照音声・話し方指示・接続先・調停）</summary>

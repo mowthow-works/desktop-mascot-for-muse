@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const indexHtml = fs.readFileSync(path.resolve(__dirname, '../../src/index.html'), 'utf-8');
 const sttAudioJs = fs.readFileSync(path.resolve(__dirname, '../../src/stt_audio.js'), 'utf-8');
+const emotionTagsJs = fs.readFileSync(path.resolve(__dirname, '../../src/emotion_tags.js'), 'utf-8');
 const mainJs = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf-8');
 
 describe('main.js UI Logic & Regression Suite', () => {
@@ -4246,6 +4247,142 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       window.Audio = origAudio;
       window.AudioContext = origAudioContext;
       window.webkitAudioContext = origWebkitAudioContext;
+    }
+  });
+
+  it('Issue #100: speech_cpp は感情タグを保持しつつ吹き出し表示から除去し、外部ブリッジはタグを全ストリップ、limit-danger や 0% OFF 時は感情枠を上書きしないこと', async () => {
+    const origAudio = window.Audio;
+    const playedAudios = [];
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    };
+
+    try {
+      // emotion_tags.js を window.MascotEmotionTags へロードした状態で起動
+      window.eval(emotionTagsJs);
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: '感情演出検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      let engineMode = 'speech_cpp';
+      let emotionIntensity = 100;
+      let usagePercent = 80;
+      let nextChatText = '初期メッセージ';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_usage_limit') {
+          return { percent: usagePercent, reset_text: 'リセット: 明日' };
+        }
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: engineMode,
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+                emotion_expression_intensity: emotionIntensity,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: '感情演出検証' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'emo-lease-1', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. speech_cpp + 強さ100%: [happy] が TTS へ保持され、吹き出し表示からは除去され、枠に感情色が点灯
+      const avatarContainer = document.getElementById('avatar-container');
+      const bubbleText = document.getElementById('mascot-bubble-text');
+      nextChatText = '[happy] すごく嬉しいよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(bubbleText.textContent).toBe('すごく嬉しいよ！');
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ engine: 'speech_cpp', text: '[happy] すごく嬉しいよ！' })
+      );
+      expect(avatarContainer.dataset.emotionCategory).toBe('happy');
+      expect(avatarContainer.style.borderColor).not.toBe('');
+
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 2. limit-danger（チャレンジ停止赤枠）中＋外部ブリッジ時はタグ全ストリップ＆赤枠保護（inline borderColor を上書きしない）
+      engineMode = 'external';
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: true, origin: 'automation', kind: 'captcha', reason: 'CAPTCHA検知' },
+      });
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      nextChatText = '[surprised] びっくりしたよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ text: 'びっくりしたよ！' })
+      );
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      expect(avatarContainer.style.borderColor).toBe('');
+
+      playedAudios[1].listeners.ended();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 3. 強さ 0% (OFF) 設定時は limit-danger 解除後でも感情枠を付けない
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: false, origin: '', kind: 'none', reason: '' },
+      });
+      avatarContainer.classList.remove('limit-danger');
+      engineMode = 'speech_cpp';
+      emotionIntensity = 0;
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      nextChatText = '[happy] オフ設定のテストだよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(avatarContainer.style.borderColor).toBe('');
+    } finally {
+      window.Audio = origAudio;
+      delete window.MascotEmotionTags;
     }
   });
 });

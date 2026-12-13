@@ -2209,6 +2209,9 @@ pub struct LipsyncPack {
     pub mouth_small: Option<String>,
     pub mouth_mid: Option<String>,
     pub mouth_open: Option<String>,
+    /// Stage 3 (Issue #100) 案4 予約スロット: `emotion_<category>_<part>.png`（未配置時は空マップ）
+    #[serde(default)]
+    pub emotion_parts: std::collections::HashMap<String, String>,
 }
 
 fn load_lipsync_png_data_url(dir: &std::path::Path, candidates: &[&str]) -> Option<String> {
@@ -2240,6 +2243,18 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
     let mouth_mid = load_lipsync_png_data_url(dir, &["mouth_mid.png", "mouth_half.png"]);
     let mouth_open = load_lipsync_png_data_url(dir, &["mouth_open.png"]);
 
+    // Stage 3 (Issue #100) 案4 予約: 感情別追加パーツ `emotion_<category>_<part>.png` を自動検出
+    let mut emotion_parts = std::collections::HashMap::new();
+    for cat in ["happy", "gentle", "surprised", "sad", "serious"] {
+        for part in ["eye", "mouth"] {
+            let key = format!("emotion_{}_{}", cat, part);
+            let fname = format!("{}.png", key);
+            if let Some(data_url) = load_lipsync_png_data_url(dir, &[fname.as_str()]) {
+                emotion_parts.insert(key, data_url);
+            }
+        }
+    }
+
     let ready_mode = determine_lipsync_ready_mode(
         close.is_some(),
         small.is_some(),
@@ -2264,6 +2279,7 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
         mouth_small,
         mouth_mid,
         mouth_open,
+        emotion_parts,
     }
 }
 
@@ -8179,6 +8195,24 @@ mod tests {
         assert!(pack_parts.mouth_mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
         assert!(pack_parts.mouth_open.as_deref().unwrap().starts_with("data:image/png;base64,"));
         assert!(pack_parts.mouth_small.is_none());
+        // Issue #100 案4 予約: 感情別追加パーツ未配置時は空マップ
+        assert!(pack_parts.emotion_parts.is_empty());
+
+        // Issue #100 案4 予約: emotion_<category>_<part>.png 配置時は emotion_parts へ自動読込
+        fs::write(tmp_dir.join("emotion_happy_eye.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_sad_mouth.png"), fake_png).unwrap();
+        let pack_with_emo = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack_with_emo.emotion_parts.len(), 2);
+        assert!(pack_with_emo
+            .emotion_parts
+            .get("emotion_happy_eye")
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(pack_with_emo
+            .emotion_parts
+            .get("emotion_sad_mouth")
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
 
         // 目パーツのみ（口パーツなし）でも parts モードになること
         let eye_only_dir = tmp_dir.join("eye_only");
