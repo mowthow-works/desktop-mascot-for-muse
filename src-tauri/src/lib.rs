@@ -49,7 +49,7 @@ pub struct AvatarVideoPack {
 }
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
-static CURRENT_DOC_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
+static BRIDGE_TITLE_ROUTER: OnceLock<BridgeTitleRouter> = OnceLock::new();
 static BRIDGE_BUSY: AtomicBool = AtomicBool::new(false);
 static BRIDGE_SEND_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static SESSION_RELOADING: AtomicBool = AtomicBool::new(false);
@@ -279,12 +279,108 @@ pub(crate) fn evaluate_challenge_from_bridge_value(
     true
 }
 
-fn doc_title_store() -> &'static Mutex<String> {
-    CURRENT_DOC_TITLE.get_or_init(|| Mutex::new(String::new()))
+const BRIDGE_TITLE_ENTRY_TTL: Duration = Duration::from_secs(60);
+
+/// `document.title` ブリッジ応答のプレフィックスを解析し、配送先スロットキーを返す (Issue #124)。
+/// 通常ページタイトル（`"Google Gemini"` や会話タイトル更新等）は `None` を返して完全に無視する。
+fn parse_bridge_title_key(title: &str) -> Option<String> {
+    if let Some(rest) = title.strip_prefix("__MASCOT_RES__:") {
+        let (nonce, _) = rest.split_once(':')?;
+        if !nonce.is_empty() {
+            return Some(format!("res:{}", nonce));
+        }
+        return None;
+    }
+    if let Some(rest) = title.strip_prefix("__MASCOT_CHUNK_READY__:") {
+        let (nonce, _) = rest.split_once(':')?;
+        if !nonce.is_empty() {
+            return Some(format!("res:{}", nonce));
+        }
+        return None;
+    }
+    if let Some(rest) = title.strip_prefix("__MASCOT_CHUNK__:") {
+        let (nonce, after_nonce) = rest.split_once(':')?;
+        let (idx, _) = after_nonce.split_once(':')?;
+        if !nonce.is_empty() && !idx.is_empty() {
+            return Some(format!("chunk:{}:{}", nonce, idx));
+        }
+        return None;
+    }
+    None
 }
 
-fn get_latest_doc_title() -> Option<String> {
-    doc_title_store().lock().ok().map(|s| s.clone())
+struct BridgeTitleRouterInner {
+    waiters: std::collections::HashMap<String, (Instant, tokio::sync::oneshot::Sender<String>)>,
+    buffered: std::collections::HashMap<String, (Instant, String)>,
+}
+
+/// `nonce` 別に `tokio::sync::oneshot` で応答を配送するブリッジタイトルルーター (Issue #124)。
+/// - `__MASCOT_` プレフィックスのみ受理し、通常ページタイトルや別 `nonce` の `cleanup` による競合破壊を構造的に防止する。
+/// - タイムアウト時の明示的キャンセルに加え、TTL 超過エントリを定期掃除してリークを防ぐ。
+struct BridgeTitleRouter {
+    inner: Mutex<BridgeTitleRouterInner>,
+}
+
+impl BridgeTitleRouter {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(BridgeTitleRouterInner {
+                waiters: std::collections::HashMap::new(),
+                buffered: std::collections::HashMap::new(),
+            }),
+        }
+    }
+
+    fn sweep_expired_locked(inner: &mut BridgeTitleRouterInner, now: Instant) {
+        inner
+            .waiters
+            .retain(|_, (created, _)| now.saturating_duration_since(*created) < BRIDGE_TITLE_ENTRY_TTL);
+        inner
+            .buffered
+            .retain(|_, (created, _)| now.saturating_duration_since(*created) < BRIDGE_TITLE_ENTRY_TTL);
+    }
+
+    fn register(&self, key: &str) -> tokio::sync::oneshot::Receiver<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut g) = self.inner.lock() {
+            let now = Instant::now();
+            Self::sweep_expired_locked(&mut g, now);
+            if let Some((_, val)) = g.buffered.remove(key) {
+                let _ = tx.send(val);
+            } else {
+                g.waiters.insert(key.to_string(), (now, tx));
+            }
+        }
+        rx
+    }
+
+    fn deliver(&self, title: &str) -> bool {
+        let Some(key) = parse_bridge_title_key(title) else {
+            return false;
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            let now = Instant::now();
+            Self::sweep_expired_locked(&mut g, now);
+            if let Some((_, tx)) = g.waiters.remove(&key) {
+                let _ = tx.send(title.to_string());
+            } else {
+                g.buffered.insert(key, (now, title.to_string()));
+            }
+            return true;
+        }
+        false
+    }
+
+    fn cancel(&self, key: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.waiters.remove(key);
+            g.buffered.remove(key);
+        }
+    }
+}
+
+fn bridge_title_router() -> &'static BridgeTitleRouter {
+    BRIDGE_TITLE_ROUTER.get_or_init(BridgeTitleRouter::new)
 }
 
 struct BridgeLockGuard;
@@ -1206,9 +1302,7 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                 }
                 return;
             }
-            if let Ok(mut t) = doc_title_store().lock() {
-                *t = title;
-            }
+            let _ = bridge_title_router().deliver(&title);
         });
 
     // プロバイダ専用データディレクトリ配下の webview2_session で Cookie / ログインセッションを永続化（v1.5.0 完全互換）
@@ -1396,84 +1490,95 @@ pub(crate) async fn run_bridge_action(
         nonce
     );
 
-    session
-        .eval(&exec_js)
-        .map_err(|e| format!("Session eval failed: {}", e))?;
+    let router = bridge_title_router();
+    let res_key = format!("res:{}", nonce);
+    let res_rx = router.register(&res_key);
+
+    if let Err(e) = session.eval(&exec_js) {
+        router.cancel(&res_key);
+        return Err(format!("Session eval failed: {}", e));
+    }
 
     let timeout = Duration::from_millis(timeout_ms);
-    let interval = Duration::from_millis(25);
-    let start = Instant::now();
-
     let res_prefix = format!("__MASCOT_RES__:{}:", nonce);
     let ready_prefix = format!("__MASCOT_CHUNK_READY__:{}:", nonce);
 
-    while start.elapsed() < timeout {
-        tokio::time::sleep(interval).await;
-        if let Some(title) = get_latest_doc_title() {
-            // ケース1: 1チャンクで即座に完了
-            if let Some(encoded) = title.strip_prefix(&res_prefix) {
-                let decoded = urlencoding::decode(encoded)
-                    .map_err(|e| format!("Decode error: {}", e))?;
-                let val: serde_json::Value = serde_json::from_str(&decoded)
-                    .map_err(|e| format!("JSON parse error: {}", e))?;
-                let _ = session.eval(&format!("window.__MASCOT_BRIDGE__.cleanup('{}');", nonce));
-                return parse_bridge_payload(val);
+    let title = match tokio::time::timeout(timeout, res_rx).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(_)) | Err(_) => {
+            router.cancel(&res_key);
+            return Err(format!(
+                "Action '{}' timed out after {}ms waiting for bridge response",
+                action, timeout_ms
+            ));
+        }
+    };
+
+    // ケース1: 1チャンクで即座に完了
+    if let Some(encoded) = title.strip_prefix(&res_prefix) {
+        let decoded =
+            urlencoding::decode(encoded).map_err(|e| format!("Decode error: {}", e))?;
+        let val: serde_json::Value =
+            serde_json::from_str(&decoded).map_err(|e| format!("JSON parse error: {}", e))?;
+        let _ = session.eval(&format!("window.__MASCOT_BRIDGE__.cleanup('{}');", nonce));
+        return parse_bridge_payload(val);
+    }
+
+    // ケース2: チャンク分割ハンドシェイク Pull（アバター動画 Base64・長文履歴等の大容量通信）
+    if let Some(total_str) = title.strip_prefix(&ready_prefix) {
+        let total_chunks: usize = total_str
+            .trim()
+            .parse()
+            .map_err(|e| format!("Parse total chunks error: {}", e))?;
+        let mut full_encoded = String::new();
+
+        for idx in 0..total_chunks {
+            let chunk_key = format!("chunk:{}:{}", nonce, idx);
+            let chunk_rx = router.register(&chunk_key);
+            let req_js = format!("window.__MASCOT_BRIDGE__.serveChunk('{}', {});", nonce, idx);
+            if let Err(e) = session.eval(&req_js) {
+                router.cancel(&chunk_key);
+                return Err(format!("Eval chunk request failed: {}", e));
             }
 
-            // ケース2: チャンク分割ハンドシェイク Pull（アバター動画 Base64 等の大容量通信）
-            if let Some(total_str) = title.strip_prefix(&ready_prefix) {
-                let total_chunks: usize = total_str
-                    .trim()
-                    .parse()
-                    .map_err(|e| format!("Parse total chunks error: {}", e))?;
-                let mut full_encoded = String::new();
-
-                for idx in 0..total_chunks {
-                    let req_js = format!("window.__MASCOT_BRIDGE__.serveChunk('{}', {});", nonce, idx);
-                    session
-                        .eval(&req_js)
-                        .map_err(|e| format!("Eval chunk request failed: {}", e))?;
-
-                    let chunk_prefix = format!("__MASCOT_CHUNK__:{}:{}:", nonce, idx);
-                    let chunk_start = Instant::now();
-                    let mut got_chunk = false;
-
-                    while chunk_start.elapsed() < Duration::from_millis(4000) {
-                        tokio::time::sleep(Duration::from_millis(12)).await;
-                        if let Some(t) = get_latest_doc_title() {
-                            if let Some(chunk_data) = t.strip_prefix(&chunk_prefix) {
-                                if chunk_data == "ERROR_NO_DATA" {
-                                    return Err("Chunk server error: no data".to_string());
-                                }
-                                full_encoded.push_str(chunk_data);
-                                got_chunk = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if !got_chunk {
-                        return Err(format!(
-                            "Timed out waiting for chunk {} of {}",
-                            idx + 1,
-                            total_chunks
-                        ));
-                    }
+            let chunk_prefix = format!("__MASCOT_CHUNK__:{}:{}:", nonce, idx);
+            let t = match tokio::time::timeout(Duration::from_millis(4000), chunk_rx).await {
+                Ok(Ok(t)) => t,
+                Ok(Err(_)) | Err(_) => {
+                    router.cancel(&chunk_key);
+                    return Err(format!(
+                        "Timed out waiting for chunk {} of {}",
+                        idx + 1,
+                        total_chunks
+                    ));
                 }
+            };
 
-                let decoded = urlencoding::decode(&full_encoded)
-                    .map_err(|e| format!("Full decode error: {}", e))?;
-                let val: serde_json::Value = serde_json::from_str(&decoded)
-                    .map_err(|e| format!("Full JSON parse error: {}", e))?;
-                let _ = session.eval(&format!("window.__MASCOT_BRIDGE__.cleanup('{}');", nonce));
-                return parse_bridge_payload(val);
+            if let Some(chunk_data) = t.strip_prefix(&chunk_prefix) {
+                if chunk_data == "ERROR_NO_DATA" {
+                    return Err("Chunk server error: no data".to_string());
+                }
+                full_encoded.push_str(chunk_data);
+            } else {
+                return Err(format!(
+                    "Unexpected chunk payload for chunk {} of {}",
+                    idx + 1,
+                    total_chunks
+                ));
             }
         }
+
+        let decoded = urlencoding::decode(&full_encoded)
+            .map_err(|e| format!("Full decode error: {}", e))?;
+        let val: serde_json::Value =
+            serde_json::from_str(&decoded).map_err(|e| format!("Full JSON parse error: {}", e))?;
+        let _ = session.eval(&format!("window.__MASCOT_BRIDGE__.cleanup('{}');", nonce));
+        return parse_bridge_payload(val);
     }
 
     Err(format!(
-        "Action '{}' timed out after {}ms waiting for bridge response",
-        action, timeout_ms
+        "Action '{}' received unexpected bridge title payload",
+        action
     ))
 }
 
@@ -8470,5 +8575,36 @@ mod tests {
         assert_eq!(resolve_session_status_flags(true, false, false), (true, false, false));
         // 前面フォーカス中（visible=true, minimized=false, focused=true）
         assert_eq!(resolve_session_status_flags(true, false, true), (true, true, false));
+    }
+
+    #[test]
+    fn test_bridge_title_router_ignores_normal_titles_and_routes_by_nonce() {
+        let router = BridgeTitleRouter::new();
+        // 通常ページタイトルは完全に無視されること (Issue #124)
+        assert!(!router.deliver("Google Gemini"));
+        assert!(!router.deliver("会話タイトル - Google Gemini"));
+        assert!(!router.deliver("Muse AI - Session"));
+
+        // 登録済み nonce へ応答が届き、直後に通常タイトルが割り込んでも破壊されないこと
+        let mut rx1 = router.register("res:n1");
+        assert!(!router.deliver("Google Gemini"));
+        assert!(router.deliver("__MASCOT_RES__:n1:%7B%22ok%22%3Atrue%7D"));
+        assert!(!router.deliver("Google Gemini"));
+        assert_eq!(
+            rx1.try_recv().unwrap(),
+            "__MASCOT_RES__:n1:%7B%22ok%22%3Atrue%7D"
+        );
+
+        // 応答が先に到着した場合もバッファ経由で取りこぼさないこと
+        assert!(router.deliver("__MASCOT_CHUNK__:n2:0:abc"));
+        let mut rx_chunk = router.register("chunk:n2:0");
+        assert_eq!(rx_chunk.try_recv().unwrap(), "__MASCOT_CHUNK__:n2:0:abc");
+
+        // タイムアウト時の cancel でスロットが確実に掃除されること
+        let _rx_timeout = router.register("res:n3");
+        router.cancel("res:n3");
+        let g = router.inner.lock().unwrap();
+        assert!(!g.waiters.contains_key("res:n3"));
+        assert!(!g.buffered.contains_key("res:n3"));
     }
 }

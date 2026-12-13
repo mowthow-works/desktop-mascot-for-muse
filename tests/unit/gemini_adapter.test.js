@@ -364,4 +364,26 @@ describe('bridge_core.js + gemini_adapter.js Stage 3 Suite (Issue #97)', () => {
     expect(metaFailed.delivery_status).toBe('failed');
     expect(metaFailed.delivery_detail).toContain('問題が発生しました');
   });
+
+  it('cleanup(nonce) (Issue #124): 別 nonce の応答タイトルや通常ページタイトルを上書き破壊しないこと', () => {
+    const bridge = mountGeminiBridge('https://gemini.google.com/app/conv-124');
+    window.__MASCOT_STORE__['nonce-old'] = 'encoded-old';
+    window.__MASCOT_STORE__['nonce-new'] = 'encoded-new';
+
+    // 1. 別 nonce の応答タイトルが表示中のときに古い nonce の cleanup が走っても上書きしない
+    document.title = '__MASCOT_RES__:nonce-new:%7B%22ok%22%3Atrue%7D';
+    bridge.cleanup('nonce-old');
+    expect(window.__MASCOT_STORE__['nonce-old']).toBeUndefined();
+    expect(document.title).toBe('__MASCOT_RES__:nonce-new:%7B%22ok%22%3Atrue%7D');
+
+    // 2. 自身の nonce と一致するタイトルのみ既定タイトルへ戻す
+    bridge.cleanup('nonce-new');
+    expect(window.__MASCOT_STORE__['nonce-new']).toBeUndefined();
+    expect(document.title).toBe('Gemini - Session');
+
+    // 3. 通常ページタイトルは cleanup で上書きしない
+    document.title = '会話タイトル - Google Gemini';
+    bridge.cleanup('nonce-new');
+    expect(document.title).toBe('会話タイトル - Google Gemini');
+  });
 });
