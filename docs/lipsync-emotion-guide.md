@@ -22,7 +22,7 @@
 ### 動画：Google Flow で感情ベース絵を作る
 設定画面で感情ベース絵（emotion_happy_base.png）を選び、「専用プロンプトをコピー」でプロンプトをコピーします。Google Flow で元の絵（close.png）を開き、コピーしたプロンプトを貼って生成し、できた絵をダウンロードします。最後に設定画面の「パーツを切り出す画像を選択する」で、ダウンロードした画像を読み込みます。
 
-https://github.com/user-attachments/assets/e8c082c6-4391-456b-9e98-4c77d183b010
+https://github.com/user-attachments/assets/e9bd54fc-7fcd-4075-906c-82a1f71cf3ff
 
 ### 動画：感情ベース絵の保存から実機確認まで
 感情ベース絵を選択し、点滅比較、口パク重ね確認、感情ベース絵を保存、「この感情を実機確認」までの流れです。
