@@ -31,7 +31,7 @@ Muse（パーソナルAIエージェント `https://muse.ai`）の Windows 向�
 
 感情タグで、声・表情アニメーション・枠の光が連動します（happy / surprised / gentle / sad / serious / neutral）。
 
-![感情表現デモ動画](https://github.com/mowthow-works/desktop-mascot-for-muse/raw/dev/v2.0.0/docs/emotion-6-combined.mp4)
+![感情表現デモ動画](https://raw.githubusercontent.com/mowthow-works/desktop-mascot-for-muse/dev/v2.0.0/docs/emotion-6-combined.mp4)
 
 ---
 
