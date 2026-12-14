@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const indexHtml = fs.readFileSync(path.resolve(__dirname, '../../src/index.html'), 'utf-8');
 const sttAudioJs = fs.readFileSync(path.resolve(__dirname, '../../src/stt_audio.js'), 'utf-8');
+const emotionTagsJs = fs.readFileSync(path.resolve(__dirname, '../../src/emotion_tags.js'), 'utf-8');
 const mainJs = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf-8');
 
 describe('main.js UI Logic & Regression Suite', () => {
@@ -3051,6 +3052,167 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(bubble.classList.contains('hidden')).toBe(true);
   });
 
+  it('Issue #117 (P1) & #119: 返信確定後は1.5秒二重デバウンスなしで即時合成開始し、先頭チャンク短縮＋合成完了直後に maxWaitSec=60 で再生ターン取得すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.played = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      return origImpl(cmd, args);
+    });
+
+    await vi.advanceTimersByTimeAsync(2200);
+
+    const inputField = document.getElementById('mascot-input-field');
+    const btnSend = document.getElementById('btn-mascot-input-send');
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleText = document.getElementById('mascot-bubble-text');
+
+    // マスコット入力バーから送信
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+    inputField.value = '返信待ち中に入力バーを開き直すテスト';
+    btnSend.click();
+    await vi.advanceTimersByTimeAsync(100);
+
+    // 返信が到着して確定するタイミングで、ユーザーが入力バーを再度開いていたケース
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'assistant', text: '入力バーを閉じた瞬間に表示されるべき返信です！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    // 入力バー展開中はまだ吹き出しを出さない
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+      // Issue #119: 再生ターン取得は先頭チャンク合成完了前には呼ばれないこと（合成中リース空消費の防止）
+      expect(invokeMock).not.toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.anything()
+      );
+
+      // 1チャンク目完了で maxWaitSec=60 の再生ターン取得→再生開始＆2チャンク目が先読み送信されること
+      pendingSynth[0].resolve('data:audio/wav;base64,UklGRg==');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.objectContaining({
+          engine: 'speech_cpp',
+          priority: 'reply',
+          maxWaitSec: 60,
+        })
+      );
+      expect(playedAudios.length).toBe(1);
+      expect(pendingSynth.length).toBe(2);
+      expect(pendingSynth[1].args.text).toBe('どこで待ち時間が発生しているのか順番に調べてみるね。');
+
+      // 2チャンク目完了＋1チャンク目再生終了で3チャンク目が先読み送信されること
+      pendingSynth[1].resolve('data:audio/wav;base64,UklGRg==');
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pendingSynth.length).toBe(3);
+      expect(pendingSynth[2].args.text).toBe('結果がまとまったら、わかりやすい表にして報告するから少しだけ待っててね。');
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #120: 裏側セッション(visible=true, focused=false)でも入力バーにチャット名を表示し、マスコット起点送信の返信を吹き出し表示＆消費後はIssue #29抑止を維持すること', async () => {
+    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
+      initialChatTitle: '裏側セッション検証チャット',
+    });
+    let sessionFocused = false;
+    state.sessionVisible = true;
+
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_session_status') {
+        return {
+          exists: true,
+          visible: state.sessionVisible,
+          focused: sessionFocused,
+          minimized: false,
+          url: 'https://muse.ai/?__pwa=1',
+        };
+      }
+      if (cmd === 'send_chat_message') return { success: true };
+      if (cmd === 'get_delivery_status') {
+        return { total_count: 2, assistant_count: 1, user_count: 1, last_user_index: 1, last_assistant_index: 0, delivery_status: 'ok' };
+      }
+      return origImpl(cmd, args);
+    });
+
+    // 初回ベースライン同期＋3秒ポーリング通過（isSessionVisible=true, isSessionFocused=false が確定）
+    await vi.advanceTimersByTimeAsync(3200);
+
+    const inputHeader = document.getElementById('mascot-input-chat-header');
+    const inputChatName = document.getElementById('mascot-input-chat-name');
+    const inputField = document.getElementById('mascot-input-field');
+    const btnSend = document.getElementById('btn-mascot-input-send');
+    const bubble = document.getElementById('mascot-bubble');
+    const bubbleText = document.getElementById('mascot-bubble-text');
+
+    // 1. 入力バー展開時に即時再同期され、裏側セッション状態でもチャット名が表示されること
+    invokeMock.mockClear();
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invokeMock).toHaveBeenCalledWith('get_session_status');
+    expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
+    expect(inputHeader.classList.contains('hidden')).toBe(false);
+    expect(inputChatName.textContent).toBe('裏側セッション検証チャット');
+
+    // 2. マスコット入力バーから送信した返信は裏側セッション状態でも吹き出し表示されること
+    inputField.value = 'TTSのキューイングテストしたいので何か話して';
+    btnSend.click();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(invokeMock).toHaveBeenCalledWith('send_chat_message', {
+      text: 'TTSのキューイングテストしたいので何か話して',
+    });
+
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'user', text: 'TTSのキューイングテストしたいので何か話して' },
+      { role: 'assistant', text: '了解！裏側セッションでもちゃんと届いたよ！' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(bubbleText.textContent).toContain('了解！裏側セッションでもちゃんと届いたよ！');
+
+    // 3. マスコット起点フラグは返信表示で消費済みのため、続くセッション側手動送信由来の返信は Issue #29 どおり抑止されること
+    bubble.classList.add('hidden');
+    state.messages = [
+      ...state.messages,
+      { role: 'user', text: 'セッション側から手動送信' },
+      { role: 'assistant', text: 'これは裏側セッション手動送信への返信です' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+
+    // 4. セッション前面フォーカス遷移時はマスコット起点フラグが即座に解除されること
+    document.getElementById('btn-mascot-quick-input').click();
+    await vi.advanceTimersByTimeAsync(50);
+    inputField.value = 'フォーカス解除テスト';
+    btnSend.click();
+    await vi.advanceTimersByTimeAsync(100);
+    sessionFocused = true;
+    eventListeners['session-visibility-changed']?.({ payload: true });
+    sessionFocused = false;
+    state.messages = [
+      ...state.messages,
+      { role: 'assistant', text: 'フォーカス解除後の返信は抑止されるべき' },
+    ];
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+  });
+
   it('Issue #120: マスコット起点返信の確定時に入力バー展開中でも既読消費せず、入力バーを閉じた瞬間に吹き出し表示すること', async () => {
     const { invokeMock, state } = bootMascotForChatTitle({
       initialChatTitle: '既読保護テスト',
@@ -3095,5 +3257,1411 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     await vi.advanceTimersByTimeAsync(2500);
     expect(bubble.classList.contains('hidden')).toBe(false);
     expect(bubbleText.textContent).toContain('入力バーを閉じた瞬間に表示されるべき返信です！');
+  });
+
+  it('Issue #119: reply が待機上限タイムアウト(status=skipped)時は無ロック被せ再生・リトライ・後続チャンク合成を行わず吹き出し表示を維持すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Skipped非被せ検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const synthCalls = [];
+      let nextChatText = '初期メッセージ';
+      let avatarState = 'idle';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: avatarState, statusText: 'リンク済み', chat_title: 'Skipped非被せ検証' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          synthCalls.push(args);
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return {
+            status: 'skipped',
+            lease_id: null,
+            expires_in_sec: null,
+            preempted: false,
+            fallback_play: false,
+          };
+        }
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      nextChatText =
+        '最初のチャンクです。相手が60秒以上話し続けていたため、待機上限でスキップされるべき長文返信のテストです。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      const acquireCalls = invokeMock.mock.calls.filter(([c]) => c === 'acquire_tts_playback_turn');
+      expect(acquireCalls.length).toBe(1);
+      expect(acquireCalls[0][1]).toEqual(
+        expect.objectContaining({
+          engine: 'speech_cpp',
+          priority: 'reply',
+          maxWaitSec: 60,
+        })
+      );
+      // 音声は一切再生されず、2チャンク目の無駄な合成も行われない
+      expect(playedAudios.length).toBe(0);
+      expect(synthCalls.length).toBe(1);
+      // 吹き出し表示は維持される
+      const bubble = document.getElementById('mascot-bubble');
+      const bubbleText = document.getElementById('mascot-bubble-text');
+      expect(bubble.classList.contains('hidden')).toBe(false);
+      expect(bubbleText.textContent).toContain('最初のチャンクです');
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #119: watch_tts_playback_turn の preempted=true で即時停止し、watch 失敗時は renew 2連続失敗でフェイルセーフ停止すること', async () => {
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Watch監視テスト',
+      });
+      const pendingWatch = [];
+      let mode = 'watch_preempt';
+      let leaseCounter = 0;
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: {
+              touch_reactions: ['こんにちは、今日はいい天気だね！'],
+              default_idle_quotes: ['待機中だよ！'],
+            },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          leaseCounter += 1;
+          return {
+            status: 'acquired',
+            lease_id: `watch-lease-${leaseCounter}`,
+            expires_in_sec: 15,
+            preempted: false,
+            fallback_play: false,
+          };
+        }
+        if (cmd === 'watch_tts_playback_turn') {
+          if (mode === 'watch_preempt') {
+            return new Promise((resolve) => {
+              pendingWatch.push({ args, resolve });
+            });
+          }
+          throw new Error('watch stream disconnected');
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          if (mode === 'renew_fail') {
+            throw new Error('speech-host unreachable');
+          }
+          return { ok: true, preempted: false, expires_in_sec: 12 };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return [];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. アバタークリックで monologue 発話開始 → watch ロングポーリングが張られる
+      const avatarContainer = document.getElementById('avatar-container');
+      const triggerTouchReaction = async () => {
+        avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+        await vi.advanceTimersByTimeAsync(350);
+      };
+      await triggerTouchReaction();
+
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].paused).toBe(false);
+      expect(pendingWatch.length).toBe(1);
+      expect(pendingWatch[0].args).toEqual({
+        leaseId: 'watch-lease-1',
+        timeoutSec: 10,
+      });
+
+      // 5秒 renew タイマーを待たず、watch が preempted=true を返した瞬間に即時停止＋リース解放されること
+      pendingWatch[0].resolve({
+        status: 'preempted',
+        preempted: true,
+        expires_in_sec: 0.95,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios[0].paused).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({
+          leaseId: 'watch-lease-1',
+          engine: 'speech_cpp',
+        })
+      );
+
+      // 2. watch が通信失敗した状態で、renew 1回失敗では継続し、2連続失敗でフェイルセーフ停止すること
+      mode = 'renew_fail';
+      await vi.advanceTimersByTimeAsync(200);
+      await triggerTouchReaction();
+
+      expect(playedAudios.length).toBe(2);
+      expect(playedAudios[1].paused).toBe(false);
+
+      // 5秒経過（1回目 renew 失敗）→ まだ一時障害扱いで再生継続
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(playedAudios[1].paused).toBe(false);
+
+      // さらに5秒経過（2回目連続 renew 失敗）→ フェイルセーフで停止＋リース解放
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(playedAudios[1].paused).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({
+          leaseId: 'watch-lease-2',
+          engine: 'speech_cpp',
+        })
+      );
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #119: 2体同時発話（Muse実体＋Geminiピア共有調停）でバージイン＆15秒超長文reply待機中に同時再生数が常に1以下であること', async () => {
+    const playedAudios = [];
+    let currentPlaying = 0;
+    let maxConcurrentPlaying = 0;
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.counted = false;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        if (!this.counted) {
+          this.counted = true;
+          currentPlaying += 1;
+          if (currentPlaying > maxConcurrentPlaying) maxConcurrentPlaying = currentPlaying;
+        }
+        return Promise.resolve();
+      }
+      pause() {
+        if (!this.paused) {
+          this.paused = true;
+          if (this.counted) {
+            this.counted = false;
+            currentPlaying = Math.max(0, currentPlaying - 1);
+          }
+        }
+      }
+      finishNormally() {
+        if (this.counted) {
+          this.counted = false;
+          currentPlaying = Math.max(0, currentPlaying - 1);
+        }
+        if (this.listeners.ended) this.listeners.ended();
+      }
+    };
+
+    // Muse 実体と Gemini ピアが共有するインメモリ調停器
+    let activeLease = null; // { leaseId, clientId, priority, preempted }
+    let leaseSeq = 0;
+    const watchWaiters = new Map(); // leaseId -> resolve[]
+    const acquireWaiters = []; // { clientId, priority, resolve }
+
+    const wakeWatchers = (leaseId, payload) => {
+      const list = watchWaiters.get(leaseId) || [];
+      watchWaiters.delete(leaseId);
+      for (const r of list) r(payload);
+    };
+    const grantNextIfFree = () => {
+      if (activeLease || acquireWaiters.length === 0) return;
+      const next = acquireWaiters.shift();
+      leaseSeq += 1;
+      activeLease = {
+        leaseId: `dual-lease-${leaseSeq}`,
+        clientId: next.clientId,
+        priority: next.priority,
+        preempted: false,
+      };
+      next.resolve({
+        status: 'acquired',
+        lease_id: activeLease.leaseId,
+        expires_in_sec: 15,
+        preempted: false,
+        fallback_play: false,
+      });
+    };
+    const coordAcquire = (clientId, priority) => {
+      if (!activeLease && acquireWaiters.length === 0) {
+        leaseSeq += 1;
+        activeLease = {
+          leaseId: `dual-lease-${leaseSeq}`,
+          clientId,
+          priority,
+          preempted: false,
+        };
+        return Promise.resolve({
+          status: 'acquired',
+          lease_id: activeLease.leaseId,
+          expires_in_sec: 15,
+          preempted: false,
+          fallback_play: false,
+        });
+      }
+      if (priority === 'reply' && activeLease && activeLease.priority === 'monologue' && !activeLease.preempted) {
+        activeLease.preempted = true;
+        wakeWatchers(activeLease.leaseId, {
+          status: 'preempted',
+          preempted: true,
+          expires_in_sec: 0.9,
+        });
+      }
+      return new Promise((resolve) => {
+        acquireWaiters.push({ clientId, priority, resolve });
+      });
+    };
+    const coordRelease = (leaseId) => {
+      if (activeLease && activeLease.leaseId === leaseId) {
+        activeLease = null;
+        wakeWatchers(leaseId, { status: 'expired', preempted: false, expires_in_sec: null });
+        grantNextIfFree();
+      }
+    };
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: '2体同時発話ゼロ重なり検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      let nextChatText = '初期メッセージ';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 60,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: {
+              touch_reactions: ['むにゅ、独り言だよー。'],
+              default_idle_quotes: ['待機中だよ！'],
+            },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: '2体同時発話ゼロ重なり検証' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return coordAcquire('muse', args.priority);
+        }
+        if (cmd === 'watch_tts_playback_turn') {
+          if (!activeLease || activeLease.leaseId !== args.leaseId) {
+            return { status: 'expired', preempted: false, expires_in_sec: null };
+          }
+          if (activeLease.preempted) {
+            return { status: 'preempted', preempted: true, expires_in_sec: 0.9 };
+          }
+          return new Promise((resolve) => {
+            const arr = watchWaiters.get(args.leaseId) || [];
+            arr.push(resolve);
+            watchWaiters.set(args.leaseId, arr);
+          });
+        }
+        if (cmd === 'renew_tts_playback_turn') {
+          if (!activeLease || activeLease.leaseId !== args.leaseId) {
+            return { ok: false, preempted: false, expires_in_sec: null };
+          }
+          return { ok: true, preempted: activeLease.preempted, expires_in_sec: 12 };
+        }
+        if (cmd === 'release_tts_playback_turn') {
+          coordRelease(args.leaseId);
+          return true;
+        }
+        if (cmd === 'cancel_speech_tts') return [];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Phase 1: Muse が monologue 再生開始
+      const avatarContainer = document.getElementById('avatar-container');
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      await vi.advanceTimersByTimeAsync(350);
+      expect(playedAudios.length).toBe(1);
+      expect(currentPlaying).toBe(1);
+
+      // Phase 2: Gemini が 20 秒級の長文 reply を開始 → Muse の monologue が watch で即座にバージイン停止
+      const geminiTurnPromise = coordAcquire('gemini', 'reply');
+      await vi.advanceTimersByTimeAsync(30);
+      const geminiTurn = await geminiTurnPromise;
+      expect(geminiTurn.status).toBe('acquired');
+      expect(playedAudios[0].paused).toBe(true);
+      expect(currentPlaying).toBe(0);
+
+      // Gemini が実再生開始（currentPlaying = 1）
+      currentPlaying += 1;
+      if (currentPlaying > maxConcurrentPlaying) maxConcurrentPlaying = currentPlaying;
+
+      // Phase 3: Gemini 再生中に Muse へ reply が到着（18秒間 Gemini が話し続ける）
+      nextChatText = 'Geminiの話が終わってから順番に喋るよ！重ならないことを確認するよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(18000);
+
+      // 18秒経過しても Gemini が保持中なので Muse の reply は被せて再生していないこと！
+      expect(playedAudios.length).toBe(1);
+      expect(maxConcurrentPlaying).toBe(1);
+
+      // Phase 4: Gemini が20秒再生完了してリース解放 → Muse の reply が順番待ちから即時再生開始
+      currentPlaying -= 1;
+      coordRelease(geminiTurn.lease_id);
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(playedAudios.length).toBe(2);
+      expect(currentPlaying).toBe(1);
+      expect(maxConcurrentPlaying).toBe(1);
+
+      // Muse の reply（2チャンク）をすべて正常終了してクリーンアップ
+      playedAudios[1].finishNormally();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playedAudios.length).toBe(3);
+      expect(currentPlaying).toBe(1);
+      expect(maxConcurrentPlaying).toBe(1);
+
+      playedAudios[2].finishNormally();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(currentPlaying).toBe(0);
+      expect(maxConcurrentPlaying).toBe(1);
+    } finally {
+      window.Audio = origAudio;
+    }
+  });
+
+  it('Issue #118: PCM ストリーミングは 200ms プリバッファ到達で合成完了前に再生開始し、閉じ括弧付き句点後に 180ms 無音ポーズを挟み最終チャンクは 0ms とすること', async () => {
+    const scheduledSources = [];
+    const origAudioContext = window.AudioContext;
+    const origWebkitAudioContext = window.webkitAudioContext;
+
+    class MockAudioContext {
+      constructor() {
+        this.currentTime = 0;
+        this.state = 'running';
+        this.destination = { kind: 'destination' };
+      }
+      resume() {
+        return Promise.resolve();
+      }
+      createGain() {
+        return {
+          gain: { value: 1 },
+          connect() {},
+          disconnect() {},
+        };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 512,
+          smoothingTimeConstant: 0.45,
+          connect() {},
+          disconnect() {},
+          getByteTimeDomainData(arr) {
+            arr.fill(128);
+          },
+        };
+      }
+      createBuffer(channels, length, sampleRate) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+        };
+      }
+      createBufferSource() {
+        const src = {
+          buffer: null,
+          startedAt: null,
+          stopped: false,
+          onended: null,
+          connect() {},
+          disconnect() {},
+          start(when) {
+            this.startedAt = when;
+            scheduledSources.push(this);
+          },
+          stop() {
+            this.stopped = true;
+          },
+          triggerEnded() {
+            if (this.onended) this.onended();
+          },
+        };
+        return src;
+      }
+    }
+
+    const makePcmBase64 = (ms, sampleRate = 48000, amplitude = 1000) => {
+      const samples = Math.round((sampleRate * ms) / 1000);
+      const buf = new Uint8Array(samples * 2);
+      const dv = new DataView(buf.buffer);
+      for (let i = 0; i < samples; i++) {
+        dv.setInt16(i * 2, amplitude, true);
+      }
+      let bin = '';
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      return btoa(bin);
+    };
+
+    window.AudioContext = MockAudioContext;
+    window.webkitAudioContext = MockAudioContext;
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'PCMストリーミング検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const pendingStreams = [];
+      let nextChatText = '初期メッセージ';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: 'PCMストリーミング検証' };
+        }
+        if (cmd === 'synthesize_tts_stream') {
+          return new Promise((resolve) => {
+            pendingStreams.push({ args, resolve });
+          });
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return {
+            status: 'acquired',
+            lease_id: 'stream-lease-1',
+            expires_in_sec: 15,
+            preempted: false,
+            fallback_play: false,
+          };
+        }
+        if (cmd === 'watch_tts_playback_turn') {
+          return new Promise(() => {});
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return [];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 閉じ括弧付き句点「。」を含む 2 文（先頭チャンク上限 24 字超で 2 チャンク分割される長さ）を送信
+      nextChatText = '「最初の少し長めのテスト文だよ。」次の確認用テスト文も続けて話すよ。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(pendingStreams.length).toBe(1);
+      const s0 = pendingStreams[0];
+      expect(s0.args.text).toBe('「最初の少し長めのテスト文だよ。」');
+
+      // 100ms 分のみ到着 → 200ms プリバッファ未満なのでまだターン取得も再生開始もしない
+      eventListeners['tts-pcm-chunk']({
+        payload: { stream_id: s0.args.streamId, event_type: 'meta', sample_rate: 48000 },
+      });
+      eventListeners['tts-pcm-chunk']({
+        payload: {
+          stream_id: s0.args.streamId,
+          event_type: 'chunk',
+          sample_rate: 48000,
+          seq: 0,
+          pcm_b64: makePcmBase64(100),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(invokeMock).not.toHaveBeenCalledWith('acquire_tts_playback_turn', expect.anything());
+      expect(scheduledSources.length).toBe(0);
+
+      // さらに 120ms 到着（合計 220ms >= 200ms）→ 合成完了前でもターン取得＆即時再生開始されること！
+      eventListeners['tts-pcm-chunk']({
+        payload: {
+          stream_id: s0.args.streamId,
+          event_type: 'chunk',
+          sample_rate: 48000,
+          seq: 1,
+          pcm_b64: makePcmBase64(120),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.objectContaining({ engine: 'speech_cpp', priority: 'reply', maxWaitSec: 60 })
+      );
+      expect(scheduledSources.length).toBe(2);
+      expect(scheduledSources[0].buffer.sampleRate).toBe(48000);
+      expect(scheduledSources[0].startedAt).toBeGreaterThanOrEqual(0.02);
+
+      // 1文目ストリーム完了 → 「。」閉じ括弧透過で 180ms 無音バッファ（8640 samples）が連結され、2文目が開始
+      eventListeners['tts-pcm-chunk']({
+        payload: { stream_id: s0.args.streamId, event_type: 'end', total_pcm_bytes: 21120 },
+      });
+      s0.resolve({
+        sample_rate: 48000,
+        chunk_count: 2,
+        total_pcm_bytes: 21120,
+        audio_duration_ms: 220,
+        elapsed_ms: 90,
+        first_chunk_ms: 50,
+        skipped: false,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+
+      // 3つ目のソースが 180ms 無音ポーズ（8640 samples, 全要素 0）であること
+      expect(scheduledSources.length).toBe(3);
+      expect(scheduledSources[2].buffer.length).toBe(Math.round(48000 * 0.18));
+      expect(scheduledSources[2].buffer.getChannelData(0)[0]).toBe(0);
+
+      // 2文目（最終チャンク）を完了 → 末尾に無音ポーズ（0ms）は追加されない
+      expect(pendingStreams.length).toBe(2);
+      const s1 = pendingStreams[1];
+      expect(s1.args.text).toBe('次の確認用テスト文も続けて話すよ。');
+      eventListeners['tts-pcm-chunk']({
+        payload: {
+          stream_id: s1.args.streamId,
+          event_type: 'chunk',
+          sample_rate: 48000,
+          seq: 0,
+          pcm_b64: makePcmBase64(150),
+        },
+      });
+      s1.resolve({
+        sample_rate: 48000,
+        chunk_count: 1,
+        total_pcm_bytes: 14400,
+        audio_duration_ms: 150,
+        elapsed_ms: 60,
+        first_chunk_ms: 40,
+        skipped: false,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(scheduledSources.length).toBe(4);
+
+      // 全ソース終了でリースが解放されること
+      for (const src of scheduledSources) src.triggerEnded();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({ leaseId: 'stream-lease-1', engine: 'speech_cpp' })
+      );
+    } finally {
+      window.AudioContext = origAudioContext;
+      window.webkitAudioContext = origWebkitAudioContext;
+    }
+  });
+
+  it('Issue #118: seq 欠落時は worker キャンセル後に一括 WAV へフォールバックし、RTFx<1.05 継続時はセッション中フォールバックすること', async () => {
+    const playedFallbackAudios = [];
+    const origAudio = window.Audio;
+    const origAudioContext = window.AudioContext;
+    const origWebkitAudioContext = window.webkitAudioContext;
+
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.listeners = {};
+        playedFallbackAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    };
+
+    class MockAudioContext {
+      constructor() {
+        this.currentTime = 0;
+        this.state = 'running';
+        this.destination = {};
+      }
+      createGain() {
+        return { gain: { value: 1 }, connect() {}, disconnect() {} };
+      }
+      createBuffer(channels, length, sampleRate) {
+        const data = new Float32Array(length);
+        return { numberOfChannels: channels, length, sampleRate, duration: length / sampleRate, getChannelData: () => data };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null,
+          connect() {},
+          disconnect() {},
+          start() {
+            queueMicrotask(() => {
+              if (this.onended) this.onended();
+            });
+          },
+          stop() {},
+        };
+      }
+    }
+
+    const tinyPcmB64 = btoa(String.fromCharCode(0, 0, 1, 0, 0, 0, 1, 0));
+    window.AudioContext = MockAudioContext;
+    window.webkitAudioContext = MockAudioContext;
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'フォールバック検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      let nextChatText = '初期メッセージ';
+      let mode = 'seq_mismatch';
+      let streamCallCount = 0;
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: 'フォールバック検証' };
+        }
+        if (cmd === 'synthesize_tts_stream') {
+          streamCallCount += 1;
+          if (mode === 'seq_mismatch') {
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'chunk', sample_rate: 48000, seq: 0, pcm_b64: tinyPcmB64 },
+            });
+            // seq=1 を飛ばして seq=2 を送出 → 欠落検知で cancel + WAV フォールバック
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'chunk', sample_rate: 48000, seq: 2, pcm_b64: tinyPcmB64 },
+            });
+            return { sample_rate: 48000, chunk_count: 2, total_pcm_bytes: 16, audio_duration_ms: 100, elapsed_ms: 50, skipped: false };
+          }
+          // slow RTFx (1000ms audio / 1500ms synth = 0.67 < 1.05)
+          eventListeners['tts-pcm-chunk']({
+            payload: { stream_id: args.streamId, event_type: 'chunk', sample_rate: 48000, seq: 0, pcm_b64: tinyPcmB64 },
+          });
+          eventListeners['tts-pcm-chunk']({
+            payload: { stream_id: args.streamId, event_type: 'end', total_pcm_bytes: 96000 },
+          });
+          return { sample_rate: 48000, chunk_count: 1, total_pcm_bytes: 96000, audio_duration_ms: 1000, elapsed_ms: 1500, skipped: false };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'fb-lease', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'watch_tts_playback_turn') return new Promise(() => {});
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return ['cancelled-req'];
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. seq 欠落 → worker cancel 送信＋一括 WAV フォールバックで再生されること
+      nextChatText = 'シーケンス欠落のテストだよ。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(invokeMock).toHaveBeenCalledWith(
+        'cancel_speech_tts',
+        expect.objectContaining({ requestId: expect.any(String) })
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ engine: 'speech_cpp', text: 'シーケンス欠落のテストだよ。' })
+      );
+      expect(playedFallbackAudios.length).toBe(1);
+      playedFallbackAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 2. RTFx 0.67 が 3 チャンク連続すると、4 チャンク目以降は自動的に一括 WAV 経路へ切り替わること
+      mode = 'slow_rtfx';
+      const streamCallsBefore = streamCallCount;
+      nextChatText = '一文目の遅い発話です。二文目の遅い発話です。三文目の遅い発話です。四文目は一括へ切替です。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      // 3 チャンク分のストリームで移動平均 RTFx < 1.05 を検知し、4 チャンク目は synthesize_tts_audio が呼ばれる
+      expect(streamCallCount - streamCallsBefore).toBe(3);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ engine: 'speech_cpp', text: '四文目は一括へ切替です。' })
+      );
+    } finally {
+      window.Audio = origAudio;
+      window.AudioContext = origAudioContext;
+      window.webkitAudioContext = origWebkitAudioContext;
+    }
+  });
+
+  it('Issue #100: speech_cpp は感情タグを保持しつつ吹き出し表示から除去し、外部ブリッジはタグを全ストリップ、limit-danger や 0% OFF 時は感情枠を上書きしないこと', async () => {
+    const origAudio = window.Audio;
+    const playedAudios = [];
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.listeners = {};
+        playedAudios.push(this);
+      }
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    };
+
+    try {
+      // emotion_tags.js を window.MascotEmotionTags へロードした状態で起動
+      window.eval(emotionTagsJs);
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: '感情演出検証',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      let engineMode = 'speech_cpp';
+      let emotionIntensity = 100;
+      let usagePercent = 80;
+      let nextChatText = '初期メッセージ';
+      const origImpl = invokeMock.getMockImplementation();
+
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_usage_limit') {
+          return { percent: usagePercent, reset_text: 'リセット: 明日' };
+        }
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: engineMode,
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: 'http://127.0.0.1:8080/tts',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+                emotion_expression_intensity: emotionIntensity,
+              },
+            },
+            quotes: { touch_reactions: ['はーい！'], default_idle_quotes: ['待機中だよ！'] },
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: '感情演出検証' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return 'data:audio/wav;base64,UklGRg==';
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'emo-lease-1', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. speech_cpp + 強さ100%: [happy] が TTS へ保持され、吹き出し表示からは除去され、枠に感情色が点灯
+      const avatarContainer = document.getElementById('avatar-container');
+      const bubbleText = document.getElementById('mascot-bubble-text');
+      nextChatText = '[happy] すごく嬉しいよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(bubbleText.textContent).toBe('すごく嬉しいよ！');
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ engine: 'speech_cpp', text: '[happy] すごく嬉しいよ！' })
+      );
+      expect(avatarContainer.dataset.emotionCategory).toBe('happy');
+      expect(avatarContainer.style.borderColor).not.toBe('');
+
+      playedAudios[0].listeners.ended();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 2. limit-danger（チャレンジ停止赤枠）中＋外部ブリッジ時はタグ全ストリップ＆赤枠保護（inline borderColor を上書きしない）
+      engineMode = 'external';
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: true, origin: 'automation', kind: 'captcha', reason: 'CAPTCHA検知' },
+      });
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      nextChatText = '[surprised] びっくりしたよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+
+      expect(invokeMock).toHaveBeenCalledWith(
+        'synthesize_tts_audio',
+        expect.objectContaining({ text: 'びっくりしたよ！' })
+      );
+      expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
+      expect(avatarContainer.style.borderColor).toBe('');
+
+      playedAudios[1].listeners.ended();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 3. 強さ 0% (OFF) 設定時は limit-danger 解除後でも感情枠を付けない
+      eventListeners['challenge-state-changed']({
+        payload: { blocked: false, origin: '', kind: 'none', reason: '' },
+      });
+      avatarContainer.classList.remove('limit-danger');
+      engineMode = 'speech_cpp';
+      emotionIntensity = 0;
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      nextChatText = '[happy] オフ設定のテストだよ！';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(avatarContainer.style.borderColor).toBe('');
+    } finally {
+      window.Audio = origAudio;
+      delete window.MascotEmotionTags;
+    }
+  });
+
+  it('Issue #128 案4 Phase 1a: preview-emotion-expression は TTS・吹き出しを伴わずに表示プレビューし、感情符トグル OFF と強度 0% を反映すること', async () => {
+    window.eval(emotionTagsJs);
+    const { invokeMock, eventListeners } = bootMascotForChatTitle({
+      initialChatTitle: '案4プレビュー検証',
+      initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(2200);
+      invokeMock.mockClear();
+
+      const avatarContainer = document.getElementById('avatar-container');
+      const lipsyncCanvas = document.getElementById('avatar-lipsync-canvas');
+      const bubble = document.getElementById('mascot-bubble');
+
+      // 1. happy プレビュー（感情符 ON / 強度 100%）→ TTS や吹き出しを起こさずに感情枠とキャンバスがアクティブ化
+      expect(typeof eventListeners['preview-emotion-expression']).toBe('function');
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 1200, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(avatarContainer.dataset.emotionCategory).toBe('happy');
+      expect(avatarContainer.style.borderColor).not.toBe('');
+      expect(lipsyncCanvas.classList.contains('is-active')).toBe(true);
+      expect(bubble.classList.contains('visible')).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalledWith('synthesize_tts_audio', expect.anything());
+
+      // 2. marks_enabled=false でも枠光・カテゴリ表示は維持されること
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'gentle', duration_ms: 1200, marks_enabled: false, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(avatarContainer.dataset.emotionCategory).toBe('gentle');
+      expect(avatarContainer.style.borderColor).not.toBe('');
+
+      // 3. intensity=0 では感情枠が付かないこと
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'surprised', duration_ms: 1200, marks_enabled: true, intensity: 0 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(avatarContainer.style.borderColor).toBe('');
+
+      // 4. neutral プレビューで速やかにクリーン復帰すること
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'neutral', duration_ms: 500, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(avatarContainer.style.borderColor).toBe('');
+    } finally {
+      delete window.MascotEmotionTags;
+    }
+  });
+
+  it('Issue #129 回帰: baseImg 描画不可時に目・口パーツだけを浮かさず、happy ベース切替直後も eye_close を重ねず、保存直後の pack 再読込完了を待つこと', async () => {
+    window.eval(emotionTagsJs);
+    const OrigImage = window.Image;
+    let mockCloseBroken = true;
+    let packCallCount = 0;
+    let resolveDelayedPack = null;
+
+    class MockLipsyncImage {
+      constructor() {
+        this.complete = false;
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+        this.width = 0;
+        this.height = 0;
+        this._src = '';
+      }
+      set src(val) {
+        this._src = val;
+        const isBroken = mockCloseBroken && String(val).includes('BROKEN_CLOSE');
+        Promise.resolve().then(() => {
+          this.complete = true;
+          this.naturalWidth = isBroken ? 0 : 512;
+          this.naturalHeight = isBroken ? 0 : 512;
+          this.width = this.naturalWidth;
+          this.height = this.naturalHeight;
+          if (typeof this.onload === 'function') this.onload();
+        });
+      }
+      get src() {
+        return this._src;
+      }
+      decode() {
+        return this.naturalWidth > 0 ? Promise.resolve() : Promise.reject(new Error('broken'));
+      }
+    }
+
+    const drawnSrcs = [];
+    const scaleCalls = [];
+    const origProtoGetContext = window.HTMLCanvasElement.prototype.getContext;
+    const fakeCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn((sx, sy) => scaleCalls.push([sx, sy])),
+      drawImage: vi.fn((img) => {
+        if (img && img.src) drawnSrcs.push(img.src);
+      }),
+      createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      fillRect: vi.fn(),
+      beginPath: vi.fn(),
+      ellipse: vi.fn(),
+      arc: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      bezierCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+    };
+    window.HTMLCanvasElement.prototype.getContext = () => fakeCtx;
+    window.Image = MockLipsyncImage;
+
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Issue129回帰',
+        initialMessages: [{ role: 'assistant', text: '初期' }],
+      });
+      const origImpl = invokeMock.getMockImplementation();
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_lipsync_pack') {
+          packCallCount += 1;
+          if (packCallCount === 1) {
+            // 1回目: close.png が壊れて描画不可、eye_close.png は正常
+            return {
+              ready_mode: 'parts',
+              close: 'data:image/png;base64,BROKEN_CLOSE',
+              eye_close: 'data:image/png;base64,VALID_EYE_CLOSE',
+              mouth_open: 'data:image/png;base64,VALID_MOUTH_OPEN',
+              emotion_parts: {},
+            };
+          }
+          // 2回目: settings-updated 経由の遅延リロード（close + emotion_happy_base ともに正常）
+          return new Promise((resolve) => {
+            resolveDelayedPack = () =>
+              resolve({
+                ready_mode: 'parts',
+                close: 'data:image/png;base64,VALID_CLOSE',
+                eye_close: 'data:image/png;base64,VALID_EYE_CLOSE',
+                eye_half: 'data:image/png;base64,VALID_EYE_HALF',
+                mouth_open: 'data:image/png;base64,VALID_MOUTH_OPEN',
+                emotion_parts: {
+                  emotion_happy_base: 'data:image/png;base64,VALID_HAPPY_BASE',
+                },
+              });
+          });
+        }
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(30);
+
+      // 1. close.png が描画不可のとき、eye_close / mouth_open だけを透過キャンバスへ浮かせて描画しないこと
+      drawnSrcs.length = 0;
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 500, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(120);
+      expect(drawnSrcs.some((s) => s.includes('VALID_EYE_CLOSE'))).toBe(false);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+
+      // 一度 neutral へ戻してクールダウン経過後に 2 回目の遷移を検証する
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'neutral', duration_ms: 500, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(1300);
+
+      // 2. 保存直後の settings-updated (loadLipsyncPack 実行中) に preview を呼ぶと、新 pack 完了後に emotion_happy_base で描画されること
+      mockCloseBroken = false;
+      drawnSrcs.length = 0;
+      scaleCalls.length = 0;
+      eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(typeof resolveDelayedPack).toBe('function');
+
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 1400, marks_enabled: true, intensity: 100 },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      // まだ pack ロード中なので emotion_happy_base は未描画
+      expect(drawnSrcs.some((s) => s.includes('VALID_HAPPY_BASE'))).toBe(false);
+
+      // pack ロード完了 → 自動でプレビュー開始し、emotion_happy_base が描かれ、切替直後 (45〜90ms) も eye_close が重ならないこと
+      resolveDelayedPack();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(drawnSrcs.some((s) => s.includes('VALID_HAPPY_BASE'))).toBe(true);
+
+      // emotion_happy_base 描画フレームに eye_close / eye_half が混入していないこと
+      const firstHappyIdx = drawnSrcs.findIndex((s) => s.includes('VALID_HAPPY_BASE'));
+      expect(firstHappyIdx).toBeGreaterThanOrEqual(0);
+      const afterHappy = drawnSrcs.slice(firstHappyIdx);
+      expect(afterHappy.some((s) => s.includes('VALID_EYE_CLOSE') || s.includes('VALID_EYE_HALF'))).toBe(false);
+
+      // zoom 補間が effIntensity に応じて 1.00〜1.05 の間で滑らかに変化していること（開始直後から 1.05 固定スナップでないこと）
+      expect(scaleCalls.length).toBeGreaterThan(0);
+      expect(scaleCalls[0][0]).toBeLessThan(1.045);
+      expect(Math.max(...scaleCalls.map(([sx]) => sx))).toBeGreaterThanOrEqual(1.045);
+
+      // lipsync_demo=false（基本設定プレビュー）では mouth_open が描かれないこと
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+
+      // 3. lipsync_demo=true（STEP 2 実機確認）では冒頭 450ms は閉じ口、その後 mouth_open が描かれ、末尾 650ms は再び閉じ口へ戻ること
+      await vi.advanceTimersByTimeAsync(2200);
+      drawnSrcs.length = 0;
+      eventListeners['preview-emotion-expression']({
+        payload: { category: 'happy', duration_ms: 2600, marks_enabled: true, intensity: 100, lipsync_demo: true },
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(drawnSrcs.some((s) => s.includes('VALID_HAPPY_BASE'))).toBe(true);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(900);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1100);
+      drawnSrcs.length = 0;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(drawnSrcs.some((s) => s.includes('VALID_MOUTH_OPEN'))).toBe(false);
+    } finally {
+      window.HTMLCanvasElement.prototype.getContext = origProtoGetContext;
+      window.Image = OrigImage;
+      delete window.MascotEmotionTags;
+    }
+  });
+
+  it('Issue #130: 同段落チャンクへの感情・TTS音声タグ引き継ぎ（改行・明示上書き・閉じタグ終了）と PCM ストリーミング実再生時刻への表情同期が機能すること', async () => {
+    window.eval(emotionTagsJs);
+    const OrigAudioCtx = window.AudioContext;
+    const pcmChunkB64 = Buffer.from(new Int16Array(24000).buffer).toString('base64'); // 48kHz で 500ms
+
+    const createdSources = [];
+    class MockAudioContext {
+      constructor() {
+        this.state = 'running';
+        this.currentTime = 0;
+        this.destination = {};
+      }
+      resume() { return Promise.resolve(); }
+      createGain() { return { gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }; }
+      createBuffer(_ch, len, sr) {
+        return { duration: len / sr, getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        const src = {
+          buffer: null,
+          onended: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }
+    }
+    window.AudioContext = MockAudioContext;
+
+    const synthTexts = [];
+    let nextChatText = '初期メッセージ';
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'Issue130回帰',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const origImpl = invokeMock.getMockImplementation();
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+                emotion_expression_intensity: 100,
+              },
+            },
+            quotes: {},
+          };
+        }
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: nextChatText }];
+        if (cmd === 'get_avatar_state') {
+          return { state: 'idle', statusText: 'リンク済み', chat_title: 'Issue130回帰' };
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'lease-130', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'synthesize_tts_stream') {
+          synthTexts.push(args.text);
+          // 即座に 500ms 分の PCM チャンクと end を返す（先読み合成を再現）
+          if (eventListeners['tts-pcm-chunk']) {
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'meta', sample_rate: 48000 },
+            });
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'chunk', seq: 0, sample_rate: 48000, pcm_b64: pcmChunkB64 },
+            });
+            eventListeners['tts-pcm-chunk']({
+              payload: { stream_id: args.streamId, event_type: 'end' },
+            });
+          }
+          return { audio_duration_ms: 500, elapsed_ms: 100, skipped: false };
+        }
+        return origImpl(cmd, args);
+      });
+
+      await vi.advanceTimersByTimeAsync(2200);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 1. 同段落 2 文（[serious] 引き継ぎ）＋ 改行後の別段落（neutral リセット）
+      const avatarContainer = document.getElementById('avatar-container');
+      nextChatText = '[serious] もう一度いくよ。これは大事な確認だから、しっかり見てね。\n次の段落は通常に戻るよ。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(2100);
+
+      expect(synthTexts.length).toBe(3);
+      expect(synthTexts[0]).toContain('[serious]');
+      expect(synthTexts[1]).toContain('[serious]');
+      expect(synthTexts[2]).not.toContain('[serious]');
+
+      // 先読み合成が完了した直後（Chunk 1 再生開始時点）では Chunk 3 の neutral で上書きされず serious を維持していること
+      expect(avatarContainer.dataset.emotionCategory).toBe('serious');
+
+      // 再生完了時刻（Chunk 1: 500ms + 180ms + Chunk 2: 500ms + 180ms = 1360ms）経過後に Chunk 3 の neutral へ切り替わること
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(avatarContainer.dataset.emotionCategory).toBe('neutral');
+
+      // 全ソース完了してクリーンアップ
+      createdSources.forEach((s) => { if (typeof s.onended === 'function') s.onended(); });
+      await vi.advanceTimersByTimeAsync(50);
+    } finally {
+      window.AudioContext = OrigAudioCtx;
+      delete window.MascotEmotionTags;
+    }
+  });
+
+  it('Issue #131: gentle/sad は eyeHalfBias=0 でジト目にならず、感情ベース絵配置時は eyeHalfBias をスキップしつつ通常まばたきを維持する', () => {
+    const emotionTagsCode = fs.readFileSync(path.resolve(__dirname, '../../src/emotion_tags.js'), 'utf-8');
+    const mainCode = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf-8');
+    try {
+      new Function(emotionTagsCode)();
+      const profiles = window.MascotEmotionTags.EMOTION_PROFILES;
+      expect(profiles.gentle.eyeHalfBias).toBe(0);
+      expect(profiles.sad.eyeHalfBias).toBe(0);
+      // 感情ベース絵／感情目パーツ配置時の eyeHalfBias スキップガードと、直前の通常まばたき処理が存在すること
+      expect(mainCode).toContain('if (lipsyncBlinkStartAt > 0)');
+      expect(mainCode).toContain('const hasCustomFaceForHalf = Boolean(');
+      expect(mainCode).toContain('if (!hasCustomFaceForHalf && intensity > 0 && (activeEmotionSpeaking || emotionPreviewActive) && prof && prof.eyeHalfBias > 0)');
+    } finally {
+      delete window.MascotEmotionTags;
+    }
   });
 });

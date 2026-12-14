@@ -2091,6 +2091,39 @@ pub struct LipsyncStatus {
     pub has_mouth_mid: bool,
     pub has_mouth_open: bool,
     pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
+    /// Issue #129 (案4 Phase 1b): avatars/lipsync/ 内の配置済み emotion_*.png 一覧
+    #[serde(default)]
+    pub emotion_part_files: Vec<String>,
+}
+
+fn validate_emotion_lipsync_delete_filename(raw: &str) -> Result<String, String> {
+    let valid = validate_lipsync_filename(raw)?;
+    if !valid.starts_with("emotion_") {
+        return Err("基本パーツは削除できません。削除できるのは emotion_*.png の感情パーツのみです。".to_string());
+    }
+    Ok(valid)
+}
+
+fn collect_emotion_part_files(dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for cat in ["happy", "gentle", "surprised", "sad", "serious"] {
+        for part in ["base", "brow", "eye", "mouth_close", "mouth", "blush"] {
+            let fname = format!("emotion_{}_{}.png", cat, part);
+            if dir.join(&fname).is_file() {
+                found.push(fname);
+            }
+        }
+    }
+    if dir.join("emotion_blush.png").is_file() {
+        found.push("emotion_blush.png".to_string());
+    }
+    for mark in ["note", "bang", "sweat", "focus"] {
+        let fname = format!("emotion_mark_{}.png", mark);
+        if dir.join(&fname).is_file() {
+            found.push(fname);
+        }
+    }
+    found
 }
 
 fn validate_lipsync_filename(raw: &str) -> Result<String, String> {
@@ -2179,6 +2212,8 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
         has_eye_close,
     );
 
+    let emotion_part_files = collect_emotion_part_files(dir);
+
     LipsyncStatus {
         has_close,
         has_small,
@@ -2191,6 +2226,7 @@ fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
         has_mouth_mid,
         has_mouth_open,
         ready_mode,
+        emotion_part_files,
     }
 }
 
@@ -2207,6 +2243,9 @@ pub struct LipsyncPack {
     pub mouth_small: Option<String>,
     pub mouth_mid: Option<String>,
     pub mouth_open: Option<String>,
+    /// Stage 3 (Issue #100) 案4 予約スロット: `emotion_<category>_<part>.png`（未配置時は空マップ）
+    #[serde(default)]
+    pub emotion_parts: std::collections::HashMap<String, String>,
 }
 
 fn load_lipsync_png_data_url(dir: &std::path::Path, candidates: &[&str]) -> Option<String> {
@@ -2238,6 +2277,28 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
     let mouth_mid = load_lipsync_png_data_url(dir, &["mouth_mid.png", "mouth_half.png"]);
     let mouth_open = load_lipsync_png_data_url(dir, &["mouth_open.png"]);
 
+    // Stage 3 / Issue #128 案4: 感情別追加パーツ・共通頬赤み・自作感情符を自動検出して一括プリロード
+    let mut emotion_parts = std::collections::HashMap::new();
+    for cat in ["happy", "gentle", "surprised", "sad", "serious"] {
+        for part in ["base", "brow", "eye", "mouth_close", "mouth", "blush"] {
+            let key = format!("emotion_{}_{}", cat, part);
+            let fname = format!("{}.png", key);
+            if let Some(data_url) = load_lipsync_png_data_url(dir, &[fname.as_str()]) {
+                emotion_parts.insert(key, data_url);
+            }
+        }
+    }
+    if let Some(data_url) = load_lipsync_png_data_url(dir, &["emotion_blush.png"]) {
+        emotion_parts.insert("emotion_blush".to_string(), data_url);
+    }
+    for mark in ["note", "bang", "sweat", "focus"] {
+        let key = format!("emotion_mark_{}", mark);
+        let fname = format!("{}.png", key);
+        if let Some(data_url) = load_lipsync_png_data_url(dir, &[fname.as_str()]) {
+            emotion_parts.insert(key, data_url);
+        }
+    }
+
     let ready_mode = determine_lipsync_ready_mode(
         close.is_some(),
         small.is_some(),
@@ -2262,6 +2323,7 @@ fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
         mouth_small,
         mouth_mid,
         mouth_open,
+        emotion_parts,
     }
 }
 
@@ -2277,6 +2339,42 @@ fn get_lipsync_status(app: AppHandle) -> Result<LipsyncStatus, String> {
     ensure_avatar_seeds(&app);
     let dir = get_writable_avatar_dir(&app).join("lipsync");
     Ok(inspect_lipsync_dir(&dir))
+}
+
+fn validate_preview_emotion_category(raw: &str) -> Result<String, String> {
+    let cat = raw.trim().to_ascii_lowercase();
+    match cat.as_str() {
+        "neutral" | "happy" | "gentle" | "surprised" | "sad" | "serious" => Ok(cat),
+        _ => Err(format!("未対応の感情カテゴリです: {}", raw)),
+    }
+}
+
+/// Issue #128 (案4 Phase 1a): 設定画面を開いている自プロバイダの main ウィンドウのみへ
+/// TTS 発話・吹き出しを伴わない純粋な感情表示プレビューを送出する。
+#[tauri::command]
+fn preview_emotion_expression(
+    app: AppHandle,
+    category: String,
+    duration_ms: Option<u64>,
+    marks_enabled: Option<bool>,
+    intensity: Option<u8>,
+    lipsync_demo: Option<bool>,
+) -> Result<bool, String> {
+    let valid_cat = validate_preview_emotion_category(&category)?;
+    let clamped_duration = duration_ms.unwrap_or(2400).clamp(500, 6000);
+    let clamped_intensity = intensity.map(|v| v.min(100));
+    if let Some(main_win) = app.get_webview_window("main") {
+        let payload = serde_json::json!({
+            "category": valid_cat,
+            "duration_ms": clamped_duration,
+            "marks_enabled": marks_enabled,
+            "intensity": clamped_intensity,
+            "lipsync_demo": lipsync_demo.unwrap_or(false),
+        });
+        let _ = main_win.emit("preview-emotion-expression", payload);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -2307,6 +2405,32 @@ fn save_lipsync_image(
     }
 
     Ok(inspect_lipsync_dir(&dir))
+}
+
+/// Issue #129 (案4 Phase 1b): 配置済みの感情パーツ（`emotion_*.png` のみ）を安全に個別削除する。
+/// 基本パーツ（`close.png`・`mouth_*.png`・`eye_*.png` 等）の誤削除はバックエンド側で物理拒否する。
+fn delete_emotion_lipsync_image_in_dir(dir: &std::path::Path, file_name: &str) -> Result<LipsyncStatus, String> {
+    let valid_name = validate_emotion_lipsync_delete_filename(file_name)?;
+    let target_path = dir.join(&valid_name);
+    if target_path.is_file() {
+        fs::remove_file(&target_path)
+            .map_err(|e| format!("感情パーツの削除に失敗しました: {}", e))?;
+    }
+    Ok(inspect_lipsync_dir(dir))
+}
+
+#[tauri::command]
+fn delete_emotion_lipsync_image(
+    app: AppHandle,
+    file_name: String,
+) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    let status = delete_emotion_lipsync_image_in_dir(&dir, &file_name)?;
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("settings-updated", ());
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -5226,6 +5350,49 @@ async fn synthesize_tts_audio(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| provider::current_provider().key.to_string());
 
+    // 内蔵 speech.cpp 共有ホスト（--speech-host）経由
+    if engine.as_deref() == Some("speech_cpp") {
+        let prio = if coord_on {
+            speech_core::TtsPriority::from_str_lossy(priority.as_deref())
+        } else {
+            speech_core::TtsPriority::Reply
+        };
+        let (voice, voice_path) = resolve_request_voice(voice);
+        let req = speech_core::SpeakRequest {
+            request_id: None,
+            client_id: effective_client,
+            caller_kind: speech_core::CallerKind::InternalMascot,
+            priority: prio,
+            text: clean_text,
+            voice,
+            instructions: caption,
+            max_wait_sec: if coord_on { max_wait_sec } else { None },
+            seed: None,
+            voice_path,
+            voice_caption: None,
+        };
+        let audio_opt = tokio::task::spawn_blocking(move || {
+            speech_host::client_synthesize(&req, speech_model.as_deref(), speech_device.as_deref())
+        })
+        .await
+        .map_err(|e| format!("speech.cpp TTS task failed: {}", e))??;
+
+        let Some(audio_bytes) = audio_opt else {
+            return Ok(String::new());
+        };
+        let mime = detect_audio_mime_type(&audio_bytes);
+        return Ok(format!(
+            "data:{};base64,{}",
+            mime,
+            BASE64_STANDARD.encode(&audio_bytes)
+        ));
+    }
+
+    // 外部ブリッジ互換（LocalTTSBridge：VOICEVOX / Irodori v4.1 等）
+    let raw_url = endpoint_url.unwrap_or_default();
+    let valid_url = validate_tts_endpoint_url(&raw_url)?;
+    let timeout = clamp_tts_timeout_sec(timeout_sec);
+
     let opts = TtsRequestOptions {
         voice,
         caption,
@@ -5254,9 +5421,212 @@ async fn synthesize_tts_audio(
     ))
 }
 
+#[derive(Serialize, Clone, Debug)]
+struct TtsPcmChunkPayload {
+    stream_id: String,
+    event_type: String, // "meta" | "chunk" | "end" | "skipped" | "error"
+    sample_rate: Option<u32>,
+    seq: Option<u64>,
+    pcm_b64: Option<String>,
+    total_pcm_bytes: Option<usize>,
+    message: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct TtsStreamSummary {
+    sample_rate: u32,
+    chunk_count: u64,
+    total_pcm_bytes: usize,
+    audio_duration_ms: f64,
+    elapsed_ms: f64,
+    first_chunk_ms: Option<f64>,
+    skipped: bool,
+}
+
+#[tauri::command]
+async fn synthesize_tts_stream(
+    app: AppHandle,
+    stream_id: String,
+    text: String,
+    priority: Option<String>,
+    client_id: Option<String>,
+    coordination_enabled: Option<bool>,
+    voice: Option<String>,
+    caption: Option<String>,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
+    request_id: Option<String>,
+) -> Result<TtsStreamSummary, String> {
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return Ok(TtsStreamSummary {
+            sample_rate: 48000,
+            chunk_count: 0,
+            total_pcm_bytes: 0,
+            audio_duration_ms: 0.0,
+            elapsed_ms: 0.0,
+            first_chunk_ms: None,
+            skipped: true,
+        });
+    }
+
+    let coord_on = coordination_enabled.unwrap_or(true);
+    let effective_client = client_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| provider::current_provider().key.to_string());
+    let prio_enum = if coord_on {
+        speech_core::TtsPriority::from_str_lossy(priority.as_deref())
+    } else {
+        speech_core::TtsPriority::Reply
+    };
+
+    let (voice, voice_path) = resolve_request_voice(voice);
+    let req = speech_core::SpeakRequest {
+        request_id: request_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        client_id: effective_client,
+        caller_kind: speech_core::CallerKind::InternalMascot,
+        priority: prio_enum,
+        text: clean_text,
+        voice,
+        instructions: caption,
+        max_wait_sec: None,
+        seed: None,
+        voice_path,
+        voice_caption: None,
+    };
+
+    let app_clone = app.clone();
+    let sid_clone = stream_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut sample_rate: u32 = 48000;
+        let mut chunk_count: u64 = 0;
+        let mut total_pcm_bytes: usize = 0;
+        let mut first_chunk_ms: Option<f64> = None;
+        let mut skipped = false;
+        let mut stream_err: Option<String> = None;
+
+        speech_host::client_synthesize_stream(
+            &req,
+            speech_model.as_deref(),
+            speech_device.as_deref(),
+            |ev| {
+                match ev {
+                    speech_core::SpeechStreamEvent::Meta { sample_rate: sr, .. } => {
+                        sample_rate = sr.max(8000);
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "meta".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: None,
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::Chunk { seq, pcm } => {
+                        if first_chunk_ms.is_none() {
+                            first_chunk_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        chunk_count = chunk_count.saturating_add(1);
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "chunk".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: Some(seq),
+                                pcm_b64: Some(pcm),
+                                total_pcm_bytes: None,
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::End { total_pcm_bytes: total, .. } => {
+                        total_pcm_bytes = total;
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "end".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: Some(total),
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::Skipped => {
+                        skipped = true;
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "skipped".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: None,
+                                message: None,
+                            },
+                        );
+                    }
+                    speech_core::SpeechStreamEvent::Error { message } => {
+                        stream_err = Some(message.clone());
+                        let _ = app_clone.emit(
+                            "tts-pcm-chunk",
+                            TtsPcmChunkPayload {
+                                stream_id: sid_clone.clone(),
+                                event_type: "error".to_string(),
+                                sample_rate: Some(sample_rate),
+                                seq: None,
+                                pcm_b64: None,
+                                total_pcm_bytes: None,
+                                message: Some(message),
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        if let Some(err_msg) = stream_err {
+            return Err(err_msg);
+        }
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let audio_duration_ms = if sample_rate > 0 {
+            ((total_pcm_bytes as f64) / 2.0 / (sample_rate as f64)) * 1000.0
+        } else {
+            0.0
+        };
+        Ok(TtsStreamSummary {
+            sample_rate,
+            chunk_count,
+            total_pcm_bytes,
+            audio_duration_ms,
+            elapsed_ms,
+            first_chunk_ms,
+            skipped,
+        })
+    })
+    .await
+    .map_err(|e| format!("speech.cpp TTS stream task failed: {}", e))?
+}
+
 #[tauri::command]
 async fn acquire_tts_playback_turn(
-    endpoint_url: String,
+    app: AppHandle,
+    endpoint_url: Option<String>,
     priority: Option<String>,
     lease_sec: Option<f64>,
     max_wait_sec: Option<f64>,
@@ -5279,8 +5649,57 @@ async fn acquire_tts_playback_turn(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "reply".to_string());
     let lease = lease_sec.unwrap_or(15.0).clamp(1.0, 30.0);
-    let max_wait = max_wait_sec.unwrap_or(if prio == "monologue" { 30.0 } else { 15.0 });
+    // Issue #119: reply / notice の既定待機上限を 60 秒へ引き上げ（長文発話の重なり防止＋鮮度上限）
+    let max_wait = max_wait_sec.unwrap_or(if prio == "monologue" { 30.0 } else { 60.0 });
     let client_id = provider::current_provider().key.to_string();
+
+    if engine.as_deref() == Some("speech_cpp") {
+        let prio_enum = speech_core::TtsPriority::from_str_lossy(Some(&prio));
+        let prio_clone = prio.clone();
+        let req = speech_core::PlaybackAcquireRequest {
+            client_id,
+            priority: prio_enum,
+            lease_sec: Some(lease),
+            max_wait_sec: Some(max_wait),
+        };
+        let app_clone = app.clone();
+        return tokio::task::spawn_blocking(move || {
+            match speech_host::client_acquire_playback_turn(
+                &req,
+                speech_model.as_deref(),
+                speech_device.as_deref(),
+            ) {
+                Ok(g) => Ok(TtsPlaybackTurnResult {
+                    status: g.status,
+                    lease_id: g.lease_id,
+                    expires_in_sec: g.expires_in_sec,
+                    preempted: g.preempted,
+                    fallback_play: g.fallback_play,
+                }),
+                Err(e) => {
+                    // Issue #119: fallback_play は speech-host 接続・起動不能（トランスポート異常）時のみ許可し、ログへ記録する
+                    append_recovery_log(
+                        &app_clone,
+                        "speech_playback_acquire_fallback",
+                        &format!("priority={} error={}", prio_clone, e),
+                    );
+                    let allow_fb = prio_clone != "monologue";
+                    Ok(TtsPlaybackTurnResult {
+                        status: if allow_fb { "fallback_play" } else { "skipped" }.to_string(),
+                        lease_id: None,
+                        expires_in_sec: None,
+                        preempted: false,
+                        fallback_play: allow_fb,
+                    })
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("speech.cpp playback acquire failed: {}", e))?;
+    }
+
+    let base_url = normalize_tts_base_url(&endpoint_url.unwrap_or_default())?;
+    let acquire_url = format!("{}/tts/playback/acquire", base_url);
 
     let payload = serde_json::json!({
         "client_id": client_id,
@@ -5390,7 +5809,25 @@ async fn renew_tts_playback_turn(
             expires_in_sec: None,
         });
     }
-    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    if engine.as_deref() == Some("speech_cpp") {
+        let req = speech_core::PlaybackRenewRequest {
+            lease_id,
+            extend_sec: Some(extend_sec.unwrap_or(12.0).clamp(1.0, 30.0)),
+        };
+        return tokio::task::spawn_blocking(move || {
+            // Issue #119: トランスポート障害を ok:true として握り潰さず Err で返し、
+            // フロントエンドの2連続失敗フェイルセーフで安全停止できるようにする。
+            speech_host::client_renew_playback_turn(&req).map(|r| TtsPlaybackRenewResult {
+                ok: r.ok,
+                preempted: r.preempted,
+                expires_in_sec: r.expires_in_sec,
+            })
+        })
+        .await
+        .map_err(|e| format!("speech.cpp playback renew failed: {}", e))?;
+    }
+
+    let base_url = normalize_tts_base_url(&endpoint_url.unwrap_or_default())?;
     let renew_url = format!("{}/tts/playback/renew", base_url);
     let payload = serde_json::json!({
         "lease_id": lease_id,
@@ -5439,6 +5876,770 @@ async fn release_tts_playback_turn(endpoint_url: String, lease_id: String) -> Re
     let payload = serde_json::json!({ "lease_id": lease_id });
     let _ = tokio::task::spawn_blocking(move || post_tts_control_json(&release_url, &payload, 3)).await;
     Ok(true)
+}
+
+#[tauri::command]
+async fn watch_tts_playback_turn(
+    lease_id: String,
+    timeout_sec: Option<f64>,
+) -> Result<speech_core::PlaybackLeaseWatchResult, String> {
+    if lease_id == "__FALLBACK_MUTEX__" || lease_id.trim().is_empty() {
+        return Ok(speech_core::PlaybackLeaseWatchResult {
+            status: "expired".to_string(),
+            preempted: false,
+            expires_in_sec: None,
+        });
+    }
+    let timeout = timeout_sec.unwrap_or(speech_core::DEFAULT_PLAYBACK_WATCH_TIMEOUT_SEC);
+    tokio::task::spawn_blocking(move || speech_host::client_watch_playback_turn(&lease_id, timeout))
+        .await
+        .map_err(|e| format!("speech.cpp playback watch task failed: {}", e))?
+}
+
+// ==========================================
+// 内蔵 speech.cpp セットアップ・環境確認・参照音声管理コマンド（Issue #117 Phase 1）
+// ==========================================
+
+static SPEECH_SETUP_CANCEL_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+
+fn speech_setup_cancel_flag() -> std::sync::Arc<AtomicBool> {
+    SPEECH_SETUP_CANCEL_FLAG
+        .get_or_init(|| std::sync::Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpeechCppEnvironmentInfo {
+    pub binary_installed: bool,
+    pub binary_path: Option<String>,
+    pub binary_version: Option<String>,
+    pub pinned_version: String,
+    pub vulkan_available: bool,
+    pub devices: Vec<speech_core::SpeechDevice>,
+    pub recommended_device: Option<String>,
+    pub fetched_models: Vec<String>,
+    #[serde(default)]
+    pub voice_design_model: String,
+    #[serde(default)]
+    pub voice_design_model_fetched: bool,
+    pub voices: Vec<String>,
+    #[serde(default)]
+    pub voice_entries: Vec<speech_core::VoiceEntryInfo>,
+    pub voices_dir: String,
+    pub legacy_voices: Vec<String>,
+    pub host_running: bool,
+    pub host_status: Option<speech_core::SpeechHostStatus>,
+    pub protocol_mismatch_error: Option<String>,
+    pub vulkan_warning: Option<String>,
+    pub vram_free_mib: Option<u64>,
+    pub vram_total_mib: Option<u64>,
+    pub vram_required_mib: u64,
+    pub local_tts_bridge_running: bool,
+    pub vram_warning: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpeechCppSetupResult {
+    pub ok: bool,
+    pub binary_path: String,
+    pub model: String,
+    pub devices: Vec<speech_core::SpeechDevice>,
+    pub recommended_device: Option<String>,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ImportLegacyVoicesResult {
+    pub imported: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+#[tauri::command]
+async fn get_speech_cpp_environment(
+    preferred_device: Option<String>,
+    selected_model: Option<String>,
+) -> Result<SpeechCppEnvironmentInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let exe_opt = speech_core::resolve_speech_exe_path();
+        let vulkan_loader = speech_core::is_vulkan_loader_available();
+        let (binary_version, devices, fetched_models, enum_err) = if let Some(ref exe) = exe_opt {
+            let ver = speech_core::query_speech_binary_version(exe);
+            let models = speech_core::query_fetched_speech_models(exe);
+            let (devs, e_err) = if vulkan_loader {
+                match speech_core::enumerate_speech_devices(exe) {
+                    Ok(d) => (d, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+            (ver, devs, models, e_err)
+        } else {
+            (None, Vec::new(), Vec::new(), None)
+        };
+
+        let has_vulkan_gpu = devices
+            .iter()
+            .any(|d| d.kind.eq_ignore_ascii_case("gpu") || d.kind.eq_ignore_ascii_case("igpu"));
+        let vulkan_available = vulkan_loader && (exe_opt.is_none() || has_vulkan_gpu);
+        let selected_dev =
+            speech_core::select_best_speech_device(&devices, preferred_device.as_deref());
+        let recommended_device = selected_dev.as_ref().map(|d| d.name.clone());
+
+        let vulkan_warning = if !vulkan_loader {
+            Some(
+                "Vulkan ランタイム（vulkan-1.dll）が見つかりません。内蔵 speech.cpp を利用するには GPU ドライバを更新してください。CPU のみ／VOICEVOX をお使いの場合は、下の「外部ブリッジ互換（LocalTTSBridge）」へ切り替えてご利用ください。"
+                    .to_string(),
+            )
+        } else if exe_opt.is_some() && !has_vulkan_gpu {
+            Some(format!(
+                "Vulkan 対応 GPU が検出されませんでした{}。CPU のみでは合成が遅いため、GPU ドライバの更新、または「外部ブリッジ互換（LocalTTSBridge：VOICEVOX 等）」への切り替えをおすすめします。",
+                enum_err.map(|e| format!("（{}）", e)).unwrap_or_default()
+            ))
+        } else {
+            None
+        };
+
+        let voices_dir = speech_core::profile_voices_dir();
+        let voice_entries = speech_core::list_voice_entries();
+        let voices: Vec<String> = voice_entries.iter().map(|e| e.name.clone()).collect();
+        let legacy_voices: Vec<String> = speech_core::list_legacy_bridge_wav_voices()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+
+        let (host_running, host_status, protocol_mismatch_error) =
+            match speech_host::client_get_status_if_running() {
+                Ok(Some(st)) => (true, Some(st), None),
+                Ok(None) => (false, None, None),
+                Err(e) => (false, None, Some(e)),
+            };
+
+        let normalized_model = speech_core::validate_and_normalize_speech_model(
+            selected_model
+                .as_deref()
+                .or_else(|| host_status.as_ref().map(|s| s.model.as_str())),
+        )
+        .unwrap_or_else(|_| speech_core::DEFAULT_SPEECH_MODEL.to_string());
+        let vram_required_mib = speech_core::required_vram_mib_for_model(&normalized_model);
+        let (vram_free_mib, vram_total_mib) =
+            speech_core::query_live_gpu_vram_mib(selected_dev.as_ref());
+        let local_tts_bridge_running = speech_core::is_local_tts_bridge_running();
+        let loaded_model = host_status
+            .as_ref()
+            .filter(|s| s.worker_state == "ready")
+            .map(|s| s.model.as_str());
+        let vram_warning = if vulkan_warning.is_none() {
+            speech_core::evaluate_speech_vram_warning(
+                &normalized_model,
+                vram_free_mib,
+                vram_total_mib,
+                local_tts_bridge_running,
+                loaded_model,
+            )
+        } else {
+            None
+        };
+
+        let voice_design_model_fetched = fetched_models
+            .iter()
+            .any(|m| m == speech_core::VOICE_DESIGN_SPEECH_MODEL);
+
+        Ok(SpeechCppEnvironmentInfo {
+            binary_installed: exe_opt.is_some(),
+            binary_path: exe_opt.map(|p| p.to_string_lossy().to_string()),
+            binary_version,
+            pinned_version: speech_core::SPEECH_CPP_PINNED_VERSION.to_string(),
+            vulkan_available,
+            devices,
+            recommended_device,
+            fetched_models,
+            voice_design_model: speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string(),
+            voice_design_model_fetched,
+            voices,
+            voice_entries,
+            voices_dir: voices_dir.to_string_lossy().to_string(),
+            legacy_voices,
+            host_running,
+            host_status,
+            protocol_mismatch_error,
+            vulkan_warning,
+            vram_free_mib,
+            vram_total_mib,
+            vram_required_mib,
+            local_tts_bridge_running,
+            vram_warning,
+        })
+    })
+    .await
+    .map_err(|e| format!("speech.cpp 環境取得タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn setup_speech_cpp(
+    app: AppHandle,
+    model: Option<String>,
+    device: Option<String>,
+) -> Result<SpeechCppSetupResult, String> {
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    let cancel_flag = speech_setup_cancel_flag();
+    cancel_flag.store(false, Ordering::Release);
+
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let emit_progress = |stage: &str, percent: u8, message: &str| {
+            let _ = app_clone.emit(
+                "speech-setup-progress",
+                serde_json::json!({
+                    "stage": stage,
+                    "percent": percent,
+                    "message": message,
+                }),
+            );
+        };
+
+        emit_progress("init", 5, "speech.cpp 導入環境を確認中...");
+        let exe_path = if let Some(existing) = speech_core::resolve_speech_exe_path() {
+            emit_progress("binary", 100, "既存の speech.exe を検出しました");
+            existing
+        } else {
+            speech_core::download_and_install_pinned_speech_binary(
+                &cancel_flag,
+                |stage, pct, msg| emit_progress(stage, pct, msg),
+            )?
+        };
+
+        let fetched = speech_core::query_fetched_speech_models(&exe_path);
+        if fetched.iter().any(|m| m == &normalized_model) {
+            emit_progress("model", 100, &format!("モデル {} は取得済みです", normalized_model));
+        } else {
+            speech_core::pull_speech_model_with_cancel(
+                &exe_path,
+                &normalized_model,
+                &cancel_flag,
+                |stage, pct, msg| emit_progress(stage, pct, msg),
+            )?;
+        }
+
+        let devices = speech_core::enumerate_speech_devices(&exe_path).unwrap_or_default();
+        let recommended_device =
+            speech_core::select_best_speech_device(&devices, device.as_deref()).map(|d| d.name);
+
+        let _ = speech_host::client_reconfigure_if_running(
+            Some(normalized_model.clone()),
+            device.clone(),
+        );
+
+        emit_progress("done", 100, "speech.cpp のセットアップが完了しました");
+        Ok(SpeechCppSetupResult {
+            ok: true,
+            binary_path: exe_path.to_string_lossy().to_string(),
+            model: normalized_model,
+            devices,
+            recommended_device,
+            message: "speech.cpp のセットアップが完了しました".to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("speech.cpp セットアップタスク失敗: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_speech_cpp_setup() -> Result<bool, String> {
+    speech_setup_cancel_flag().store(true, Ordering::Release);
+    Ok(true)
+}
+
+#[tauri::command]
+async fn import_legacy_tts_voices(
+    model: Option<String>,
+) -> Result<ImportLegacyVoicesResult, String> {
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        let exe = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先に「speech.cpp をセットアップ」を実行してください。"
+                .to_string()
+        })?;
+        let dest_dir = speech_core::profile_voices_dir();
+        let legacy = speech_core::list_legacy_bridge_wav_voices();
+        let mut imported = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failed = Vec::new();
+
+        for (name, wav_path) in legacy {
+            // プロファイル専用・共有フォルダのいずれかに同名があればスキップ（重複取り込み防止）
+            if speech_core::resolve_voice(&name).is_some() {
+                skipped.push(name);
+                continue;
+            }
+            match speech_core::convert_wav_to_voice_gguf(
+                &exe,
+                &normalized_model,
+                &name,
+                &wav_path,
+                &dest_dir,
+            ) {
+                Ok(_) => {
+                    register_voice_with_host(&name);
+                    imported.push(name);
+                }
+                Err(e) => {
+                    failed.push(format!("{}: {}", name, e));
+                }
+            }
+        }
+
+        Ok(ImportLegacyVoicesResult {
+            imported,
+            skipped,
+            failed,
+        })
+    })
+    .await
+    .map_err(|e| format!("旧参照音声インポート失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn import_speech_voice_file(
+    voice_name: String,
+    file_data_base64: String,
+    model: Option<String>,
+) -> Result<String, String> {
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        let clean_name: String = voice_name
+            .trim()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if clean_name.is_empty() || clean_name.eq_ignore_ascii_case("none") {
+            return Err("音声名は英数字・ハイフン・アンダースコアで指定してください（none 不可）".to_string());
+        }
+        let raw_b64 = file_data_base64
+            .split_once(",")
+            .map(|(_, b)| b)
+            .unwrap_or(&file_data_base64);
+        let bytes = BASE64_STANDARD
+            .decode(raw_b64.trim())
+            .map_err(|e| format!("音声データのデコードに失敗しました: {}", e))?;
+        if bytes.len() < 44 || bytes.len() > 30 * 1024 * 1024 {
+            return Err("音声ファイルサイズが不正です（WAV 形式・30MB 以下）".to_string());
+        }
+
+        let dest_dir = speech_core::profile_voices_dir();
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("音声保存フォルダの作成に失敗しました: {}", e))?;
+
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "mascot_voice_import_{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&tmp_wav, &bytes)
+            .map_err(|e| format!("一時 WAV ファイルの保存に失敗しました: {}", e))?;
+
+        let result = if let Some(exe) = speech_core::resolve_speech_exe_path() {
+            match speech_core::convert_wav_to_voice_gguf(
+                &exe,
+                &normalized_model,
+                &clean_name,
+                &tmp_wav,
+                &dest_dir,
+            ) {
+                Ok(_) => {
+                    register_voice_with_host(&clean_name);
+                    Ok(clean_name.clone())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let wav_dest = dest_dir.join(format!("{}.wav", clean_name));
+            fs::copy(&tmp_wav, &wav_dest)
+                .map_err(|e| format!("WAV ファイルのコピーに失敗しました: {}", e))?;
+            Ok(clean_name.clone())
+        };
+
+        let _ = fs::remove_file(&tmp_wav);
+        result
+    })
+    .await
+    .map_err(|e| format!("参照音声ファイル取り込み失敗: {}", e))?
+}
+
+/// 設定上の参照音声名を、speech worker へ渡す voice ID とファイルパスへ解決する (Issue #122)。
+/// プロファイル専用フォルダを優先し、無ければ旧共有フォルダを参照する。解決できない名前はそのまま返す（ホスト側が none へ縮退）。
+fn resolve_request_voice(voice: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(name) = voice
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (voice, None);
+    };
+    if name.eq_ignore_ascii_case("none") {
+        return (Some(name), None);
+    }
+    match speech_core::resolve_voice(&name) {
+        Some(rv) => (
+            Some(rv.worker_id),
+            Some(rv.path.to_string_lossy().to_string()),
+        ),
+        None => (Some(name), None),
+    }
+}
+
+/// 稼働中の共有ホストへ参照音声を先読み登録する（失敗しても発話時に遅延登録されるため無視）。
+fn register_voice_with_host(name: &str) {
+    if let Some(rv) = speech_core::resolve_voice(name) {
+        let _ = speech_host::client_add_voice_if_running(&rv.worker_id, &rv.path);
+    }
+}
+
+const VOICE_CREATOR_MAX_VOICE_CAPTION_CHARS: usize = 200;
+const VOICE_CREATOR_MAX_INSTRUCTIONS_CHARS: usize = 200;
+const VOICE_CREATOR_MAX_MATERIAL_CHARS: usize = 300;
+
+static VOICE_DESIGN_SETUP_CANCEL_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+
+fn voice_design_setup_cancel_flag() -> std::sync::Arc<AtomicBool> {
+    VOICE_DESIGN_SETUP_CANCEL_FLAG
+        .get_or_init(|| std::sync::Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct ReferenceVoiceTake {
+    seed: u64,
+    wav_data_url: String,
+    duration_sec: f64,
+    model_name: String,
+    estimated_f0_hz: Option<f64>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct SavedReferenceVoice {
+    name: String,
+    scope: speech_core::VoiceScope,
+}
+
+/// 声質設計用モデル（`irodori-tts-v5:q8_0`・約 1.66 GB）をオンデマンド取得する (Issue #122)。
+#[tauri::command]
+async fn setup_voice_design_model(app: AppHandle) -> Result<String, String> {
+    let cancel_flag = voice_design_setup_cancel_flag();
+    cancel_flag.store(false, Ordering::Release);
+    let app_clone = app.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let emit_progress = |stage: &str, percent: u8, message: &str| {
+            let _ = app_clone.emit(
+                "voice-design-setup-progress",
+                serde_json::json!({
+                    "stage": stage,
+                    "percent": percent,
+                    "message": message,
+                }),
+            );
+        };
+        let exe_path = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先に上の「speech.cpp ＆ モデルをセットアップ」を完了してください。"
+                .to_string()
+        })?;
+        let fetched = speech_core::query_fetched_speech_models(&exe_path);
+        if fetched
+            .iter()
+            .any(|m| m == speech_core::VOICE_DESIGN_SPEECH_MODEL)
+        {
+            emit_progress(
+                "done",
+                100,
+                "声質設計モデル（irodori-tts-v5:q8_0）は取得済みです",
+            );
+            return Ok(speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string());
+        }
+        speech_core::pull_speech_model_with_cancel(
+            &exe_path,
+            speech_core::VOICE_DESIGN_SPEECH_MODEL,
+            &cancel_flag,
+            |stage, pct, msg| emit_progress(stage, pct, msg),
+        )?;
+        emit_progress(
+            "done",
+            100,
+            "声質設計モデル（irodori-tts-v5:q8_0）の取得が完了しました",
+        );
+        Ok(speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string())
+    })
+    .await
+    .map_err(|e| format!("声質設計モデル取得タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_voice_design_model_setup() -> Result<bool, String> {
+    voice_design_setup_cancel_flag().store(true, Ordering::Release);
+    Ok(true)
+}
+
+/// 声質設計用モデル（`irodori-tts-v5:q8_0`）を削除して 1.66 GB のディスク容量を解放する。
+/// 作成済みの参照音声（`.voice.gguf` / `.wav`）はそのまま残る。
+#[tauri::command]
+async fn remove_voice_design_model() -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let exe_path = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが見つかりません。".to_string()
+        })?;
+        // 共有ホストが声質設計モデルをロード中なら先にアンロードしてファイルロックを解放する
+        let _ = speech_host::client_finish_voice_design_if_running();
+        speech_core::remove_speech_model(&exe_path, speech_core::VOICE_DESIGN_SPEECH_MODEL)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("声質設計モデル削除タスク失敗: {}", e))?
+}
+
+/// 参照音声作成用の 1 テイクを共有ホストの `irodori-tts-v5:q8_0`（一時切替）で生成する (Issue #122)。
+/// `voice_caption`（声質設計）と任意 `instructions`（話し方スタイル）を分離して渡す。
+#[tauri::command]
+async fn generate_reference_voice_take(
+    request_id: String,
+    voice_caption: String,
+    instructions: Option<String>,
+    material_text: String,
+    seed: u64,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
+) -> Result<Option<ReferenceVoiceTake>, String> {
+    let vc = voice_caption.trim().to_string();
+    if vc.is_empty() {
+        return Err("作りたい声の説明（声質）を入力してください。".to_string());
+    }
+    if vc.chars().count() > VOICE_CREATOR_MAX_VOICE_CAPTION_CHARS {
+        return Err(format!(
+            "作りたい声の説明は {} 文字以内にしてください。",
+            VOICE_CREATOR_MAX_VOICE_CAPTION_CHARS
+        ));
+    }
+    let material = material_text.trim().to_string();
+    if material.is_empty() {
+        return Err("生成用の素材文を入力してください。".to_string());
+    }
+    if material.chars().count() > VOICE_CREATOR_MAX_MATERIAL_CHARS {
+        return Err(format!(
+            "素材文は {} 文字以内にしてください。",
+            VOICE_CREATOR_MAX_MATERIAL_CHARS
+        ));
+    }
+    let inst = instructions.unwrap_or_default().trim().to_string();
+    if inst.chars().count() > VOICE_CREATOR_MAX_INSTRUCTIONS_CHARS {
+        return Err(format!(
+            "話し方の指示は {} 文字以内にしてください。",
+            VOICE_CREATOR_MAX_INSTRUCTIONS_CHARS
+        ));
+    }
+    let clean_request_id = request_id.trim().to_string();
+    let used_seed = seed.min(speech_core::MAX_SYNTH_SEED);
+    speech_core::append_voice_design_trace(
+        "tauri_cmd",
+        &format!(
+            "provider={}, req_id={}, seed={}, voice_caption={:?}, instructions={:?}, material_chars={}, speech_model={:?}, speech_device={:?}",
+            provider::current_provider().key,
+            clean_request_id,
+            used_seed,
+            vc,
+            if inst.is_empty() { None } else { Some(inst.as_str()) },
+            material.chars().count(),
+            speech_model,
+            speech_device
+        ),
+    );
+    let req = speech_core::VoiceDesignTakeRequest {
+        request_id: Some(clean_request_id).filter(|s| !s.is_empty()),
+        client_id: format!("{}-voice-creator", provider::current_provider().key),
+        text: material,
+        voice_caption: vc,
+        instructions: if inst.is_empty() { None } else { Some(inst) },
+        seed: Some(used_seed),
+        max_wait_sec: Some(120.0),
+    };
+
+    let wav_with_model = tokio::task::spawn_blocking(move || {
+        // 自動ダウンロードは行わず、声質設計モデル取得済みを事前確認する
+        let exe = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先にセットアップを完了してください。".to_string()
+        })?;
+        let fetched = speech_core::query_fetched_speech_models(&exe);
+        if !fetched
+            .iter()
+            .any(|m| m == speech_core::VOICE_DESIGN_SPEECH_MODEL)
+        {
+            return Err(
+                "声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）が未取得です。先に「声質設計モデルを取得」を押してください。"
+                    .to_string(),
+            );
+        }
+        speech_host::client_synthesize_voice_design_take(
+            &req,
+            speech_model.as_deref(),
+            speech_device.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("参照音声テイク生成タスク失敗: {}", e))??;
+
+    let Some((wav_bytes, model_name_opt)) = wav_with_model else {
+        return Ok(None);
+    };
+    let duration_sec = speech_core::wav_duration_sec(&wav_bytes).unwrap_or(0.0);
+    let estimated_f0_hz = speech_core::estimate_wav_median_f0_hz(&wav_bytes)
+        .map(|v| (v * 10.0).round() / 10.0);
+    let model_name = model_name_opt.unwrap_or_else(|| speech_core::VOICE_DESIGN_SPEECH_MODEL.to_string());
+    Ok(Some(ReferenceVoiceTake {
+        seed: used_seed,
+        wav_data_url: format!("data:audio/wav;base64,{}", BASE64_STANDARD.encode(&wav_bytes)),
+        duration_sec,
+        model_name,
+        estimated_f0_hz,
+    }))
+}
+
+/// 声質設計の一時切替を終了し、共有ホストを高速な通常モデル（`irodori-tts-v5-mf`）へ戻す。
+#[tauri::command]
+async fn finish_reference_voice_session() -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let _ = speech_host::client_finish_voice_design_if_running();
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("通常モデル復帰タスク失敗: {}", e))?
+}
+
+/// 参照音声テイク生成のキャンセル（リクエスト ID 指定のみ。通常発話は巻き込まない）。
+#[tauri::command]
+async fn cancel_reference_voice_take(request_id: String) -> Result<Vec<String>, String> {
+    let req = speech_core::CancelRequest {
+        request_id: Some(request_id),
+        client_id: None,
+    };
+    tokio::task::spawn_blocking(move || speech_host::client_cancel(&req))
+        .await
+        .map_err(|e| format!("参照音声テイク生成のキャンセル失敗: {}", e))?
+}
+
+fn profile_voice_exists(name: &str) -> bool {
+    speech_core::list_shared_voices_in_dir(&speech_core::profile_voices_dir())
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// このマスコット専用フォルダに同名の参照音声が既にあるか（上書き確認用）。
+#[tauri::command]
+fn reference_voice_exists(name: String) -> Result<bool, String> {
+    let clean = speech_core::validate_reference_voice_name(&name)?;
+    Ok(profile_voice_exists(&clean))
+}
+
+/// 選択したテイクをこのマスコット専用の参照音声として保存する（WAV 保存＋`.voice.gguf` 変換＋ホスト先読み登録）。
+#[tauri::command]
+async fn save_created_reference_voice(
+    name: String,
+    wav_data_url: String,
+    overwrite: bool,
+    model: Option<String>,
+) -> Result<SavedReferenceVoice, String> {
+    let clean_name = speech_core::validate_reference_voice_name(&name)?;
+    let normalized_model = speech_core::validate_and_normalize_speech_model(model.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        let existed = profile_voice_exists(&clean_name);
+        if existed && !overwrite {
+            return Err(format!("VOICE_EXISTS: 参照音声 '{}' は既に存在します。", clean_name));
+        }
+        let raw_b64 = wav_data_url
+            .split_once(',')
+            .map(|(_, b)| b)
+            .unwrap_or(&wav_data_url);
+        let bytes = BASE64_STANDARD
+            .decode(raw_b64.trim())
+            .map_err(|e| format!("音声データのデコードに失敗しました: {}", e))?;
+        if bytes.len() < 44 || bytes.len() > 30 * 1024 * 1024 {
+            return Err("音声データのサイズが不正です（WAV 形式・30MB 以下）".to_string());
+        }
+        match speech_core::wav_duration_sec(&bytes) {
+            Some(d) if (0.5..=60.0).contains(&d) => {}
+            _ => return Err("音声の長さが不正です（0.5〜60 秒の WAV が必要です）".to_string()),
+        }
+        let exe = speech_core::resolve_speech_exe_path().ok_or_else(|| {
+            "speech.cpp バイナリが未導入です。先に「speech.cpp をセットアップ」を実行してください。"
+                .to_string()
+        })?;
+
+        let dest_dir = speech_core::profile_voices_dir();
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("音声保存フォルダの作成に失敗しました: {}", e))?;
+        let wav_path = dest_dir.join(format!("{}.wav", clean_name));
+        let gguf_path = dest_dir.join(format!("{}.voice.gguf", clean_name));
+        if existed {
+            let _ = fs::remove_file(&gguf_path);
+        }
+        fs::write(&wav_path, &bytes)
+            .map_err(|e| format!("参照音声 WAV の保存に失敗しました: {}", e))?;
+        if let Err(e) = speech_core::convert_wav_to_voice_gguf(
+            &exe,
+            &normalized_model,
+            &clean_name,
+            &wav_path,
+            &dest_dir,
+        ) {
+            if !existed {
+                let _ = fs::remove_file(&wav_path);
+            }
+            return Err(e);
+        }
+        register_voice_with_host(&clean_name);
+        Ok(SavedReferenceVoice {
+            name: clean_name,
+            scope: speech_core::VoiceScope::Profile,
+        })
+    })
+    .await
+    .map_err(|e| format!("参照音声の保存タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn cancel_speech_tts(request_id: Option<String>) -> Result<Vec<String>, String> {
+    let client_id = provider::current_provider().key.to_string();
+    let req = speech_core::CancelRequest {
+        request_id,
+        client_id: Some(client_id),
+    };
+    tokio::task::spawn_blocking(move || speech_host::client_cancel(&req))
+        .await
+        .map_err(|e| format!("speech.cpp キャンセル失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn reconfigure_speech_host(
+    model: Option<String>,
+    device: Option<String>,
+) -> Result<Option<speech_core::SpeechHostStatus>, String> {
+    if let Some(ref m) = model {
+        speech_core::validate_and_normalize_speech_model(Some(m))?;
+    }
+    tokio::task::spawn_blocking(move || speech_host::client_reconfigure_if_running(model, device))
+        .await
+        .map_err(|e| format!("speech-host 再構成タスク失敗: {}", e))?
+}
+
+#[tauri::command]
+fn open_speech_voices_dir() -> Result<(), String> {
+    let dir = speech_core::profile_voices_dir();
+    let _ = fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("参照音声フォルダを開けません: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -6030,6 +7231,10 @@ pub fn run() {
             // 3. バックエンド状態・データディレクトリ・安全ゲートを main ウィンドウ生成より先に完全初期化
             //    （動的 main 生成直後のフロント IPC 競合を防止）
             let provider_data_dir = provider::resolve_provider_data_dir(handle).ok();
+            if let Some(ref d) = provider_data_dir {
+                // 参照音声はプロバイダ（Muse / Gemini）ごとに分離保存する (Issue #122)
+                speech_core::init_profile_voices(spec.key, d.join("voices"));
+            }
             let mut rate_limiter_corrupted = false;
             if let Some(ref data_dir) = provider_data_dir {
                 rate_limiter_corrupted = safety::init_rate_limiter_path(data_dir);
@@ -6562,15 +7767,19 @@ pub fn run() {
             open_release_page,
             set_update_notify_enabled,
             synthesize_tts_audio,
+            synthesize_tts_stream,
             acquire_tts_playback_turn,
             renew_tts_playback_turn,
             release_tts_playback_turn,
+            watch_tts_playback_turn,
             acquire_stt_recording_lock,
             release_stt_recording_lock,
             try_claim_monologue_bubble_turn,
             get_lipsync_status,
             get_lipsync_pack,
             save_lipsync_image,
+            delete_emotion_lipsync_image,
+            preview_emotion_expression,
             get_mcp_status,
             update_mcp_config,
             regenerate_mcp_token,
@@ -6578,7 +7787,23 @@ pub fn run() {
             transcribe_stt_audio,
             open_stt_bridge_download_page,
             check_tts_bridge_health,
-            open_tts_bridge_download_page
+            open_tts_bridge_download_page,
+            get_speech_cpp_environment,
+            setup_speech_cpp,
+            cancel_speech_cpp_setup,
+            import_legacy_tts_voices,
+            import_speech_voice_file,
+        setup_voice_design_model,
+        cancel_voice_design_model_setup,
+        remove_voice_design_model,
+        generate_reference_voice_take,
+        finish_reference_voice_session,
+        cancel_reference_voice_take,
+        reference_voice_exists,
+        save_created_reference_voice,
+            cancel_speech_tts,
+            reconfigure_speech_host,
+            open_speech_voices_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -7435,6 +8660,66 @@ mod tests {
         assert!(pack_parts.mouth_mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
         assert!(pack_parts.mouth_open.as_deref().unwrap().starts_with("data:image/png;base64,"));
         assert!(pack_parts.mouth_small.is_none());
+        // Issue #100 案4 予約: 感情別追加パーツ未配置時は空マップ
+        assert!(pack_parts.emotion_parts.is_empty());
+
+        // Issue #100 / Issue #128 案4: 拡張スロット（base / brow / eye / mouth_close / mouth / blush / mark）自動読込と angry 裏口不在検証
+        fs::write(tmp_dir.join("emotion_happy_eye.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_sad_mouth.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_happy_base.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_sad_brow.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_happy_mouth_close.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_blush.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_mark_note.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("emotion_angry_base.png"), fake_png).unwrap();
+        let pack_with_emo = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack_with_emo.emotion_parts.len(), 7);
+        for key in [
+            "emotion_happy_eye",
+            "emotion_sad_mouth",
+            "emotion_happy_base",
+            "emotion_sad_brow",
+            "emotion_happy_mouth_close",
+            "emotion_blush",
+            "emotion_mark_note",
+        ] {
+            assert!(
+                pack_with_emo
+                    .emotion_parts
+                    .get(key)
+                    .unwrap()
+                    .starts_with("data:image/png;base64,"),
+                "missing emotion slot: {}",
+                key
+            );
+        }
+        assert!(!pack_with_emo.emotion_parts.contains_key("emotion_angry_base"));
+
+        // プレビュー感情カテゴリ検証（6 感情のみ許可、angry は拒否）
+        for valid in ["neutral", "happy", "gentle", "surprised", "sad", "serious"] {
+            assert_eq!(validate_preview_emotion_category(valid).unwrap(), valid);
+        }
+        assert!(validate_preview_emotion_category("angry").is_err());
+        assert!(validate_preview_emotion_category("unknown").is_err());
+
+        // Issue #129 (Phase 1b): LipsyncStatus.emotion_part_files 検出と emotion_*.png 限定削除ガード
+        let st_with_emo = inspect_lipsync_dir(&tmp_dir);
+        assert!(st_with_emo.emotion_part_files.contains(&"emotion_happy_base.png".to_string()));
+        assert!(st_with_emo.emotion_part_files.contains(&"emotion_sad_brow.png".to_string()));
+        assert!(!st_with_emo.emotion_part_files.contains(&"emotion_angry_base.png".to_string()));
+
+        // 基本パーツおよびパストラバーサルは物理拒否されること
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "close.png").is_err());
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "mouth_open.png").is_err());
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "eye_close.png").is_err());
+        assert!(delete_emotion_lipsync_image_in_dir(&tmp_dir, "../emotion_happy_base.png").is_err());
+        assert!(tmp_dir.join("close.png").is_file());
+
+        // emotion_*.png のみ安全に削除でき、一覧から消えること
+        let st_after_del = delete_emotion_lipsync_image_in_dir(&tmp_dir, "emotion_happy_base.png").unwrap();
+        assert!(!tmp_dir.join("emotion_happy_base.png").exists());
+        assert!(!st_after_del.emotion_part_files.contains(&"emotion_happy_base.png".to_string()));
+        assert!(st_after_del.emotion_part_files.contains(&"emotion_sad_brow.png".to_string()));
 
         // 目パーツのみ（口パーツなし）でも parts モードになること
         let eye_only_dir = tmp_dir.join("eye_only");

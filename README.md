@@ -1,9 +1,10 @@
-# Desktop Mascot for Muse
+# Desktop Mascot for PersonalAI
 
-[![Release](https://img.shields.io/badge/version-v1.7.0-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
+[![Release](https://img.shields.io/badge/version-v2.0.0-blue.svg)](https://github.com/mowthow-works/desktop-mascot-for-muse/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+**顔と声と感情で、デスクトップに住む AI。**
 Muse（パーソナルAIエージェント `https://muse.ai`）および **Gemini（`https://gemini.google.com`）** に対応した Windows 向け常駐型デスクトップマスコット＆チャット連携アプリです。単一バイナリから **Muse / Gemini の 2 体同時起動**にも対応しています。
 普段はデスクトップの隅に円形アバターマスコットとして控えめに常駐し、AI の状態に応じたアニメーション・気まぐれアクション・新着メッセージのルパン風タイピング吹き出しを表示します。ダブルクリックやショートカットキー（Muse: `Ctrl + Shift + M` / Gemini: `Ctrl + Shift + G`）で、いつでもフル機能のチャット画面（セッション画面）を即座に呼び出せます。
 
@@ -16,7 +17,7 @@ Muse（パーソナルAIエージェント `https://muse.ai`）および **Gemin
     <tr>
       <td align="center" width="40%">
         <b>✨ マスコット状態（タスクバー・デスクトップ常駐）</b><br />
-        <img src="docs/screenshot_mascot.png" alt="Desktop Mascot for Muse Mode" width="300" />
+        <img src="docs/screenshot_mascot.png" alt="Desktop Mascot for PersonalAI Mode" width="300" />
       </td>
       <td align="center" width="60%">
         <b>💬 チャット画面（Muse AI セッション画面）</b><br />
@@ -25,6 +26,14 @@ Muse（パーソナルAIエージェント `https://muse.ai`）および **Gemin
     </tr>
   </table>
 </div>
+
+---
+
+## 🎭 感情表現デモ
+
+感情タグで、声・表情アニメーション・枠の光が連動します（happy / surprised / gentle / sad / serious / neutral）。
+
+https://github.com/user-attachments/assets/21a55b3c-6fb1-442a-8232-848689a7282c
 
 ---
 
@@ -38,7 +47,7 @@ Muse（パーソナルAIエージェント `https://muse.ai`）および **Gemin
 - **クイック1行入力＆おまかせショートカット**：セッション画面を開かず、マスコット横のミニ入力バーからそのまま質問を送信（日本語打鍵音つき）。返信吹き出し表示中の文字キー入力でそのまま入力バーを開いて続きを入力できるほか、「物忘れが多いから改善して」「会話を仕切り直して」などの初心者向け定型リクエストもワンクリックで呼び出し可能
 - **外部 STT ブリッジ音声入力（任意機能）**：外部のローカル STT ブリッジサーバー（`POST /stt`、`language=ja`、既定 OFF）へ録音音声を送り、クイック入力バーから音声で質問を入力。トグル／PTT 録音、ボタン長押し・右クリックでの方式切替、キーボードショートカット（既定 `右 Ctrl`）、発話後無音検知による自動停止、自動送信 ON/OFF に対応 → [詳細](#-外部-stt-ブリッジによる音声入力任意機能)
 - **利用枠・モデル状態の可視化**：Muse では残り利用枠に応じて外周枠の色が変化しネームプレートに残量 % を表示、Gemini では現在選択中のモデル名と 3 状態枠（通常・生成中・要ログイン）を表示
-- **外部 TTS ブリッジ読み上げ（任意機能）**：外部のローカル TTS ブリッジサーバー（`LocalTTSBridge` 経由、`POST /tts` → MP3/WAV、既定 OFF）へ吹き出しのテキストを文単位で非同期送信して先読み連続再生。2 体同時起動時の優先度付き協調再生に対応し、コードブロック・URL・1,000 文字超は自動除外。未接続・タイムアウト時は無音で従来どおり動作 → [詳細](#-外部-tts-ブリッジによる音声読み上げ任意機能)
+- **ローカル音声読み上げ＆感情表現（任意機能）**：**内蔵 speech.cpp（Irodori-TTS v5・既定推奨）** と **外部ブリッジ互換（LocalTTSBridge：VOICEVOX / CPU 環境向け）** の 2 エンジンに対応。設定画面内での参照音声作成、2 体同時起動時の重なり防止（GPU メモリも 1 体分を共有）、話し始めの速いストリーミング再生に加え、感情タグ（`[happy]` / `[gentle]` / `[surprised]` / `[sad]` / `[serious]`）に連動した枠・光演出・頬赤み・同梱感情符・感情別ベース絵パーツの表情切替に対応 → [詳細](#-音声読み上げと感情表現任意機能)
 - **内蔵 MCP サーバー連携＆配信滞留検知（任意機能）**：Antigravity などの外部 MCP クライアントから、ログイン済みチャットへ直接メッセージを送信・返信取得できる Streamable HTTP MCP サーバーを内蔵（Muse: `18765` / Gemini: `18766`、Bearer 認証必須、既定 OFF）。送信後に滞留・配信未確認となった場合は「送信中のまま止まっています」等の早期警告を吹き出しで通知し、チャレンジ検知時は自動送信を停止する安全機構（レート上限付き）を装備 → [詳細](#-内蔵-mcp-サーバー連携任意機能)
 - **アップデート通知**：起動時・定期チェックで新バージョンを検知するとマスコットの吹き出しで1回お知らせし、ネームプレート横に `↑` バッジを表示。クリックで配布ページ（`https://mowthow-works.com/desktop-mascot-for-muse/`）を開けるほか、24時間スヌーズ・スキップ・設定画面からの ON/OFF 切替に対応
 
@@ -70,7 +79,12 @@ Muse（パーソナルAIエージェント `https://muse.ai`）および **Gemin
 
 ## 📥 インストール
 
-[Releases](https://github.com/mowthow-works/desktop-mascot-for-muse/releases) からインストーラ（`Desktop-Mascot-for-Muse_x64-setup.exe`）またはポータブル版 ZIP（`desktop-mascot-for-muse-windows-x64.zip`）をダウンロードして実行してください。インストーラは管理者権限不要（Per-user インストール）で、デスクトップショートカットとアンインストーラが自動構成されます。
+[Releases](https://github.com/mowthow-works/desktop-mascot-for-muse/releases) からインストーラ（`Desktop-Mascot-for-PersonalAI_x64-setup.exe`）またはポータブル版 ZIP（`desktop-mascot-for-muse-windows-x64.zip`）をダウンロードして実行してください。インストーラは管理者権限不要（Per-user インストール）で、デスクトップショートカットとアンインストーラが自動構成されます。
+
+> [!IMPORTANT]
+> **旧 `Desktop Mascot for Muse` からの移行について**：v2.0.0 でアプリ名が `Desktop Mascot for PersonalAI` に変更されたため、Windows 上は新しいアプリとしてインストールされます。**新版を起動して設定・アバター・参照音声・ログイン状態が引き継がれていることを確認したあと、自動起動の重複を防ぐため旧 `Desktop Mascot for Muse` をアンインストールしてください**（旧版をアンインストールしても設定・アバター等のユーザーデータは消えません）。手順の詳細は **[v1.5.0 → v2.0.0 アップグレードガイド](docs/upgrade-guide-v1.5-to-v2.0.md)** を参照してください。
+
+- **動作環境**：Windows 11 / 10（64-bit、Microsoft Edge WebView2 ランタイム標準搭載環境）／**日本語 UI 専用**
 
 - **動作環境**：Windows 11 / 10（64-bit、Microsoft Edge WebView2 ランタイム標準搭載環境）／**日本語 UI 専用**
 
@@ -174,31 +188,50 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく **Muse 本人�
 
 ---
 
-## 🗣️ 外部 TTS ブリッジによる音声読み上げ（任意機能）
+## 🗣️ 音声読み上げと感情表現（任意機能）
 
-マスコット本体には TTS エンジンを内蔵せず、外部のローカル TTS ブリッジサーバーへ吹き出しのテキストを非同期送信して音声再生する方式を採用しています。TTS サーバーを起動していない環境では自動的に無音で従来どおり動作します（既定 OFF）。
+吹き出しの一言をローカル音声合成で読み上げ、さらに感情タグに連動して表情・演出を切り替えられます（既定 OFF）。未導入・未接続時は自動的に無音で従来どおり動作します。
 
-### 🎬 動作デモ（LocalTTSBridge 連携）
+> [!IMPORTANT]
+> **内蔵 speech.cpp の動作要件**：Vulkan 対応のディスクリート GPU を推奨します（初回セットアップ時にバイナリ＋モデル合計で約 1.7 GB 程度をダウンロードするため、空きディスク容量 5 GB 以上を目安にしてください）。Vulkan 非対応／CPU のみ環境では設定画面に案内が表示され、無音または「外部ブリッジ互換（LocalTTSBridge）」へ切り替えて利用できます。
+
+### エンジンの選び方
+
+| 項目 | ⚡ 内蔵 speech.cpp（既定・推奨） | 🔌 外部ブリッジ互換（LocalTTSBridge） |
+| :--- | :--- | :--- |
+| **GPU 有無** | Vulkan GPU 推奨（2 体でも GPU メモリは 1 体分を共有） | CPU のみ環境・VOICEVOX 利用可 |
+| **速度** | 話し始めが速い（ストリーミング再生対応） | ブリッジ・エンジン依存（文単位先読み） |
+| **声の作り方** | 設定画面内で声の説明から参照音声を作成・試聴・適用 | 外部ブリッジ側の設定（VOICEVOX 話者 / 参照 WAV 等） |
+
+> [!TIP]
+> **既存ユーザー（LocalTTSBridge ご利用中）の方へ**：`v2.0.0` へアップデートしても既存の外部ブリッジ設定はそのまま引き継がれます。内蔵 speech.cpp への切り替えは任意です（切り替える場合、旧 `LocalTTSBridge` の参照音声を取り込むボタンも用意しています）。
+
+### 🎬 動作デモ（音声読み上げ連携）
 
 https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
-### 推奨 TTS ブリッジの導入（LocalTTSBridge）
+### 内蔵 speech.cpp の導入と参照音声の作成
+1. トレイメニュー **「設定...」** → **「⏱️ タイマー・基本設定」** タブ → **「🗣️ 音声読み上げ（TTS）設定」** を開きます。
+2. **「⚡ 内蔵 speech.cpp（推奨）」** を選択し、モデル（既定 `q8_0` 推奨）を選んで **「📦 speech.cpp ＆ モデルをセットアップ」** をクリックします。
+3. 同じ設定画面内の **参照音声作成** から、声の特徴やサンプル文を指定して生成 → 試聴 → 適用します（Muse / Gemini でプロファイル別に異なる声を設定できます。既存の WAV 登録や旧 `LocalTTSBridge` からの取り込みにも対応）。
+4. **「吹き出しの音声読み上げを有効にする」** を ON にし、**「🗣️ テスト再生」** で音声を確認して **「保存して適用」** をクリックします。
 
-本アプリと共通プロトコルで動作するローカル TTS ブリッジサーバー **[mowthow-works/LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を用意しています。**Irodori-TTS** / **VOICEVOX** / **OpenAI 互換 API** を `config.json` で差し替えでき、数字・時刻・英語の読み上げ正規化や起動時ウォームアップにも対応しています。
+### 外部ブリッジ互換（LocalTTSBridge）を使う場合（VOICEVOX / CPU 環境）
+1. **[mowthow-works/LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を取得し、バックエンドエンジン（VOICEVOX または Irodori-TTS）とブリッジを起動します（既定: `http://127.0.0.1:8080/tts`）。
+2. 設定画面の **「🗣️ 音声読み上げ（TTS）設定」** で **「🔌 外部ブリッジ互換（LocalTTSBridge）」** を選択します。
+3. **「吹き出しの音声読み上げを有効にする」** を ON にし、**「🗣️ テスト再生」** → **「保存して適用」** をクリックします。
 
-1. **[LocalTTSBridge](https://github.com/mowthow-works/LocalTTSBridge)** を取得し、バックエンドエンジン（VOICEVOX または Irodori-TTS）とブリッジを起動します。
-   - Windows 環境では `start_tts.cmd`（または `start_tts_irodori.cmd` / `start_tts_voicevox.cmd`）でワンショット起動できます。
-   - 起動すると既定で `http://127.0.0.1:8080/tts` が待ち受けます。
-2. 本アプリのトレイメニュー **「設定...」** → **「⏱️ タイマー・基本設定」** タブ → **「🗣️ 音声読み上げ（外部 TTS ブリッジ）設定」** を開きます。
-3. **「吹き出しの音声読み上げを有効にする」** を ON にし、エンドポイント URL（既定: `http://127.0.0.1:8080/tts`）・タイムアウト（既定: `30` 秒）・音量を必要に応じて調整します。
-4. **「🗣️ テスト再生」** で音声が再生されることを確認し、**「保存して適用」** をクリックします。
+### 感情表現・感情口パク（Irodori-TTS v5 感情タグ連動）
+AI の返答に感情タグが含まれていると、読み上げの声色だけでなくマスコットの外周枠・光・頬赤み・同梱感情符（`♪` / `💧` / `!!` / 集中線）および表情パーツがリアルタイムに連動します（デモ動画は冒頭の [🎭 感情表現デモ](#-感情表現デモ) を参照）。
+- **対応カテゴリ（6 種）**：`[happy]`（嬉しい） / `[gentle]`（穏やか） / `[surprised]`（驚き） / `[sad]`（悲しい） / `[serious]`（真剣） / `[neutral]`（通常・タグなし時は通常として扱われます）
+- **タグの付け方**：AI へのシステムプロンプトや会話の中で「返答の文頭に `[happy]` `[gentle]` `[surprised]` `[sad]` `[serious]` などの感情タグを付けて話して」と伝えておくと自動で連動します（タグは読み上げ時には発声されません）。
+- **感情別ベース絵・パーツ作成**：設定画面（**「📁 フォルダ・データ管理」** タブ）から、通常の目・口リップシンクパーツに加えて感情別のベース絵（`emotion_<感情>_base.png`）や独立眉・目・口閉じパーツを作成し、口パク付きでそのまま実機確認できます（未配置の感情は通常アバター＋枠・光演出へ自動フォールバック）。作り方は **[リップシンク＆感情表現ガイド](docs/lipsync-emotion-guide.md)** および **[リップシンク画像の作り方ガイド](docs/LIPSYNC_GUIDE.md)** を参照してください。
 
 ### 動作の特徴
-- **2 体同時起動時の協調再生（LocalTTSBridge 連携）**：Muse / Gemini の 2 体が同時に読み上げようとした場合も、LocalTTSBridge 側の優先度付きキュー（`reply > notice > monologue`）と再生ターン調停により、返信を優先しながら重なりを抑えて順番に読み上げます。
-- **文単位チャンク分割＋先読み再生**：句点・感嘆符・疑問符・改行で文単位に分割し、1 文目の再生中に裏で次の 1 文だけを先読み合成（同時リクエスト最大 1 本）することで、ローカル GPU への負荷を抑えつつ喋り始めの待ち時間を短縮します。
+- **2 体同時起動でも重ならない・省メモリ**：Muse / Gemini の 2 体が同時に喋ろうとした場合も、返信を優先して順番に読み上げ、2 体起動時でも GPU メモリは 1 体分を共有します。
+- **話し始めが速いストリーミング再生**：文単位チャンク分割＋先読み合成に加え、内蔵 speech.cpp では音声の生成と並行して再生を開始します（処理が追いつかない環境では自動的に安定再生へフォールバック）。
 - **読み上げ状態の可視化＆クリック停止**：吹き出し上部に波形アイコン付きで `準備中…` / `再生中` / `対象外` / `TTS未接続` / `TTSタイムアウト` を控えめに表示します。`準備中…` または `再生中` をクリックすると、吹き出しを残したまま音声だけを停止できます。
 - **自動非表示の延長**：音声の生成中・再生中に吹き出しの表示時間が満了した場合は、読み上げ完了（＋1.5 秒の余韻）まで吹き出しを保持してから自動で閉じます。
-- **PNGTuber 方式のリップシンク＆目・口パーツ分離再生（任意）**：設定画面（「📁 フォルダ・データ管理」タブ）で基準画像と **Nanobanana 3 対応の専用プロンプト** を使った目・口パーツ（楕円マスクで透過切り出し、WebP / JPEG / PNG 読み込み対応）を用意すると、TTS 音声再生中だけリアルタイム音量解析に連動した口パクと 3 段階まばたきを行います（未配置時は従来どおり `.mp4` 動画のまま動作）。作り方は **[リップシンク画像の作り方ガイド](docs/LIPSYNC_GUIDE.md)** を参照してください。
 - **読み上げ除外ルール**：コードブロック（```` ```...``` ````）・URL・Markdown 記号は読み上げ前に自動除去し、整形後 1,000 文字を超える長文・送信中ステータス・アップデート通知は対象外とします。
 
 ### 独自 TTS サーバーを接続する場合の API 仕様
@@ -213,7 +246,7 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 外部のローカル STT ブリッジサーバー（**LocalSTTBridge** 互換、`http://127.0.0.1:8081`）と連携し、クイック入力バーのマイクボタンやショートカットキーから音声入力を行えます（アプリ本体に STT エンジンは内蔵せず、**既定は OFF** のオプトイン機能です）。設定画面を開くと稼働状態を自動検出し、未検出時には導入ガイド（STEP 1〜4）が表示されます。
 
 <div align="center">
-  <img src="docs/screenshot_settings.png" alt="Desktop Mascot for Muse 設定画面（音声入力・STT ブリッジ設定）" width="460" />
+  <img src="docs/screenshot_settings.png" alt="Desktop Mascot for PersonalAI 設定画面（音声入力・STT ブリッジ設定）" width="460" />
 </div>
 
 ### 有効化手順
@@ -268,6 +301,8 @@ Desktop Mascot が保持している Muse のログイン済みセッション�
 | :--- | :--- |
 | **README.md**（本書） | 本アプリの概要・クイックスタート・基本操作 |
 | **[カスタマイズガイド](docs/CUSTOMIZE.md)** | 利用者向けリファレンス（アバター動画の準備・配置手順、設定項目、トレイメニュー詳細） |
+| **[v1.5.0 → v2.0.0 アップグレードガイド](docs/upgrade-guide-v1.5-to-v2.0.md)** | 旧版（`Desktop Mascot for Muse`）からの安全な移行手順・データ引き継ぎ確認 |
+| **[リップシンク＆感情表現ガイド](docs/lipsync-emotion-guide.md)** | 感情表現・感情別ベース絵／パーツ作成（STEP 2）と実機確認ガイド |
 | **[リップシンク画像の作り方ガイド](docs/LIPSYNC_GUIDE.md)** | TTS 連動リップシンク用素材（基準画像・Nanobanana 3 対応専用プロンプト・目・口透過パーツ）の作成・切り出し手順 |
 | **[機能仕様書](docs/SPEC.md)** | **実装の正（Single Source of Truth）**。セリフ選択抽選仕様、Title Bridge プロトコル、動作詳細仕様 |
 | **[初期設計書](DESIGN.md)** | 初期構想・設計意図のアーカイブ（現行仕様は機能仕様書が優先） |
@@ -318,7 +353,7 @@ NSIS セットアップインストーラ（一般配布向け）：
 npm run build:installer
 # または
 npx tauri build
-# 生成先: src-tauri/target/release/bundle/nsis/Desktop Mascot for Muse_<version>_x64-setup.exe
+# 生成先: src-tauri/target/release/bundle/nsis/Desktop Mascot for PersonalAI_<version>_x64-setup.exe
 ```
 
 ---

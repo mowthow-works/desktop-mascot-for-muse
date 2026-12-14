@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Desktop Mascot for Muse - 設定</title>
+  <title>Desktop Mascot for PersonalAI - 設定</title>
   <link rel="stylesheet" href="settings.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="header-title-box">
         <div class="header-icon">⚙️</div>
         <div>
-          <h1 id="settings-header-title">Desktop Mascot for Muse 設定</h1>
+          <h1 id="settings-header-title">Desktop Mascot for PersonalAI 設定</h1>
           <p class="header-sub">マスコット動作タイマー・セリフ・動画プラグインの管理</p>
         </div>
       </div>
@@ -209,7 +209,227 @@
           </div>
           <p class="card-desc">外部のローカル TTS ブリッジサーバー（LocalTTSBridge：`POST /tts` → MP3/WAV）へ吹き出しの一言を送信して音声再生します。接続できない環境では自動的に無音で動作します。</p>
 
-          <!-- 状態に応じた 1 行案内バナー -->
+          <!-- TTS エンジン選択 (Issue #117) -->
+          <div class="tts-engine-selector" id="tts-engine-selector">
+            <label class="tts-engine-option">
+              <input type="radio" name="tts-engine" value="speech_cpp">
+              <span class="tts-engine-card">
+                <span class="tts-engine-title">⚡ 内蔵 speech.cpp（推奨）</span>
+                <span class="tts-engine-sub">Irodori-TTS v5・2体共有ホスト・高速（Vulkan GPU）</span>
+              </span>
+            </label>
+            <label class="tts-engine-option">
+              <input type="radio" name="tts-engine" value="external_bridge" checked>
+              <span class="tts-engine-card">
+                <span class="tts-engine-title">🔌 外部ブリッジ互換（LocalTTSBridge）</span>
+                <span class="tts-engine-sub">VOICEVOX / Irodori v4.1 / CPU 環境向け</span>
+              </span>
+            </label>
+          </div>
+
+          <!-- 内蔵 speech.cpp パネル (Issue #117) -->
+          <div class="speech-cpp-panel" id="speech-cpp-panel" style="display: none;">
+            <!-- プロトコル不一致警告 -->
+            <div class="speech-cpp-alert is-error" id="speech-cpp-protocol-warning" style="display: none;">
+              <span id="speech-cpp-protocol-warning-text"></span>
+            </div>
+
+            <!-- Vulkan 非対応・GPU 未検出時の案内（LocalTTSBridge 誘導付き） -->
+            <div class="speech-cpp-alert is-warn" id="speech-cpp-vulkan-warning" style="display: none;">
+              <div id="speech-cpp-vulkan-warning-text"></div>
+              <div class="speech-cpp-alert-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-switch-to-external-bridge">🔌 外部ブリッジ（LocalTTSBridge）へ切り替える</button>
+              </div>
+            </div>
+
+            <!-- GPU 空き VRAM 不足・LocalTTSBridge 併用競合の警告 (Issue #117 P0-2) -->
+            <div class="speech-cpp-alert is-warn" id="speech-cpp-vram-warning" style="display: none;">
+              <div id="speech-cpp-vram-warning-text"></div>
+            </div>
+
+            <!-- オンデマンド導入＆モデル・GPU選択 -->
+            <div class="speech-cpp-box" id="speech-cpp-setup-box">
+              <div class="speech-cpp-meta" id="speech-cpp-env-summary">speech.cpp の導入状態を確認中...</div>
+              <div class="form-grid" style="margin-top: 10px;">
+                <div class="form-group">
+                  <label for="select-speech-model">
+                    Irodori-TTS v5 モデル
+                    <span class="unit">初回のみ取得</span>
+                  </label>
+                  <select id="select-speech-model">
+                    <option value="irodori-tts-v5-mf:q8_0">q8_0（推奨・1.65 GB / VRAM 1.88 GiB）</option>
+                    <option value="irodori-tts-v5-mf:f16">f16（最高品質・2.73 GB / VRAM 2.89 GiB）</option>
+                  </select>
+                  <p class="form-hint">推奨空きディスク容量：5 GB 以上（f16 は 7 GB 以上）。※品質劣化のある q4_k は無効化しています。</p>
+                </div>
+                <div class="form-group">
+                  <label for="select-speech-device">
+                    推論デバイス（GPU）
+                    <span class="unit">自動推奨</span>
+                  </label>
+                  <select id="select-speech-device">
+                    <option value="auto">自動（ディスクリート GPU を優先）</option>
+                  </select>
+                  <p class="form-hint" id="speech-device-hint">内蔵 GPU よりディスクリート GPU（例：GeForce GTX 1650）を優先選択します。</p>
+                </div>
+              </div>
+
+              <div class="speech-cpp-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-setup-speech-cpp">📦 speech.cpp ＆ モデルをセットアップ</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-speech-setup" style="display: none;">✕ キャンセル</button>
+              </div>
+
+              <div class="speech-setup-progress-wrap" id="speech-setup-progress-wrap" style="display: none;">
+                <div class="speech-setup-progress-track">
+                  <div class="speech-setup-progress-bar" id="speech-setup-progress-bar" style="width: 0%;"></div>
+                </div>
+                <div class="speech-setup-progress-text" id="speech-setup-progress-text">準備中...</div>
+              </div>
+            </div>
+
+            <!-- 参照音声・旧 LocalTTSBridge 移行 -->
+            <div class="speech-cpp-box" id="speech-cpp-voice-box">
+              <div class="form-group full-width">
+                <label for="select-speech-voice-preset">
+                  参照音声（声の登録・移行）
+                  <span class="unit">.voice.gguf / .wav</span>
+                </label>
+                <select id="select-speech-voice-preset">
+                  <option value="">（参照音声なし / ランダム声）</option>
+                </select>
+              </div>
+
+              <div class="speech-cpp-alert is-warn" id="speech-voice-none-warning" style="display: none; margin-top: 8px;">
+                ⚠️ 参照音声が未設定（または <code>none</code>）です。参照音声なしでは発話ごとに声色が変わります。安定した声を使うには、下の「🎙️ 参照音声を作成」で声を作るか、参照 WAV（5〜15秒）を取り込んでください。
+              </div>
+
+              <div class="speech-cpp-actions" style="margin-top: 8px;">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-import-legacy-voices" style="display: none;">📥 旧 LocalTTSBridge の参照音声を取り込む</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-upload-speech-voice">➕ 参照 WAV を追加</button>
+                <input type="file" id="input-speech-voice-file" accept=".wav,audio/wav" style="display: none;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-open-speech-voices-dir">📂 音声フォルダを開く</button>
+              </div>
+              <p class="form-hint" id="speech-voices-dir-hint" style="margin-top: 6px;">取り込んだ WAV は自動的に高速ロード形式（.voice.gguf）へ変換されます。参照音声はこのマスコット専用のフォルダに保存され、旧共有フォルダの声は「（共有）」付きで引き続き使えます。VOICEVOX を使いたい場合は「外部ブリッジ互換（LocalTTSBridge）」をご利用ください。</p>
+
+              <!-- 参照音声の作成（声質設計モデル irodori-tts-v5 による Voice Design → 試聴 → 保存して適用） (Issue #122) -->
+              <details class="voice-creator" id="voice-creator-details">
+                <summary class="voice-creator-summary">🎙️ 参照音声を作成（声の説明から新しい声を作る）</summary>
+                <div class="voice-creator-body">
+                  <!-- 声質設計モデル（irodori-tts-v5:q8_0 / 1.66 GB）オンデマンド取得・削除 -->
+                  <div class="voice-design-model-box" id="voice-design-model-box">
+                    <div class="speech-cpp-meta" id="voice-design-model-summary">声質設計モデル（irodori-tts-v5:q8_0・約 1.66 GB）の状態を確認中…</div>
+                    <div class="speech-cpp-actions" style="margin-top: 6px;">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-setup-voice-design-model" style="display: none;">📦 声質設計モデルを取得（1.66 GB）</button>
+                      <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-voice-design-setup" style="display: none;">✕ キャンセル</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-remove-voice-design-model" style="display: none;">🗑️ 声質設計モデルを削除（1.66 GB 解放）</button>
+                    </div>
+                    <p class="form-hint" id="voice-design-remove-note" style="display: none; margin-top: 4px;">※モデルを削除しても、作成・保存済みの参照音声（.voice.gguf）はそのまま残ります。</p>
+                    <div class="speech-setup-progress-wrap" id="voice-design-progress-wrap" style="display: none;">
+                      <div class="speech-setup-progress-track">
+                        <div class="speech-setup-progress-bar" id="voice-design-progress-bar" style="width: 0%;"></div>
+                      </div>
+                      <div class="speech-setup-progress-text" id="voice-design-progress-text">準備中...</div>
+                    </div>
+                  </div>
+
+                  <div class="voice-creator-guide" id="voice-creator-guide">
+                    <b>作り方のコツ</b>
+                    <ul>
+                      <li><b>作りたい声（声質）</b>で性別・年齢感・響きを決め、<b>話し方の指示</b>で口調や雰囲気を調整します。</li>
+                      <li>女性声は<b>落ち着いた丁寧文（既定の秘書文など）</b>と<b>「可愛らしい女の子の声」「柔らかく清楚な女性の声」</b>または英語表現（例：<code>young female voice</code>）の組み合わせが安定しやすいです（日本語の「明るく元気な」＋元気な口語文は少年声に寄ることがあります）。</li>
+                      <li>素材文は <b>2〜3 文・約 10 秒</b>が目安です。声質だけでなく話し方の癖も参照音声に焼き付くため、<b>普段の読み上げに近い口調の文</b>がおすすめです。保存した声は<b>このマスコット専用</b>です（Muse / Gemini で別々の声を持てます）。</li>
+                      <li>まずは既定の <b>1 テイク（約 15 秒）</b>で試し、声の方向性を変えたいときは説明文を少し変えて再生成すると効率的です（じっくり比較したい場合は 2〜3 テイクも選べます）。</li>
+                      <li>※ 生成中は声質設計モデルへ一時切替するため、<b>マスコットの通常読み上げが一時待機（無音）</b>します。終了・画面を閉じると自動で高速モデルへ戻ります。</li>
+                    </ul>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-voice-creator-voice-caption">
+                      作りたい声（声質 / voice_caption）
+                      <span class="unit">必須・200 文字まで</span>
+                    </label>
+                    <textarea id="input-voice-creator-voice-caption" rows="2" maxlength="200" placeholder="例：落ち着いた低い男性の声。大人の男性らしい重厚で澄んだ響き。"></textarea>
+                    <div class="voice-creator-chips" id="voice-creator-voice-chips">
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="落ち着いた低い男性の声。大人の男性らしい重厚で澄んだ響き。">低い男性</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="可愛らしい女の子の声。高めで澄んだ若い女性の声質。">可愛らしい若い女性</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="優しく穏やかな大人の女性の声。温かみのある落ち着いた響き。">穏やかな大人の女性</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-voice-example="少年のように元気で少し高めな、好奇心いっぱいの声質。">元気な少年</button>
+                    </div>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-voice-creator-instructions">
+                      話し方の指示（スタイル / instructions）
+                      <span class="unit">任意・200 文字まで</span>
+                    </label>
+                    <textarea id="input-voice-creator-instructions" rows="2" maxlength="200" placeholder="例：アナウンサーのように明瞭で丁寧な話し方。"></textarea>
+                    <div class="voice-creator-chips" id="voice-creator-style-chips">
+                      <button type="button" class="btn btn-secondary btn-sm" data-style-example="アナウンサーのように明瞭で丁寧な話し方。">明瞭で丁寧</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-style-example="はきはきと親しみやすい話し方。">はきはき親しみやすく</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-style-example="ゆっくりと穏やかで優しい話し方。">ゆっくり穏やかに</button>
+                    </div>
+                  </div>
+
+                  <div class="form-group full-width">
+                    <label for="input-voice-creator-material">
+                      生成用の素材文
+                      <span class="unit">2〜3 文・約 10 秒</span>
+                    </label>
+                    <textarea id="input-voice-creator-material" rows="3" maxlength="300">こんにちは、私は秘書のアシスタントです。今日は12月6日、日曜日ですね。明日の予定は午前10時から会議が1件入っています。</textarea>
+                  </div>
+
+                  <div class="speech-cpp-actions voice-creator-gen-row">
+                    <select id="select-voice-creator-take-count" class="voice-creator-take-select" aria-label="生成テイク数">
+                      <option value="1" selected>1 テイク（約 15 秒・おすすめ）</option>
+                      <option value="2">2 テイク（約 30 秒・比較用）</option>
+                      <option value="3">3 テイク（約 45 秒・じっくり比較）</option>
+                    </select>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-voice-creator-generate">🎲 1 テイク生成</button>
+                    <button type="button" class="btn btn-danger btn-sm" id="btn-voice-creator-cancel" style="display: none;">✕ キャンセル</button>
+                  </div>
+                  <div class="voice-creator-status" id="voice-creator-status">作りたい声（声質）を入力して生成ボタンを押してください。</div>
+
+                  <div class="voice-creator-takes" id="voice-creator-takes">
+                    <div class="voice-creator-take" data-take-index="0">
+                      <label class="voice-creator-take-label"><input type="radio" name="voice-creator-take" value="0" disabled> テイク 1</label>
+                      <span class="voice-creator-take-info">未生成</span>
+                      <audio controls preload="none" style="display: none;"></audio>
+                    </div>
+                    <div class="voice-creator-take" data-take-index="1" style="display: none;">
+                      <label class="voice-creator-take-label"><input type="radio" name="voice-creator-take" value="1" disabled> テイク 2</label>
+                      <span class="voice-creator-take-info">未生成</span>
+                      <audio controls preload="none" style="display: none;"></audio>
+                    </div>
+                    <div class="voice-creator-take" data-take-index="2" style="display: none;">
+                      <label class="voice-creator-take-label"><input type="radio" name="voice-creator-take" value="2" disabled> テイク 3</label>
+                      <span class="voice-creator-take-info">未生成</span>
+                      <audio controls preload="none" style="display: none;"></audio>
+                    </div>
+                  </div>
+
+                  <div class="voice-creator-save">
+                    <div class="form-group">
+                      <label for="input-voice-creator-name">
+                        保存名
+                        <span class="unit">半角英数字・_・-</span>
+                      </label>
+                      <input type="text" id="input-voice-creator-name" maxlength="40" placeholder="例：male_announcer">
+                    </div>
+                    <label class="voice-creator-check">
+                      <input type="checkbox" id="check-voice-creator-apply-instructions" checked>
+                      話し方の指示（スタイル）を普段の「話し方の指示」にも設定する
+                    </label>
+                    <div class="speech-cpp-actions">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-voice-creator-save" disabled>💾 保存してこのマスコットに適用</button>
+                    </div>
+                    <p class="form-hint" id="voice-creator-save-hint">保存すると参照音声に設定されます。「🗣️ テスト再生」で確認し、画面下の「保存して適用」で確定してください。</p>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- 状態に応じた 1 行案内バナー（外部ブリッジ用） -->
           <div class="stt-guide-box" id="tts-bridge-guide-box" style="display: none;">
             <span id="tts-bridge-guide-text"></span>
           </div>
@@ -276,6 +496,38 @@
               <div class="volume-slider-wrapper">
                 <input type="range" id="input-tts-volume" min="0" max="100" step="1" value="80">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-test-tts">🗣️ テスト再生</button>
+              </div>
+            </div>
+
+            <div class="sound-volume-row">
+              <div class="sound-label-area">
+                <label for="input-tts-emotion-intensity">
+                  感情演出の強さ
+                  <span class="unit" id="tts-emotion-intensity-display">100%</span>
+                </label>
+                <span class="form-hint">発話中の枠・光・頬赤み・感情符の演出強さを調整します（0% で OFF / 既定 100%）</span>
+              </div>
+              <div class="volume-slider-wrapper">
+                <input type="range" id="input-tts-emotion-intensity" min="0" max="100" step="5" value="100">
+              </div>
+            </div>
+
+            <div class="emotion-marks-panel" id="emotion-marks-panel">
+              <div class="emotion-marks-toggle-row">
+                <label class="checkbox-inline-label" for="toggle-tts-emotion-marks">
+                  <input type="checkbox" id="toggle-tts-emotion-marks" checked>
+                  <span>感情符（記号：♪ / !! / 💧 / 集中アクセント）を表示する</span>
+                </label>
+                <span class="form-hint">※ 仮置き既定 ON。絵柄に合わない場合は OFF にすると記号のみ非表示になり、頬赤み・枠光・表情パーツはそのまま活きます。</span>
+              </div>
+              <div class="emotion-preview-row" id="emotion-preview-buttons">
+                <span class="emotion-preview-label">実機プレビュー（このマスコットのみ・無音）:</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="neutral">通常</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="happy">嬉しい ♪</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="gentle">穏やか</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="surprised">驚き !!</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="sad">悲しい 💧</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-emotion-preview="serious">真剣</button>
               </div>
             </div>
 
@@ -885,13 +1137,13 @@
           </div>
         </div>
 
-        <!-- STEP 2: 目・口パーツの作成＆切り出し (Issue #81, #82) -->
+        <!-- STEP 2: 目・口パーツ＆感情パーツの作成＆切り出し (Issue #81, #82, #129) -->
         <div class="card" id="lipsync-part-cutout-card">
           <div class="card-header">
-            <h3>✂️ STEP 2：目・口パーツの作成＆切り出し（高精度・ブレゼロ方式）</h3>
+            <h3>✂️ STEP 2：目・口パーツ ＆ 感情パーツの作成＆切り出し（高精度・ブレゼロ方式）</h3>
           </div>
           <p class="card-desc">
-            STEP 1 の <code>close.png</code> をベースに、Nanobanana 3（Gemini の画像生成等）対応の専用プロンプトで作成した画像から「目だけ」「口だけ」の透過パーツを切り出して保存します（PNG / JPEG / WebP をそのまま読み込み、透過 PNG として自動保存）。背景・髪・輪郭が完全一致し、TTS 読み上げ中に自然な口パクと 3 段階まばたきが同時に動きます。
+            STEP 1 の <code>close.png</code> をベースに、Nanobanana 3（Gemini の画像生成等）対応の専用プロンプトで作成した画像から、基本パーツ（目・口）や案 4 の<b>感情ベース絵（完成顔・輪郭ごと保存）</b>・<b>感情パーツ（眉・目・口閉じ口角）</b>を作成して保存します。
           </p>
 
           <div class="part-cutout-layout">
@@ -902,23 +1154,50 @@
               </div>
               <div class="part-preview-toolbar">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-part-blink-preview" disabled>👁️ 点滅比較</button>
-                <label class="part-guide-toggle">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-part-overlay-check" style="display: none;" disabled>👁️ 目・口重ね確認</button>
+                <label class="part-guide-toggle" id="part-guide-toggle-wrap">
                   <input type="checkbox" id="toggle-part-guide" checked>
                   <span>楕円枠を表示</span>
                 </label>
               </div>
-              <p class="form-hint" style="margin: 0; font-size: 11px;">プレビュー上の楕円をドラッグして位置調整できます（目の場合はクリックで左右切替）。</p>
+              <p class="form-hint" id="part-preview-hint" style="margin: 0; font-size: 11px;">プレビュー上の楕円をドラッグして位置調整できます（目・眉の場合はクリックで左右切替）。</p>
             </div>
 
             <div class="part-cutout-controls-col">
               <div class="form-group">
                 <label for="lipsync-part-target">作成するパーツを選択</label>
                 <select id="lipsync-part-target">
-                  <option value="mouth_small.png">mouth_small.png（口：小さく開く「い」）</option>
-                  <option value="mouth_mid.png">mouth_mid.png（口：半開き「え・お」）</option>
-                  <option value="mouth_open.png" selected>mouth_open.png（口：大きく開く「あ」）</option>
-                  <option value="eye_half.png">eye_half.png（目：半開き）</option>
-                  <option value="eye_close.png">eye_close.png（目：閉じる）</option>
+                  <optgroup label="基本パーツ（リップシンク・まばたき）">
+                    <option value="mouth_small.png">mouth_small.png（口：小さく開く「い」）</option>
+                    <option value="mouth_mid.png">mouth_mid.png（口：半開き「え・お」）</option>
+                    <option value="mouth_open.png" selected>mouth_open.png（口：大きく開く「あ」）</option>
+                    <option value="eye_half.png">eye_half.png（目：半開き）</option>
+                    <option value="eye_close.png">eye_close.png（目：閉じる）</option>
+                  </optgroup>
+                  <optgroup label="感情ベース絵（完成顔・輪郭ごと保存／まず happy・sad がおすすめ）">
+                    <option value="emotion_happy_base.png">emotion_happy_base.png（嬉しい：笑顔閉じ目＋微笑み輪郭）</option>
+                    <option value="emotion_sad_base.png">emotion_sad_base.png（悲しい：困り眉＋伏し目輪郭）</option>
+                    <option value="emotion_surprised_base.png">emotion_surprised_base.png（驚き：見開き目＋眉上げ輪郭）</option>
+                    <option value="emotion_serious_base.png">emotion_serious_base.png（真剣：引き締め眉＋半目輪郭）</option>
+                    <option value="emotion_gentle_base.png">emotion_gentle_base.png（穏やか：優しい微笑み輪郭・任意）</option>
+                  </optgroup>
+                  <optgroup label="感情パーツ：独立眉（左右2楕円・瞬き中も維持）">
+                    <option value="emotion_happy_brow.png">emotion_happy_brow.png（嬉しい：笑顔の眉）</option>
+                    <option value="emotion_sad_brow.png">emotion_sad_brow.png（悲しい：困り眉）</option>
+                    <option value="emotion_surprised_brow.png">emotion_surprised_brow.png（驚き：上げ眉）</option>
+                    <option value="emotion_serious_brow.png">emotion_serious_brow.png（真剣：引き締めた眉）</option>
+                  </optgroup>
+                  <optgroup label="感情パーツ：感情目（左右2楕円）">
+                    <option value="emotion_happy_eye.png">emotion_happy_eye.png（嬉しい：笑顔の閉じ目）</option>
+                    <option value="emotion_sad_eye.png">emotion_sad_eye.png（悲しい：伏し目）</option>
+                    <option value="emotion_surprised_eye.png">emotion_surprised_eye.png（驚き：見開き目）</option>
+                    <option value="emotion_serious_eye.png">emotion_serious_eye.png（真剣：引き締めた半目）</option>
+                  </optgroup>
+                  <optgroup label="感情パーツ：口閉じ口角（1楕円・ベース絵なし時の口角基準）">
+                    <option value="emotion_happy_mouth_close.png">emotion_happy_mouth_close.png（嬉しい：微笑みの閉じ口）</option>
+                    <option value="emotion_sad_mouth_close.png">emotion_sad_mouth_close.png（悲しい：口角を下げた閉じ口）</option>
+                    <option value="emotion_serious_mouth_close.png">emotion_serious_mouth_close.png（真剣：引き締めた閉じ口）</option>
+                  </optgroup>
                 </select>
               </div>
 
@@ -929,18 +1208,18 @@
               </div>
 
               <div class="part-ellipse-select-row" id="part-eye-selector-row" style="display: none;">
-                <span class="part-control-label">調整中の目：</span>
+                <span class="part-control-label" id="part-dual-selector-label">調整中の目：</span>
                 <label class="radio-inline-label">
                   <input type="radio" name="part-active-ellipse" value="0" checked>
-                  <span>向かって左の目</span>
+                  <span id="part-dual-left-label">向かって左の目</span>
                 </label>
                 <label class="radio-inline-label">
                   <input type="radio" name="part-active-ellipse" value="1">
-                  <span>向かって右の目</span>
+                  <span id="part-dual-right-label">向かって右の目</span>
                 </label>
               </div>
 
-              <div class="part-sliders-box">
+              <div class="part-sliders-box" id="part-ellipse-sliders-box">
                 <div class="part-slider-row">
                   <label for="lipsync-mask-rx">横幅</label>
                   <input type="range" id="lipsync-mask-rx" min="4" max="38" step="0.5" value="11">
@@ -958,6 +1237,16 @@
                 </div>
               </div>
 
+              <div class="part-sliders-box" id="part-base-scale-box" style="display: none;">
+                <div class="part-slider-row">
+                  <label for="lipsync-base-scale">微拡大縮小</label>
+                  <input type="range" id="lipsync-base-scale" min="96" max="104" step="0.5" value="100">
+                  <span id="lipsync-base-scale-val" class="part-val-label">100.0%</span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-part-scale-reset" title="拡大率を100%へ戻す">100%</button>
+                </div>
+                <p class="form-hint" style="margin: 0; font-size: 11px;">「👁️ 目・口重ね確認」を ON にして、既存の目・口パーツと 1px もズレない位置へ合わせてから保存してください。</p>
+              </div>
+
               <div class="part-nudge-row">
                 <span class="part-control-label">1px位置補正：</span>
                 <div class="part-nudge-buttons">
@@ -972,7 +1261,19 @@
 
               <div class="part-save-row">
                 <button type="button" class="btn btn-save" id="btn-save-lipsync-part" disabled>✂️ パーツを切り出して保存</button>
+                <button type="button" class="btn btn-save" id="btn-preview-target-emotion" style="display: none;" disabled>🎭 この感情を実機確認</button>
               </div>
+              <p class="form-hint" id="btn-preview-target-emotion-hint" style="display: none; margin-top: 4px;"></p>
+            </div>
+          </div>
+
+          <div class="emotion-parts-installed-box" id="emotion-parts-installed-box">
+            <div class="emotion-parts-installed-header">
+              <span class="emotion-parts-installed-title">🎭 配置済みの感情パーツ（<code>avatars/lipsync/emotion_*.png</code>）</span>
+              <span class="form-hint">※ 削除できるのは感情パーツのみです（基本の <code>close.png</code>・目・口は保護されます）。</span>
+            </div>
+            <div class="emotion-parts-chip-list" id="emotion-parts-chip-list">
+              <span class="form-hint">感情パーツは未配置です（まずは <code>emotion_happy_base.png</code> と <code>emotion_sad_base.png</code> の 2 感情から試すのがおすすめです）。</span>
             </div>
           </div>
         </div>

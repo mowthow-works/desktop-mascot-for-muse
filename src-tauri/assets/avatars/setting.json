@@ -11,7 +11,8 @@
     "enabled": false,
     "endpoint_url": "http://127.0.0.1:8080/tts",
     "volume": 80,
-    "timeout_sec": 30
+    "timeout_sec": 30,
+    "emotion_expression_intensity": 100
   },
   "stt": {
     "enabled": false,

@@ -111,6 +111,130 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
                 message: '稼働中 (backend: voicevox)',
               };
             }
+            if (cmd === 'get_speech_cpp_environment') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) return window.__MOCK_SPEECH_CPP_ENV__;
+              return {
+                binary_installed: true,
+                binary_path: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.desktop-mascot\\speech_runtime\\v0.17.0\\speech.exe',
+                binary_version: 'speech.cpp 0.17.0',
+                pinned_version: '0.17.0',
+                vulkan_available: true,
+                devices: [
+                  { name: 'Vulkan0', description: 'Intel(R) UHD Graphics 630', kind: 'igpu', memory_total: 17179869184, memory_free: 17179869184 },
+                  { name: 'Vulkan1', description: 'NVIDIA GeForce GTX 1650', kind: 'gpu', memory_total: 4294967296, memory_free: 4100000000 },
+                ],
+                recommended_device: 'Vulkan1',
+                fetched_models: ['irodori-tts-v5-mf:q8_0'],
+                voices: ['lucky'],
+                voices_dir: 'C:\\Users\\mock\\AppData\\Local\\works.mowthow.desktop-mascot\\voices',
+                legacy_voices: ['happy'],
+                host_running: false,
+                host_status: null,
+                protocol_mismatch_error: null,
+                vulkan_warning: null,
+              };
+            }
+            if (cmd === 'setup_speech_cpp') {
+              return {
+                ok: true,
+                binary_path: 'C:\\mock\\speech.exe',
+                model: args?.model || 'irodori-tts-v5-mf:q8_0',
+                devices: [],
+                recommended_device: 'Vulkan1',
+                message: 'speech.cpp のセットアップが完了しました',
+              };
+            }
+            if (cmd === 'import_legacy_tts_voices') {
+              return { imported: ['happy'], skipped: [], failed: [] };
+            }
+            if (cmd === 'reconfigure_speech_host') {
+              return null;
+            }
+            if (cmd === 'setup_voice_design_model') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) {
+                window.__MOCK_SPEECH_CPP_ENV__.voice_design_model_fetched = true;
+                const fm = Array.isArray(window.__MOCK_SPEECH_CPP_ENV__.fetched_models)
+                  ? window.__MOCK_SPEECH_CPP_ENV__.fetched_models
+                  : [];
+                if (!fm.includes('irodori-tts-v5:q8_0')) fm.push('irodori-tts-v5:q8_0');
+                window.__MOCK_SPEECH_CPP_ENV__.fetched_models = fm;
+              }
+              return 'irodori-tts-v5:q8_0';
+            }
+            if (cmd === 'cancel_voice_design_model_setup') {
+              return true;
+            }
+            if (cmd === 'remove_voice_design_model') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) {
+                window.__MOCK_SPEECH_CPP_ENV__.voice_design_model_fetched = false;
+                window.__MOCK_SPEECH_CPP_ENV__.fetched_models = (window.__MOCK_SPEECH_CPP_ENV__.fetched_models || []).filter(
+                  (m) => m !== 'irodori-tts-v5:q8_0'
+                );
+              }
+              return true;
+            }
+            if (cmd === 'finish_reference_voice_session') {
+              return true;
+            }
+            if (cmd === 'generate_reference_voice_take') {
+              window.__MOCK_VOICE_TAKE_CALLS__ = (window.__MOCK_VOICE_TAKE_CALLS__ || 0) + 1;
+              if (window.__MOCK_VOICE_HOLD__) {
+                return new Promise((resolve) => {
+                  window.__MOCK_VOICE_RESOLVE__ = resolve;
+                });
+              }
+              if ((window.__MOCK_VOICE_NULL_COUNT__ || 0) > 0) {
+                window.__MOCK_VOICE_NULL_COUNT__ -= 1;
+                return null;
+              }
+              if (window.__MOCK_VOICE_ERROR__) {
+                throw new Error(window.__MOCK_VOICE_ERROR__);
+              }
+              const bytes = new Uint8Array(44 + 960);
+              const dv = new DataView(bytes.buffer);
+              'RIFF'.split('').forEach((c, i) => dv.setUint8(i, c.charCodeAt(0)));
+              dv.setUint32(4, 36 + 960, true);
+              'WAVEfmt '.split('').forEach((c, i) => dv.setUint8(8 + i, c.charCodeAt(0)));
+              dv.setUint32(16, 16, true);
+              dv.setUint16(20, 1, true);
+              dv.setUint16(22, 1, true);
+              dv.setUint32(24, 48000, true);
+              dv.setUint32(28, 96000, true);
+              dv.setUint16(32, 2, true);
+              dv.setUint16(34, 16, true);
+              'data'.split('').forEach((c, i) => dv.setUint8(36 + i, c.charCodeAt(0)));
+              dv.setUint32(40, 960, true);
+              let bin = '';
+              bytes.forEach((b) => { bin += String.fromCharCode(b); });
+              return {
+                seed: args.seed,
+                wav_data_url: `data:audio/wav;base64,${btoa(bin)}`,
+                duration_sec: 8.5 + (args.seed % 7) / 10,
+              };
+            }
+            if (cmd === 'cancel_reference_voice_take') {
+              if (window.__MOCK_VOICE_RESOLVE__) {
+                window.__MOCK_VOICE_RESOLVE__(null);
+                window.__MOCK_VOICE_RESOLVE__ = null;
+              }
+              return [args?.requestId];
+            }
+            if (cmd === 'reference_voice_exists') {
+              return !!window.__MOCK_VOICE_EXISTS__;
+            }
+            if (cmd === 'save_created_reference_voice') {
+              if (window.__MOCK_SPEECH_CPP_ENV__) {
+                const list = Array.isArray(window.__MOCK_SPEECH_CPP_ENV__.voice_entries)
+                  ? window.__MOCK_SPEECH_CPP_ENV__.voice_entries
+                  : [];
+                if (!list.some((e) => e.name === args.name)) {
+                  list.push({ name: args.name, scope: 'profile' });
+                  window.__MOCK_SPEECH_CPP_ENV__.voice_entries = list;
+                  window.__MOCK_SPEECH_CPP_ENV__.voices = list.map((e) => e.name);
+                }
+              }
+              return { name: args.name, scope: 'profile' };
+            }
             if (cmd === 'check_stt_bridge_health') {
               if (window.__MOCK_STT_HEALTH__) return window.__MOCK_STT_HEALTH__;
               return {
@@ -624,6 +748,8 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       enabled: true,
       endpoint_url: 'http://127.0.0.1:18080/tts',
       volume: 65,
+      emotion_expression_intensity: 100,
+      emotion_marks_enabled: true,
       timeout_sec: 20,
       voice: '',
       caption: '',
@@ -681,11 +807,11 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await expect(page.locator('#lipsync-part-target')).toBeVisible();
     await expect(page.locator('#btn-load-part-source')).toContainText('パーツを切り出す画像を選択する');
 
-    // 口3種 + 目2種の計5種すべてが選択肢に揃っていること
+    // 口3種 + 目2種の基本5種が先頭にすべて揃っていること（Issue #129 で感情パーツ群を追加拡張）
     const optionValues = await page.locator('#lipsync-part-target option').evaluateAll(
       (els) => els.map((e) => e.value)
     );
-    expect(optionValues).toEqual([
+    expect(optionValues.slice(0, 5)).toEqual([
       'mouth_small.png',
       'mouth_mid.png',
       'mouth_open.png',
@@ -732,7 +858,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       ['mouth_mid.png', '中くらいに開けた形（え・お）', '口元以外は一切変更しないでください'],
       ['mouth_open.png', '大きく開けた形（あ）', '口元以外は一切変更しないでください'],
       ['eye_half.png', '自然な半開き（まばたきの途中）', '目元以外は一切変更しないでください'],
-      ['eye_close.png', '自然なまばたきの穏やかな閉じ目', '目元以外は一切変更しないでください'],
+      ['eye_close.png', '自然なまばたきの閉じ目', '目元以外は一切変更しないでください'],
     ];
 
     for (const [target, partCue, regionCue] of expectations) {
@@ -1545,5 +1671,583 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     );
     await expect(page.locator('#legacy-fallback-dir-notice')).toBeVisible();
     await expect(page.locator('#legacy-fallback-dir-path')).toHaveText('E:\\Apps\\DesktopMascot\\avatars');
+  });
+
+  test('Issue #117: 設定画面で内蔵 speech.cpp 切替・GPU選択・q4_k非表示・参照音声未設定警告・Vulkan非対応時のLocalTTSBridge誘導・保存が機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 900 });
+    await page.goto('/settings.html');
+
+    // 1. 内蔵 speech.cpp へ切り替え
+    await page.locator('label.tts-engine-option:has(input[value="speech_cpp"])').click();
+    await expect(page.locator('#speech-cpp-panel')).toBeVisible();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('準備完了');
+
+    // モデル選択肢に q8_0 / f16 のみ含まれ、q4_k が存在しないこと
+    const modelValues = await page.locator('#select-speech-model option').evaluateAll((opts) => opts.map((o) => o.value));
+    expect(modelValues).toEqual(['irodori-tts-v5-mf:q8_0', 'irodori-tts-v5-mf:f16']);
+    expect(modelValues.some((v) => v.includes('q4'))).toBe(false);
+
+    // GPU デバイス一覧に GTX 1650 (Vulkan1) が表示され選択できること
+    await expect(page.locator('#speech-device-hint')).toContainText('Vulkan1');
+    await page.locator('#select-speech-device').selectOption('Vulkan1');
+
+    // 参照音声未設定時は声色変化の警告バナーが表示され、音声選択で消えること
+    await expect(page.locator('#speech-voice-none-warning')).toBeVisible();
+    await page.locator('#select-speech-voice-preset').selectOption('lucky');
+    await expect(page.locator('#speech-voice-none-warning')).toBeHidden();
+
+    // 旧 LocalTTSBridge 参照音声の取り込みボタンが表示・動作すること
+    await expect(page.locator('#btn-import-legacy-voices')).toBeVisible();
+    await page.locator('#btn-import-legacy-voices').click();
+    const importCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'import_legacy_tts_voices')
+    );
+    expect(importCall).toBeTruthy();
+
+    // 設定を保存すると engine: speech_cpp / speech_model / speech_device が保存され reconfigure_speech_host が呼ばれること
+    await page.locator('#btn-save').click();
+    const savedCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_plugin_configs')
+    );
+    expect(savedCall.args.setting.tts.engine).toBe('speech_cpp');
+    expect(savedCall.args.setting.tts.speech_model).toBe('irodori-tts-v5-mf:q8_0');
+    expect(savedCall.args.setting.tts.speech_device).toBe('Vulkan1');
+    expect(savedCall.args.setting.tts.voice).toBe('lucky');
+
+    const reconfCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'reconfigure_speech_host')
+    );
+    expect(reconfCall).toBeTruthy();
+    expect(reconfCall.args).toEqual({ model: 'irodori-tts-v5-mf:q8_0', device: 'Vulkan1' });
+
+    // 1.5. GPU 空き VRAM 不足・LocalTTSBridge 併用警告が #speech-cpp-vram-warning に表示されること (P0-2)
+    await page.evaluate(() => {
+      window.__MOCK_SPEECH_CPP_ENV__ = {
+        ...window.__MOCK_SPEECH_CPP_ENV__,
+        vulkan_available: true,
+        vulkan_warning: null,
+        vram_free_mib: 1620,
+        vram_total_mib: 4096,
+        vram_required_mib: 2200,
+        local_tts_bridge_running: true,
+        vram_warning: 'GPU の空き VRAM が不足しています（空き 1620 MiB / 推奨 2200 MiB 以上）。LocalTTSBridge が同時起動しているため終了をおすすめします。',
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    await expect(page.locator('#speech-cpp-vram-warning')).toBeVisible();
+    await expect(page.locator('#speech-cpp-vram-warning-text')).toContainText('1620 MiB');
+    await expect(page.locator('#speech-cpp-vram-warning-text')).toContainText('LocalTTSBridge');
+    await expect(page.locator('#speech-cpp-env-summary')).toContainText('空き VRAM: 1620 / 4096 MiB');
+
+    // 2. Vulkan 非対応時は LocalTTSBridge 誘導警告と切替ボタンが表示され、クリックで外部ブリッジへ切替できること
+    await page.evaluate(() => {
+      window.__MOCK_SPEECH_CPP_ENV__ = {
+        binary_installed: false,
+        binary_path: null,
+        binary_version: null,
+        pinned_version: '0.17.0',
+        vulkan_available: false,
+        devices: [],
+        recommended_device: null,
+        fetched_models: [],
+        voices: [],
+        voices_dir: 'C:\\mock\\voices',
+        legacy_voices: [],
+        host_running: false,
+        host_status: null,
+        protocol_mismatch_error: null,
+        vulkan_warning: 'Vulkan ランタイム（vulkan-1.dll）が見つかりません。外部ブリッジ互換（LocalTTSBridge）へ切り替えてご利用ください。',
+        vram_warning: null,
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    await expect(page.locator('#tts-bridge-status-pill')).toHaveText('Vulkan非対応');
+    await expect(page.locator('#speech-cpp-vulkan-warning')).toBeVisible();
+    await expect(page.locator('#speech-cpp-vram-warning')).toBeHidden();
+    await expect(page.locator('#speech-cpp-vulkan-warning-text')).toContainText('LocalTTSBridge');
+
+    await page.locator('#btn-switch-to-external-bridge').click();
+    await expect(page.locator('#speech-cpp-panel')).toBeHidden();
+    await expect(page.locator('input[name="tts-engine"][value="external_bridge"]')).toBeChecked();
+  });
+
+  test('Issue #122: 参照音声作成ドロワーで声質設計モデルのオンデマンド取得・削除、voice_caption/instructions 2欄分離、テイク数選択、試聴・保存・MF自動復帰・（共有）ラベルが機能すること', async ({ page }) => {
+    await page.setViewportSize({ width: 700, height: 1100 });
+    await page.goto('/settings.html');
+    await page.locator('label.tts-engine-option:has(input[value="speech_cpp"])').click();
+    await expect(page.locator('#speech-cpp-panel')).toBeVisible();
+
+    // 旧 Voice Design 非対応の文言が消え、作成導線への案内に変わっていること
+    const warn = page.locator('#speech-voice-none-warning');
+    await expect(warn).toBeVisible();
+    await expect(warn).not.toContainText('Voice Design');
+    await expect(warn).toContainText('参照音声を作成');
+
+    // 共有（旧）フォルダの声には「（共有）」ラベルが付き、声質設計モデル未取得時は生成ボタンが無効化されること
+    await page.evaluate(() => {
+      window.__MOCK_SPEECH_CPP_ENV__ = {
+        binary_installed: true,
+        binary_path: 'C:\\mock\\speech.exe',
+        binary_version: 'speech.cpp 0.17.0',
+        pinned_version: '0.17.0',
+        vulkan_available: true,
+        devices: [],
+        recommended_device: 'Vulkan1',
+        fetched_models: ['irodori-tts-v5-mf:q8_0'],
+        voice_design_model: 'irodori-tts-v5:q8_0',
+        voice_design_model_fetched: false,
+        voices: ['lucky', 'mine'],
+        voice_entries: [
+          { name: 'lucky', scope: 'shared' },
+          { name: 'mine', scope: 'profile' },
+        ],
+        voices_dir: 'C:\\mock\\muse\\voices',
+        legacy_voices: [],
+        host_running: false,
+        host_status: null,
+        protocol_mismatch_error: null,
+        vulkan_warning: null,
+        vram_warning: null,
+      };
+    });
+    await page.locator('#btn-redetect-tts-bridge').click();
+    const optionTexts = await page.locator('#select-speech-voice-preset option').allTextContents();
+    expect(optionTexts).toContain('lucky（共有）');
+    expect(optionTexts).toContain('mine');
+
+    // ドロワーを開くとモデル取得ボタンが表示され、未取得のままでは生成ボタンが無効であること
+    await page.locator('#voice-creator-details > summary').click();
+    await expect(page.locator('#voice-design-model-summary')).toContainText('1.66 GB');
+    await expect(page.locator('#btn-setup-voice-design-model')).toBeVisible();
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeHidden();
+    await expect(page.locator('#btn-voice-creator-generate')).toBeDisabled();
+    await expect(page.locator('#btn-voice-creator-save')).toBeDisabled();
+
+    // ガイドに声質と話し方の分離・ニュアンス候補・一時待機・このマスコット専用が明記されていること
+    const guide = page.locator('#voice-creator-guide');
+    await expect(guide).toBeVisible();
+    await expect(guide).toContainText('作りたい声（声質）');
+    await expect(guide).toContainText('落ち着いた丁寧文');
+    await expect(guide).toContainText('普段の読み上げに近い口調');
+    await expect(guide).toContainText('2〜3 文・約 10 秒');
+    await expect(guide).toContainText('このマスコット専用');
+    await expect(guide).toContainText('通常読み上げが一時待機');
+
+    // オンデマンド取得ボタンで声質設計モデルを取得すると生成ボタンと削除ボタンが有効になること
+    await page.locator('#btn-setup-voice-design-model').click();
+    await expect(page.locator('#voice-design-model-summary')).toContainText('取得済み');
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeVisible();
+    await expect(page.locator('#voice-design-remove-note')).toContainText('そのまま残ります');
+    await expect(page.locator('#btn-voice-creator-generate')).toBeEnabled();
+
+    // 声質チップと話し方チップが別々の入力欄に入ること
+    await page.locator('#voice-creator-voice-chips button').first().click();
+    await page.locator('#voice-creator-style-chips button').first().click();
+    const voiceCaption = '落ち着いた低い男性の声。大人の男性らしい重厚で澄んだ響き。';
+    const styleInstructions = 'アナウンサーのように明瞭で丁寧な話し方。';
+    await expect(page.locator('#input-voice-creator-voice-caption')).toHaveValue(voiceCaption);
+    await expect(page.locator('#input-voice-creator-instructions')).toHaveValue(styleInstructions);
+    await expect(page.locator('#input-voice-creator-material')).toHaveValue(/秘書のアシスタント/);
+
+    // 既定は 1 テイク（1 行表示）、3 テイク選択でボタンと行数が連動すること
+    await expect(page.locator('#btn-voice-creator-generate')).toContainText('1 テイク生成');
+    await expect(page.locator('#voice-creator-takes .voice-creator-take:visible')).toHaveCount(1);
+    await page.locator('#select-voice-creator-take-count').selectOption('3');
+    await expect(page.locator('#btn-voice-creator-generate')).toContainText('3 テイク生成');
+    await expect(page.locator('#voice-creator-takes .voice-creator-take:visible')).toHaveCount(3);
+
+    // 3 テイク生成: voiceCaption / instructions が分離して渡り、完了後に finish_reference_voice_session で MF へ復帰すること
+    await page.evaluate(() => {
+      window.__TAURI_INVOKED__.length = 0;
+    });
+    await page.locator('#btn-voice-creator-generate').click();
+    await expect(page.locator('#voice-creator-takes input[type="radio"]:not([disabled])')).toHaveCount(3, { timeout: 10000 });
+    await expect(page.locator('#voice-creator-status')).toContainText('生成完了');
+    const takeCalls = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'generate_reference_voice_take').map((c) => c.args)
+    );
+    expect(takeCalls.length).toBe(3);
+    expect(new Set(takeCalls.map((c) => c.seed)).size).toBe(3);
+    expect(takeCalls.every((c) => c.voiceCaption === voiceCaption)).toBe(true);
+    expect(takeCalls.every((c) => c.instructions === styleInstructions)).toBe(true);
+    expect(takeCalls.every((c) => /秘書のアシスタント/.test(c.materialText))).toBe(true);
+    const finishCalled = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.some((c) => c.cmd === 'finish_reference_voice_session')
+    );
+    expect(finishCalled).toBe(true);
+
+    // 各テイクに試聴プレーヤーが表示され、最初のテイクが選択済みになること
+    await expect(page.locator('#voice-creator-takes audio').first()).toBeVisible();
+    await expect(page.locator('#voice-creator-takes input[type="radio"]').first()).toBeChecked();
+    await expect(page.locator('#btn-voice-creator-save')).toBeEnabled();
+
+    // 不正な名前では保存されないこと
+    await page.locator('#voice-creator-takes input[type="radio"]').nth(1).check();
+    await page.locator('#input-voice-creator-name').fill('bad name');
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#voice-creator-status')).toContainText('半角英数字');
+    expect(await page.evaluate(() => window.__TAURI_INVOKED__.some((c) => c.cmd === 'save_created_reference_voice'))).toBe(false);
+
+    // 保存して適用: 参照音声名が設定され、Style 欄には instructions のみが反映されること（voice_caption は混ぜない）
+    await page.locator('#input-voice-creator-name').fill('male_announcer');
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#voice-creator-status')).toContainText('male_announcer');
+    const saveCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_created_reference_voice')
+    );
+    expect(saveCall.args.name).toBe('male_announcer');
+    expect(saveCall.args.overwrite).toBe(false);
+    expect(saveCall.args.wavDataUrl.startsWith('data:audio/wav;base64,')).toBe(true);
+    await expect(page.locator('#input-tts-voice')).toHaveValue('male_announcer');
+    await expect(page.locator('#select-speech-voice-preset')).toHaveValue('male_announcer');
+    await expect(page.locator('#input-tts-caption')).toHaveValue(styleInstructions);
+
+    // 同名が存在する場合は上書き確認が出て、承諾時のみ overwrite=true で保存されること
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_EXISTS__ = true;
+      window.__TAURI_INVOKED__.length = 0;
+    });
+    page.once('dialog', (d) => d.dismiss());
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#btn-voice-creator-save')).toBeEnabled();
+    expect(await page.evaluate(() => window.__TAURI_INVOKED__.some((c) => c.cmd === 'save_created_reference_voice'))).toBe(false);
+    page.once('dialog', (d) => d.accept());
+    await page.locator('#btn-voice-creator-save').click();
+    await expect.poll(() =>
+      page.evaluate(() => window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_created_reference_voice')?.args?.overwrite)
+    ).toBe(true);
+
+    // instructions 反映チェックを外して保存すると caption は変更されないこと
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_EXISTS__ = false;
+    });
+    await page.locator('#tts-advanced-details > summary').click();
+    await page.locator('#input-tts-caption').fill('元の指示');
+    await page.locator('#check-voice-creator-apply-instructions').uncheck();
+    await page.locator('#input-voice-creator-name').fill('second_voice');
+    await page.locator('#btn-voice-creator-save').click();
+    await expect(page.locator('#input-tts-voice')).toHaveValue('second_voice');
+    await expect(page.locator('#select-speech-voice-preset')).toHaveValue('second_voice');
+    await expect(page.locator('#input-tts-caption')).toHaveValue('元の指示');
+
+    // 生成中のキャンセルで中断でき、削除ボタンは生成中無効化され、キャンセル後に MF 復帰＆削除ボタン復帰すること
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_HOLD__ = true;
+      window.__TAURI_INVOKED__.length = 0;
+    });
+    await page.locator('#btn-voice-creator-generate').click();
+    await expect(page.locator('#btn-voice-creator-cancel')).toBeVisible();
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeDisabled();
+    await page.locator('#btn-voice-creator-cancel').click();
+    await expect(page.locator('#btn-voice-creator-generate')).toBeEnabled();
+    await expect(page.locator('#btn-remove-voice-design-model')).toBeEnabled();
+    await expect(page.locator('#voice-creator-status')).toContainText('キャンセル');
+    const cancelCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'cancel_reference_voice_take')
+    );
+    expect(cancelCall.args.requestId).toMatch(/^voice-creator-/);
+
+    // 声質設計モデルの削除ボタンを押して確認承諾するとモデルが削除され生成ボタンが無効化されること
+    await page.evaluate(() => {
+      window.__MOCK_VOICE_HOLD__ = false;
+    });
+    page.once('dialog', (d) => d.accept());
+    await page.locator('#btn-remove-voice-design-model').click();
+    await expect(page.locator('#btn-setup-voice-design-model')).toBeVisible();
+    await expect(page.locator('#btn-voice-creator-generate')).toBeDisabled();
+  });
+
+  test('Issue #128 案4 Phase 1a: 設定画面の感情符 ON/OFF トグル保存と 6 感情ライブプレビュー送出が機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__TAURI_INVOKED__ = [];
+      window.__SAVED_SETTING__ = null;
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_provider_info') {
+              return {
+                key: 'muse',
+                display_name: 'Muse',
+                default_avatar_name: 'ラッキー',
+                capabilities: { supports_usage_limit: true, supports_live_quotes: true },
+              };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return {
+                setting: {
+                  tts: {
+                    enabled: true,
+                    engine: 'speech_cpp',
+                    speech_model: 'irodori-tts-v5-mf:q8_0',
+                    emotion_expression_intensity: 85,
+                    emotion_marks_enabled: true,
+                  },
+                },
+                quotes: { touch_reactions: ['はーい'], default_idle_quotes: ['待機中'] },
+              };
+            }
+            if (cmd === 'get_speech_cpp_environment') {
+              return {
+                binary_installed: true,
+                fetched_models: ['irodori-tts-v5-mf:q8_0'],
+                voice_design_model_fetched: false,
+                devices: ['Vulkan1'],
+                recommended_device: 'Vulkan1',
+                host_running: true,
+                voices: [],
+              };
+            }
+            if (cmd === 'save_plugin_configs') {
+              window.__SAVED_SETTING__ = args?.setting || null;
+              return true;
+            }
+            if (cmd === 'preview_emotion_expression') return true;
+            if (cmd === 'get_lipsync_status') return { ready_mode: 'incomplete' };
+            if (cmd === 'get_mcp_status') return { enabled: false };
+            if (cmd === 'get_challenge_status') return { blocked: false };
+            if (cmd === 'get_gadget_config') return { mascot_scale: 'standard' };
+            if (cmd === 'get_autostart_status') return false;
+            return null;
+          },
+        },
+        event: { listen: async () => () => {} },
+        window: { getCurrentWindow: () => ({ close: async () => {} }) },
+      };
+    });
+
+    await page.setViewportSize({ width: 700, height: 1100 });
+    await page.goto('/settings.html');
+
+    // 感情符トグルは初期 ON、プレビューボタンは厳密に 6 感情のみ（angry ボタンなし）
+    const marksToggle = page.locator('#toggle-tts-emotion-marks');
+    await expect(marksToggle).toBeChecked();
+    const previewBtns = page.locator('#emotion-preview-buttons [data-emotion-preview]');
+    await expect(previewBtns).toHaveCount(6);
+    await expect(page.locator('#emotion-preview-buttons [data-emotion-preview="angry"]')).toHaveCount(0);
+
+    // 嬉しいプレビュー（ON / 強度 85%）→ preview_emotion_expression が送出されること
+    await page.locator('#emotion-preview-buttons [data-emotion-preview="happy"]').click();
+    const call1 = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(call1.args).toMatchObject({ category: 'happy', marksEnabled: true, intensity: 85 });
+
+    // トグルを OFF にして真剣プレビュー → marksEnabled: false で送出され、保存すると emotion_marks_enabled: false が永続化されること
+    await marksToggle.uncheck();
+    await page.locator('#emotion-preview-buttons [data-emotion-preview="serious"]').click();
+    const call2 = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(call2.args).toMatchObject({ category: 'serious', marksEnabled: false, intensity: 85 });
+
+    await page.locator('#btn-save').click();
+    await expect.poll(() => page.evaluate(() => window.__SAVED_SETTING__?.tts?.emotion_marks_enabled)).toBe(false);
+  });
+
+  test('Issue #129 案4 Phase 1b: STEP 2 で感情ベース絵モード（微スケール・目口重ね確認・閉じ口プロンプト・上書き確認）、眉2楕円、一覧チップ削除＆即プレビューが機能すること', async ({ page }) => {
+    await page.addInitScript(() => {
+      const TINY_PNG =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC';
+      window.__TAURI_INVOKED__ = [];
+      window.__COPIED_TEXT__ = '';
+      window.__MOCK_EMOTION_FILES__ = ['emotion_happy_base.png'];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (txt) => {
+            window.__COPIED_TEXT__ = String(txt || '');
+          },
+        },
+      });
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_provider_info') {
+              return {
+                key: 'muse',
+                display_name: 'Muse',
+                default_avatar_name: 'ラッキー',
+                capabilities: { supports_usage_limit: true, supports_live_quotes: true },
+              };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return {
+                setting: { tts: { enabled: true, emotion_expression_intensity: 100, emotion_marks_enabled: true } },
+                quotes: { touch_reactions: ['はーい'], default_idle_quotes: ['待機中'] },
+              };
+            }
+            if (cmd === 'get_lipsync_status') {
+              return {
+                has_close: true,
+                has_eye_close: true,
+                has_mouth_open: true,
+                ready_mode: 'parts',
+                emotion_part_files: [...window.__MOCK_EMOTION_FILES__],
+              };
+            }
+            if (cmd === 'get_lipsync_pack') {
+              return {
+                ready_mode: 'parts',
+                close: TINY_PNG,
+                eye_close: TINY_PNG,
+                mouth_open: TINY_PNG,
+                emotion_parts: {},
+              };
+            }
+            if (cmd === 'save_lipsync_image') {
+              const fn = args?.fileName;
+              if (fn && fn.startsWith('emotion_') && !window.__MOCK_EMOTION_FILES__.includes(fn)) {
+                window.__MOCK_EMOTION_FILES__.push(fn);
+              }
+              return {
+                has_close: true,
+                has_eye_close: true,
+                has_mouth_open: true,
+                ready_mode: 'parts',
+                emotion_part_files: [...window.__MOCK_EMOTION_FILES__],
+              };
+            }
+            if (cmd === 'delete_emotion_lipsync_image') {
+              const fn = args?.fileName;
+              window.__MOCK_EMOTION_FILES__ = window.__MOCK_EMOTION_FILES__.filter((x) => x !== fn);
+              return {
+                has_close: true,
+                has_eye_close: true,
+                has_mouth_open: true,
+                ready_mode: 'parts',
+                emotion_part_files: [...window.__MOCK_EMOTION_FILES__],
+              };
+            }
+            if (cmd === 'preview_emotion_expression') return true;
+            if (cmd === 'get_speech_cpp_environment') {
+              return { binary_installed: false, fetched_models: [], voices: [] };
+            }
+            if (cmd === 'get_mcp_status') return { enabled: false };
+            if (cmd === 'get_challenge_status') return { blocked: false };
+            if (cmd === 'get_gadget_config') return { mascot_scale: 'standard' };
+            if (cmd === 'get_autostart_status') return false;
+            return null;
+          },
+        },
+        event: { listen: async () => () => {} },
+        window: { getCurrentWindow: () => ({ close: async () => {} }) },
+      };
+    });
+
+    await page.setViewportSize({ width: 820, height: 1200 });
+    await page.goto('/settings.html');
+    await page.locator('.tab-btn[data-tab="tab-folders"]').click();
+
+    // 配置済みチップに emotion_happy_base.png が表示され、🎭 プレビューボタンが動作すること
+    const happyChip = page.locator('#emotion-parts-chip-list .emotion-part-chip[data-emotion-file="emotion_happy_base.png"]');
+    await expect(happyChip).toBeVisible();
+    await happyChip.locator('[data-chip-preview="happy"]').click();
+    const chipPrevCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(chipPrevCall.args.category).toBe('happy');
+    expect(chipPrevCall.args.lipsyncDemo).toBe(true);
+
+    // 感情ベース絵（emotion_happy_base.png）選択でベース絵モードUIへ切替わり、happy 時は口パク専用ラベルになること
+    await page.locator('#lipsync-part-target').selectOption('emotion_happy_base.png');
+    await expect(page.locator('#part-base-scale-box')).toBeVisible();
+    await expect(page.locator('#part-ellipse-sliders-box')).toBeHidden();
+    await expect(page.locator('#btn-part-overlay-check')).toBeVisible();
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('口パク重ね確認');
+    await expect(page.locator('#btn-preview-target-emotion')).toBeVisible();
+    await expect(page.locator('#btn-preview-target-emotion')).toHaveClass(/btn-save/);
+    // 配置済み emotion_happy_base.png かつ未編集時は実機確認が有効（opacity=1・ヒント非表示）
+    await expect(page.locator('#btn-preview-target-emotion')).toBeEnabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeHidden();
+    const enabledOpacity = await page.locator('#btn-preview-target-emotion').evaluate((el) => parseFloat(getComputedStyle(el).opacity));
+    expect(enabledOpacity).toBeGreaterThan(0.95);
+    await expect(page.locator('#btn-save-lipsync-part')).toContainText('感情ベース絵を保存');
+
+    // 未配置の感情（emotion_sad_base.png）では実機確認が無効（明確なグレーアウト＋理由ヒント表示）かつ通常「目・口重ね確認」表記になること
+    await page.locator('#lipsync-part-target').selectOption('emotion_sad_base.png');
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeVisible();
+    await expect.poll(() =>
+      page.locator('#btn-preview-target-emotion').evaluate((el) => parseFloat(getComputedStyle(el).opacity))
+    ).toBeLessThan(0.6);
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('目・口重ね確認');
+    await page.locator('#lipsync-part-target').selectOption('emotion_happy_base.png');
+
+    // 専用プロンプトにアンカー3点固定と「閉じた口」が明記されていること
+    await page.locator('#btn-copy-part-prompt').click();
+    const copiedPrompt = await page.evaluate(() => window.__COPIED_TEXT__);
+    expect(copiedPrompt).toContain('アンカー3点');
+    expect(copiedPrompt).toContain('閉じた口');
+
+    // 画像を読み込むと未保存扱いとなり「この感情を実機確認」が一時無効化され、口パク重ね確認は eye_close を重ねないこと
+    const tinyPngBuf = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC',
+      'base64'
+    );
+    await page.locator('#lipsync-part-file-input').setInputFiles({
+      name: 'happy_base.png',
+      mimeType: 'image/png',
+      buffer: tinyPngBuf,
+    });
+    await expect(page.locator('#btn-part-overlay-check')).toBeEnabled();
+    await expect(page.locator('#btn-save-lipsync-part')).toBeEnabled();
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+    await page.locator('#btn-part-overlay-check').click();
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('重ね確認停止');
+    await page.locator('#btn-part-overlay-check').click();
+    await expect(page.locator('#btn-part-overlay-check')).toContainText('口パク重ね確認');
+
+    await page.evaluate(() => { window.__TAURI_INVOKED__.length = 0; });
+    page.once('dialog', (d) => d.dismiss());
+    await page.locator('#btn-save-lipsync-part').click();
+    expect(await page.evaluate(() => window.__TAURI_INVOKED__.some((c) => c.cmd === 'save_lipsync_image'))).toBe(false);
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+
+    page.once('dialog', (d) => d.accept());
+    await page.locator('#btn-save-lipsync-part').click();
+    await expect.poll(() =>
+      page.evaluate(() => window.__TAURI_INVOKED__.find((c) => c.cmd === 'save_lipsync_image')?.args?.fileName)
+    ).toBe('emotion_happy_base.png');
+    // 保存直後は実機確認が有効化し（クリックで lipsyncDemo: true 送出）、1px 位置補正を行うと再び未保存扱いで無効化されること
+    await expect(page.locator('#btn-preview-target-emotion')).toBeEnabled();
+    await page.locator('#btn-preview-target-emotion').click();
+    const targetPrevCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'preview_emotion_expression').at(-1)
+    );
+    expect(targetPrevCall.args.category).toBe('happy');
+    expect(targetPrevCall.args.lipsyncDemo).toBe(true);
+    await page.locator('#btn-part-nudge-right').click();
+    await expect(page.locator('#btn-preview-target-emotion')).toBeDisabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeVisible();
+    await page.locator('#btn-part-nudge-left').click();
+    await expect(page.locator('#btn-preview-target-emotion')).toBeEnabled();
+    await expect(page.locator('#btn-preview-target-emotion-hint')).toBeHidden();
+
+    // 独立眉（emotion_sad_brow.png）選択で左右2楕円（眉ラベル）へ切替わること
+    await page.locator('#lipsync-part-target').selectOption('emotion_sad_brow.png');
+    await expect(page.locator('#part-base-scale-box')).toBeHidden();
+    await expect(page.locator('#part-ellipse-sliders-box')).toBeVisible();
+    await expect(page.locator('#part-eye-selector-row')).toBeVisible();
+    await expect(page.locator('#part-dual-left-label')).toContainText('左の眉');
+
+    // チップの削除ボタン確認承諾で delete_emotion_lipsync_image が呼ばれチップが消えること
+    page.once('dialog', (d) => d.accept());
+    await happyChip.locator('[data-chip-delete="emotion_happy_base.png"]').click();
+    await expect(happyChip).toHaveCount(0);
+    const delCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'delete_emotion_lipsync_image')
+    );
+    expect(delCall.args.fileName).toBe('emotion_happy_base.png');
+  });
+
+  test('Issue #129 回帰: リップシンクキャンバスの opacity transition が無効化され、動画との二重露光を防ぐこと', async ({ page }) => {
+    await page.goto('/index.html');
+    const transitionDur = await page.evaluate(() => {
+      const c = document.getElementById('avatar-lipsync-canvas');
+      return c ? window.getComputedStyle(c).transitionDuration : '';
+    });
+    expect(transitionDur).toBe('0s');
   });
 });

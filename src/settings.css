@@ -897,6 +897,25 @@ input:checked + .slider:before {
   transform: translateY(-1px);
 }
 
+.btn:disabled,
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.btn-save:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  filter: grayscale(0.55);
+  box-shadow: none;
+  transform: none;
+}
+
+.btn:disabled:hover,
+.btn-primary:disabled:hover,
+.btn-secondary:disabled:hover,
+.btn-save:disabled:hover {
+  transform: none;
+  box-shadow: none;
+}
+
 /* フッター */
 .settings-footer {
   padding: 12px 20px;
@@ -1389,4 +1408,394 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .stt-advanced-body {
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border-color);
+}
+
+/* 内蔵 speech.cpp エンジン選択・導入 UI (Issue #117) */
+.tts-engine-selector {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.tts-engine-option {
+  position: relative;
+  cursor: pointer;
+  display: flex;
+}
+
+.tts-engine-option input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.tts-engine-card {
+  width: 100%;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: all 0.2s ease;
+}
+
+.tts-engine-option:hover .tts-engine-card {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.tts-engine-option input[type="radio"]:checked + .tts-engine-card {
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.22);
+}
+
+.tts-engine-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tts-engine-option input[type="radio"]:checked + .tts-engine-card .tts-engine-title {
+  color: var(--accent-blue);
+}
+
+.tts-engine-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.speech-cpp-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.speech-cpp-box {
+  background: rgba(15, 23, 42, 0.42);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+
+.speech-cpp-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.speech-cpp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  align-items: center;
+}
+
+.speech-cpp-alert {
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+}
+
+.speech-cpp-alert.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+
+.speech-cpp-alert.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+}
+
+.speech-cpp-alert-actions {
+  margin-top: 8px;
+}
+
+.speech-setup-progress-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.speech-setup-progress-track {
+  width: 100%;
+  height: 8px;
+  background: rgba(30, 41, 59, 0.9);
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+}
+
+.speech-setup-progress-bar {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  transition: width 0.25s ease;
+}
+
+.speech-setup-progress-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* ==========================================
+   参照音声の作成ドロワー (Issue #122)
+   ========================================== */
+.voice-creator {
+  margin-top: 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.voice-creator-summary {
+  cursor: pointer;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.voice-creator-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 12px 12px;
+}
+
+.voice-design-model-box {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+}
+
+.voice-creator-take-select {
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  padding: 5px 8px;
+}
+
+.voice-creator-guide {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+}
+
+.voice-creator-guide ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.voice-creator-body textarea {
+  width: 100%;
+  resize: vertical;
+  box-sizing: border-box;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 7px 10px;
+  outline: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.voice-creator-body textarea:focus {
+  border-color: var(--accent-color, #38bdf8);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+}
+
+.voice-creator-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.voice-creator-status {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.voice-creator-status.is-error {
+  color: #fca5a5;
+}
+
+.voice-creator-takes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.voice-creator-take {
+  display: grid;
+  grid-template-columns: 90px minmax(110px, 1fr) minmax(160px, 2fr);
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.4);
+}
+
+.voice-creator-take.is-selected {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.voice-creator-take-label {
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.voice-creator-take-info {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.voice-creator-take audio {
+  width: 100%;
+  height: 30px;
+}
+
+.voice-creator-save {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.voice-creator-check {
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+/* 案 4 Phase 1a: 感情符トグル＆6 感情ライブプレビュー (Issue #128) */
+.emotion-marks-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.emotion-marks-toggle-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.checkbox-inline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.emotion-preview-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.emotion-preview-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-right: 4px;
+}
+
+/* 案 4 Phase 1b: STEP 2 配置済み感情パーツ一覧チップ (Issue #129) */
+.emotion-parts-installed-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.emotion-parts-installed-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.emotion-parts-installed-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.emotion-parts-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.emotion-part-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(15, 23, 42, 0.65);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.emotion-part-chip-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.emotion-part-chip-btn:hover {
+  color: #38bdf8;
+}
+
+.emotion-part-chip-btn.is-delete:hover {
+  color: #f87171;
+}
+
+.part-save-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
