@@ -27,6 +27,16 @@ Muse（パーソナルAIエージェント `https://muse.ai`）の Windows 向�
 
 ---
 
+## 🎭 感情表現デモ
+
+感情タグで、声・表情アニメーション・枠の光が連動します（happy / surprised / gentle / sad / serious / neutral）。
+
+<video src="docs/emotion-6-combined.mp4" controls width="640"></video>
+
+[動画ファイルはこちら](docs/emotion-6-combined.mp4)
+
+---
+
 ## 🌟 特徴
 
 - **状態に連動するアバターアニメーション**：Muse の状態（待機・思考中・作業中・完了）を監視し、対応するアバター動画を 500ms の滑らかなクロスフェードで自動切替
