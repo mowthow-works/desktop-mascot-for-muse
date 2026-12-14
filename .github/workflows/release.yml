@@ -105,11 +105,11 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $zipStageDir 'avatars/plugin') -Force | Out-Null
 
           # 1. Fixed-name NSIS installer
-          $nsisSrc = "src-tauri/target/release/bundle/nsis/Desktop Mascot for Muse_$($env:APP_VERSION)_x64-setup.exe"
+          $nsisSrc = "src-tauri/target/release/bundle/nsis/Desktop Mascot for PersonalAI_$($env:APP_VERSION)_x64-setup.exe"
           if (-not (Test-Path $nsisSrc)) {
             throw "NSIS installer not found: $nsisSrc"
           }
-          $nsisDst = Join-Path $assetsDir 'Desktop-Mascot-for-Muse_x64-setup.exe'
+          $nsisDst = Join-Path $assetsDir 'Desktop-Mascot-for-PersonalAI_x64-setup.exe'
           Copy-Item -Path $nsisSrc -Destination $nsisDst -Force
 
           # 2. Fixed-name portable ZIP (excluding .mp4 assets per AGENTS.md)
@@ -157,13 +157,13 @@ jobs:
           Write-Host 'Portable ZIP structure verified (0 .mp4 files).'
 
           # 2. Silent install NSIS installer (/S) for currentUser
-          $installerPath = (Resolve-Path 'release-assets/Desktop-Mascot-for-Muse_x64-setup.exe').Path
+          $installerPath = (Resolve-Path 'release-assets/Desktop-Mascot-for-PersonalAI_x64-setup.exe').Path
           $installProc = Start-Process -FilePath $installerPath -ArgumentList '/S' -Wait -PassThru
           if ($installProc.ExitCode -ne 0) {
             throw "NSIS silent install failed with exit code $($installProc.ExitCode)"
           }
 
-          $installDir = Join-Path $env:LOCALAPPDATA 'Desktop Mascot for Muse'
+          $installDir = Join-Path $env:LOCALAPPDATA 'Desktop Mascot for PersonalAI'
           $installedExe = Join-Path $installDir 'desktop-mascot-for-muse.exe'
           $uninstaller = Join-Path $installDir 'uninstall.exe'
 
@@ -187,7 +187,7 @@ jobs:
         with:
           name: desktop-mascot-for-muse-windows-x64-assets
           path: |
-            release-assets/Desktop-Mascot-for-Muse_x64-setup.exe
+            release-assets/Desktop-Mascot-for-PersonalAI_x64-setup.exe
             release-assets/desktop-mascot-for-muse-windows-x64.zip
           retention-days: 14
 
@@ -198,5 +198,5 @@ jobs:
           draft: true
           generate_release_notes: true
           files: |
-            release-assets/Desktop-Mascot-for-Muse_x64-setup.exe
+            release-assets/Desktop-Mascot-for-PersonalAI_x64-setup.exe
             release-assets/desktop-mascot-for-muse-windows-x64.zip

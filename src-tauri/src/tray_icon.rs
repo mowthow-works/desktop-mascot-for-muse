@@ -612,15 +612,15 @@ mod tests {
         };
         assert!(is_automation_challenge_warning(&unknown_origin));
 
-        assert_eq!(format_tray_tooltip(&MUSE_PROVIDER, false), "Desktop Mascot for Muse");
-        assert_eq!(format_tray_tooltip(&GEMINI_PROVIDER, false), "Desktop Mascot for Gemini");
-        assert!(format_tray_tooltip(&MUSE_PROVIDER, true).contains("Desktop Mascot for Muse"));
+        assert_eq!(format_tray_tooltip(&MUSE_PROVIDER, false), "Desktop Mascot for PersonalAI (Muse)");
+        assert_eq!(format_tray_tooltip(&GEMINI_PROVIDER, false), "Desktop Mascot for PersonalAI (Gemini)");
+        assert!(format_tray_tooltip(&MUSE_PROVIDER, true).contains("Desktop Mascot for PersonalAI (Muse)"));
         assert!(format_tray_tooltip(&MUSE_PROVIDER, true).contains("要確認"));
-        assert!(format_tray_tooltip(&GEMINI_PROVIDER, true).contains("Desktop Mascot for Gemini"));
+        assert!(format_tray_tooltip(&GEMINI_PROVIDER, true).contains("Desktop Mascot for PersonalAI (Gemini)"));
 
-        assert_eq!(format_tray_menu_header(&MUSE_PROVIDER, false), "Desktop Mascot for Muse");
-        assert_eq!(format_tray_menu_header(&GEMINI_PROVIDER, false), "Desktop Mascot for Gemini");
+        assert_eq!(format_tray_menu_header(&MUSE_PROVIDER, false), "Desktop Mascot for PersonalAI (Muse)");
+        assert_eq!(format_tray_menu_header(&GEMINI_PROVIDER, false), "Desktop Mascot for PersonalAI (Gemini)");
         assert!(format_tray_menu_header(&GEMINI_PROVIDER, true).contains("要確認"));
-        assert!(format_tray_menu_header(&GEMINI_PROVIDER, true).contains("Desktop Mascot for Gemini"));
+        assert!(format_tray_menu_header(&GEMINI_PROVIDER, true).contains("Desktop Mascot for PersonalAI (Gemini)"));
     }
 }

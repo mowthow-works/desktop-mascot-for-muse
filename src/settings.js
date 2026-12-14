@@ -1,4 +1,4 @@
-// settings.js - Desktop Mascot for Muse 設定画面コントローラー
+// settings.js - Desktop Mascot for PersonalAI 設定画面コントローラー
 
 const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, args) => {
   console.log(`[Mock Settings Invoke] ${cmd}`, args);
@@ -149,8 +149,8 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
 let activeProviderInfo = {
   key: 'muse',
   display_name: 'Muse',
-  window_title: 'Desktop Mascot for Muse',
-  settings_window_title: 'Desktop Mascot for Muse - 設定',
+  window_title: 'Desktop Mascot for PersonalAI (Muse)',
+  settings_window_title: 'Desktop Mascot for PersonalAI (Muse) - 設定',
   default_avatar_name: 'ラッキー',
   default_session_url: 'https://muse.ai/?__pwa=1',
   default_hotkey: 'Ctrl+Shift+M',
