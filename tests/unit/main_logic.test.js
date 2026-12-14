@@ -2964,92 +2964,122 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(bubbleText.textContent).toContain('遅れて届いた正常返信だよ！');
   });
 
-  it('Issue #120: 裏側セッション(visible=true, focused=false)でも入力バーにチャット名を表示し、マスコット起点送信の返信を吹き出し表示＆消費後はIssue #29抑止を維持すること', async () => {
-    const { invokeMock, eventListeners, state } = bootMascotForChatTitle({
-      initialChatTitle: '裏側セッション検証チャット',
+  it('Issue #117: 内蔵 speech.cpp モード時は endpoint_url なしでも合成・再生ターン調停が動作し、停止時に cancel_speech_tts が呼ばれること', async () => {
+    const { invokeMock, eventListeners } = bootMascotForChatTitle({
+      initialChatTitle: 'メインチャット',
     });
-    let sessionFocused = false;
-    state.sessionVisible = true;
-
-    const origImpl = invokeMock.getMockImplementation();
-    invokeMock.mockImplementation(async (cmd, args) => {
-      if (cmd === 'get_session_status') {
-        return {
-          exists: true,
-          visible: state.sessionVisible,
-          focused: sessionFocused,
-          minimized: false,
-          url: 'https://muse.ai/?__pwa=1',
-        };
+    const playedAudios = [];
+    const origAudio = window.Audio;
+    window.Audio = class MockAudio {
+      constructor(src) {
+        this.src = src;
+        this.volume = 1;
+        this.paused = false;
+        this.played = false;
+        this.listeners = {};
+        playedAudios.push(this);
       }
-      if (cmd === 'send_chat_message') return { success: true };
-      if (cmd === 'get_delivery_status') {
-        return { total_count: 2, assistant_count: 1, user_count: 1, last_user_index: 1, last_assistant_index: 0, delivery_status: 'ok' };
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
       }
-      return origImpl(cmd, args);
-    });
+      play() {
+        this.played = true;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
 
-    // 初回ベースライン同期＋3秒ポーリング通過（isSessionVisible=true, isSessionFocused=false が確定）
-    await vi.advanceTimersByTimeAsync(3200);
+    try {
+      let synthResolver = null;
+      const origImpl = invokeMock.getMockImplementation();
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'lucky',
+                caption: '明るく優しく',
+                volume: 85,
+                timeout_sec: 30,
+              },
+            },
+            quotes: {
+              touch_reactions: ['やっほー！speech.cpp で喋るよ！'],
+              default_idle_quotes: ['今日もいい天気だね！'],
+            },
+          };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => {
+            synthResolver = { args, resolve };
+          });
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'speech-lease-1', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return ['req-1'];
+        return origImpl(cmd, args);
+      });
 
-    const inputHeader = document.getElementById('mascot-input-chat-header');
-    const inputChatName = document.getElementById('mascot-input-chat-name');
-    const inputField = document.getElementById('mascot-input-field');
-    const btnSend = document.getElementById('btn-mascot-input-send');
-    const bubble = document.getElementById('mascot-bubble');
-    const bubbleText = document.getElementById('mascot-bubble-text');
+      await vi.advanceTimersByTimeAsync(2000);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
 
-    // 1. 入力バー展開時に即時再同期され、裏側セッション状態でもチャット名が表示されること
-    invokeMock.mockClear();
-    document.getElementById('btn-mascot-quick-input').click();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(invokeMock).toHaveBeenCalledWith('get_session_status');
-    expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
-    expect(inputHeader.classList.contains('hidden')).toBe(false);
-    expect(inputChatName.textContent).toBe('裏側セッション検証チャット');
+      // タッチ発火（endpoint_url が空でも speech_cpp で合成が呼ばれること）
+      const avatarContainer = document.getElementById('avatar-container');
+      avatarContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, screenX: 100, screenY: 100 }));
+      await vi.advanceTimersByTimeAsync(350);
 
-    // 2. マスコット入力バーから送信した返信は裏側セッション状態でも吹き出し表示されること
-    inputField.value = 'TTSのキューイングテストしたいので何か話して';
-    btnSend.click();
-    await vi.advanceTimersByTimeAsync(200);
-    expect(invokeMock).toHaveBeenCalledWith('send_chat_message', {
-      text: 'TTSのキューイングテストしたいので何か話して',
-    });
+      expect(synthResolver).not.toBeNull();
+      expect(synthResolver.args).toMatchObject({
+        text: 'やっほー！speech.cpp で喋るよ！',
+        engine: 'speech_cpp',
+        speechModel: 'irodori-tts-v5-mf:q8_0',
+        speechDevice: 'Vulkan1',
+        voice: 'lucky',
+        caption: '明るく優しく',
+        priority: 'monologue',
+        clientId: 'muse',
+      });
 
-    state.messages = [
-      { role: 'assistant', text: '初期メッセージ' },
-      { role: 'user', text: 'TTSのキューイングテストしたいので何か話して' },
-      { role: 'assistant', text: '了解！裏側セッションでもちゃんと届いたよ！' },
-    ];
-    await vi.advanceTimersByTimeAsync(3500);
-    expect(bubble.classList.contains('hidden')).toBe(false);
-    expect(bubbleText.textContent).toContain('了解！裏側セッションでもちゃんと届いたよ！');
+      // 合成完了 → 再生ターン取得に engine: 'speech_cpp' が渡り再生されること
+      synthResolver.resolve('data:audio/wav;base64,UklGRg==');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'acquire_tts_playback_turn',
+        expect.objectContaining({
+          engine: 'speech_cpp',
+          speechModel: 'irodori-tts-v5-mf:q8_0',
+          speechDevice: 'Vulkan1',
+          priority: 'monologue',
+        })
+      );
+      expect(playedAudios.length).toBe(1);
+      expect(playedAudios[0].played).toBe(true);
 
-    // 3. マスコット起点フラグは返信表示で消費済みのため、続くセッション側手動送信由来の返信は Issue #29 どおり抑止されること
-    bubble.classList.add('hidden');
-    state.messages = [
-      ...state.messages,
-      { role: 'user', text: 'セッション側から手動送信' },
-      { role: 'assistant', text: 'これは裏側セッション手動送信への返信です' },
-    ];
-    await vi.advanceTimersByTimeAsync(3500);
-    expect(bubble.classList.contains('hidden')).toBe(true);
-
-    // 4. セッション前面フォーカス遷移時はマスコット起点フラグが即座に解除されること
-    document.getElementById('btn-mascot-quick-input').click();
-    await vi.advanceTimersByTimeAsync(50);
-    inputField.value = 'フォーカス解除テスト';
-    btnSend.click();
-    await vi.advanceTimersByTimeAsync(100);
-    sessionFocused = true;
-    eventListeners['session-visibility-changed']?.({ payload: true });
-    sessionFocused = false;
-    state.messages = [
-      ...state.messages,
-      { role: 'assistant', text: 'フォーカス解除後の返信は抑止されるべき' },
-    ];
-    await vi.advanceTimersByTimeAsync(3500);
-    expect(bubble.classList.contains('hidden')).toBe(true);
+      // 吹き出しを閉じて停止すると release_tts_playback_turn（engine: speech_cpp）と cancel_speech_tts が呼ばれること
+      document.getElementById('btn-bubble-close').click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(playedAudios[0].paused).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith('cancel_speech_tts', {});
+      expect(invokeMock).toHaveBeenCalledWith(
+        'release_tts_playback_turn',
+        expect.objectContaining({ leaseId: 'speech-lease-1', engine: 'speech_cpp' })
+      );
+    } finally {
+      window.Audio = origAudio;
+    }
   });
 
   it('Issue #117 (P1) & #119: 返信確定後は1.5秒二重デバウンスなしで即時合成開始し、先頭チャンク短縮＋合成完了直後に maxWaitSec=60 で再生ターン取得すること', async () => {
@@ -3064,34 +3094,92 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
         this.listeners = {};
         playedAudios.push(this);
       }
-      return origImpl(cmd, args);
-    });
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      }
+      play() {
+        this.played = true;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    };
 
-    await vi.advanceTimersByTimeAsync(2200);
+    try {
+      const { invokeMock, eventListeners } = bootMascotForChatTitle({
+        initialChatTitle: 'P1遅延最適化テスト',
+        initialMessages: [{ role: 'assistant', text: '初期メッセージ' }],
+      });
+      const pendingSynth = [];
+      let nextChatText = '初期メッセージ';
+      let avatarState = 'working';
+      const origImpl = invokeMock.getMockImplementation();
 
-    const inputField = document.getElementById('mascot-input-field');
-    const btnSend = document.getElementById('btn-mascot-input-send');
-    const bubble = document.getElementById('mascot-bubble');
-    const bubbleText = document.getElementById('mascot-bubble-text');
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              sound_enabled: false,
+              bubble_display_duration_sec: 30,
+              tts: {
+                enabled: true,
+                engine: 'speech_cpp',
+                speech_model: 'irodori-tts-v5-mf:q8_0',
+                speech_device: 'Vulkan1',
+                endpoint_url: '',
+                voice: 'secretary',
+                caption: '',
+                volume: 80,
+                timeout_sec: 30,
+                coordination_enabled: true,
+              },
+            },
+            quotes: {
+              touch_reactions: ['はーい！'],
+              default_idle_quotes: ['待機中だよ！'],
+            },
+          };
+        }
+        if (cmd === 'get_chat_messages') {
+          return [{ role: 'assistant', text: nextChatText }];
+        }
+        if (cmd === 'get_avatar_state') {
+          return { state: avatarState, statusText: avatarState === 'working' ? '応答生成中' : 'リンク済み', chat_title: 'P1遅延最適化テスト' };
+        }
+        if (cmd === 'synthesize_tts_audio') {
+          return new Promise((resolve) => {
+            pendingSynth.push({ args, resolve });
+          });
+        }
+        if (cmd === 'acquire_tts_playback_turn') {
+          return { status: 'acquired', lease_id: 'p1-lease-1', expires_in_sec: 15, preempted: false, fallback_play: false };
+        }
+        if (cmd === 'release_tts_playback_turn') return true;
+        if (cmd === 'cancel_speech_tts') return ['req-1'];
+        return origImpl(cmd, args);
+      });
 
-    // マスコット入力バーから送信
-    document.getElementById('btn-mascot-quick-input').click();
-    await vi.advanceTimersByTimeAsync(50);
-    inputField.value = '返信待ち中に入力バーを開き直すテスト';
-    btnSend.click();
-    await vi.advanceTimersByTimeAsync(100);
+      // 初回ベースライン同期（初期メッセージを記録）＋設定反映
+      // 3000ms ポーリングを通過させ、4500ms 時点で working 中の新着を受信 -> 6000ms ポーリングで idle 確定
+      await vi.advanceTimersByTimeAsync(4450);
+      await eventListeners['settings-updated']();
+      await vi.advanceTimersByTimeAsync(50);
 
-    // 返信が到着して確定するタイミングで、ユーザーが入力バーを再度開いていたケース
-    document.getElementById('btn-mascot-quick-input').click();
-    await vi.advanceTimersByTimeAsync(50);
+      // 89文字の代表返信（短い相槌6字＋47字の文＋36字の文）を受信
+      nextChatText =
+        'わかったよ！まずは現在の設定ファイルとログを確認して、どこで待ち時間が発生しているのか順番に調べてみるね。結果がまとまったら、わかりやすい表にして報告するから少しだけ待っててね。';
+      document.getElementById('btn-refresh-all').click();
+      await vi.advanceTimersByTimeAsync(1400);
+      // テキスト静止 1.4s 経過後に idle へ切り替わり、6000ms 定期ポーリングで即座に確定する流れ
+      avatarState = 'idle';
+      await vi.advanceTimersByTimeAsync(200);
 
-    state.messages = [
-      { role: 'assistant', text: '初期メッセージ' },
-      { role: 'assistant', text: '入力バーを閉じた瞬間に表示されるべき返信です！' },
-    ];
-    await vi.advanceTimersByTimeAsync(3500);
-    // 入力バー展開中はまだ吹き出しを出さない
-    expect(bubble.classList.contains('hidden')).toBe(true);
+      // 従来の +1500ms 二重デバウンスを待たず即時合成開始されていること
+      expect(pendingSynth.length).toBe(1);
+      // 先頭チャンクは53字に肥大化せず、最初の読点で27字に短縮されていること
+      expect(pendingSynth[0].args.text).toBe('わかったよ！まずは現在の設定ファイルとログを確認して、');
+      expect(pendingSynth[0].args.priority).toBe('reply');
 
       // Issue #119: 再生ターン取得は先頭チャンク合成完了前には呼ばれないこと（合成中リース空消費の防止）
       expect(invokeMock).not.toHaveBeenCalledWith(

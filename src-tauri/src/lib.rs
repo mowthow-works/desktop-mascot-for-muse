@@ -17,6 +17,8 @@ mod ipc_sync;
 mod mcp_server;
 mod provider;
 mod safety;
+pub mod speech_core;
+pub mod speech_host;
 mod tray_icon;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
@@ -5329,7 +5331,7 @@ async fn check_tts_bridge_health(
 #[tauri::command]
 async fn synthesize_tts_audio(
     text: String,
-    endpoint_url: String,
+    endpoint_url: Option<String>,
     timeout_sec: Option<u64>,
     voice: Option<String>,
     caption: Option<String>,
@@ -5338,13 +5340,14 @@ async fn synthesize_tts_audio(
     max_wait_sec: Option<f64>,
     client_id: Option<String>,
     coordination_enabled: Option<bool>,
+    engine: Option<String>,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
 ) -> Result<String, String> {
     let clean_text = text.trim().to_string();
     if clean_text.is_empty() {
         return Err("TTS text is empty".to_string());
     }
-    let valid_url = validate_tts_endpoint_url(&endpoint_url)?;
-    let timeout = clamp_tts_timeout_sec(timeout_sec);
     let coord_on = coordination_enabled.unwrap_or(true);
     let effective_client = client_id
         .filter(|s| !s.trim().is_empty())
@@ -5631,6 +5634,9 @@ async fn acquire_tts_playback_turn(
     lease_sec: Option<f64>,
     max_wait_sec: Option<f64>,
     coordination_enabled: Option<bool>,
+    engine: Option<String>,
+    speech_model: Option<String>,
+    speech_device: Option<String>,
 ) -> Result<TtsPlaybackTurnResult, String> {
     if coordination_enabled == Some(false) {
         return Ok(TtsPlaybackTurnResult {
@@ -5642,8 +5648,6 @@ async fn acquire_tts_playback_turn(
         });
     }
 
-    let base_url = normalize_tts_base_url(&endpoint_url)?;
-    let acquire_url = format!("{}/tts/playback/acquire", base_url);
     let prio = priority
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -5798,9 +5802,10 @@ async fn acquire_tts_playback_turn(
 
 #[tauri::command]
 async fn renew_tts_playback_turn(
-    endpoint_url: String,
+    endpoint_url: Option<String>,
     lease_id: String,
     extend_sec: Option<f64>,
+    engine: Option<String>,
 ) -> Result<TtsPlaybackRenewResult, String> {
     if lease_id == "__FALLBACK_MUTEX__" || lease_id.trim().is_empty() {
         return Ok(TtsPlaybackRenewResult {
@@ -5863,7 +5868,11 @@ async fn renew_tts_playback_turn(
 }
 
 #[tauri::command]
-async fn release_tts_playback_turn(endpoint_url: String, lease_id: String) -> Result<bool, String> {
+async fn release_tts_playback_turn(
+    endpoint_url: Option<String>,
+    lease_id: String,
+    engine: Option<String>,
+) -> Result<bool, String> {
     if lease_id == "__FALLBACK_MUTEX__" {
         ipc_sync::release_tts_fallback_lock();
         return Ok(true);
@@ -5871,7 +5880,11 @@ async fn release_tts_playback_turn(endpoint_url: String, lease_id: String) -> Re
     if lease_id.trim().is_empty() {
         return Ok(true);
     }
-    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    if engine.as_deref() == Some("speech_cpp") {
+        let _ = tokio::task::spawn_blocking(move || speech_host::client_release_playback_turn(&lease_id)).await;
+        return Ok(true);
+    }
+    let base_url = normalize_tts_base_url(&endpoint_url.unwrap_or_default())?;
     let release_url = format!("{}/tts/playback/release", base_url);
     let payload = serde_json::json!({ "lease_id": lease_id });
     let _ = tokio::task::spawn_blocking(move || post_tts_control_json(&release_url, &payload, 3)).await;

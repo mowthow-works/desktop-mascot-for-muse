@@ -86,8 +86,6 @@ https://github.com/user-attachments/assets/21a55b3c-6fb1-442a-8232-848689a7282c
 
 - **動作環境**：Windows 11 / 10（64-bit、Microsoft Edge WebView2 ランタイム標準搭載環境）／**日本語 UI 専用**
 
-- **動作環境**：Windows 11 / 10（64-bit、Microsoft Edge WebView2 ランタイム標準搭載環境）／**日本語 UI 専用**
-
 ### Windows SmartScreen 警告が出た場合
 
 ダウンロードしたインストーラやポータブル版の実行時に **「Windows によって PC が保護されました」** という青い画面が表示される場合があります。これは、個人開発・オープンソースの新しいバイナリに対して SmartScreen が「ダウンロード実績がまだ少ない未知のアプリ」として機械的に表示する安全確認の画面です。以下の手順でそのままインストール・起動できます。

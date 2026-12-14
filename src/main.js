@@ -190,6 +190,7 @@ function markEmptyChatBaselineIfUnset() {
   consecutiveEmptyChatPollCount = 0;
 }
 let assistantCommitTimer = null;
+let lastAssistantTextChangedAt = 0;
 let lastKnownAvatarBlobUrl = null;
 let typingTimer = null;
 let autoHideTimer = null;
@@ -441,6 +442,7 @@ function playTouchReactionSound() {
 const TTS_DEFAULT_ENDPOINT_URL = 'http://127.0.0.1:8080/tts';
 const TTS_MAX_CHARS = 1000;
 const TTS_CHUNK_MIN_CHARS = 10;
+const TTS_FIRST_CHUNK_SOFT_MAX_CHARS = 24;
 const TTS_CHUNK_SOFT_MAX_CHARS = 50;
 const STT_DEFAULT_ENDPOINT_URL = 'http://127.0.0.1:8081';
 const MIC_MODE_LONG_PRESS_MS = 600;
@@ -2139,8 +2141,25 @@ function setMascotTtsStatus(state, label = '', title = '') {
   mascotTtsStatusEl.title = title || label;
 }
 
+function resolveTtsEngine(ttsCfg) {
+  if (ttsCfg && ttsCfg.engine === 'speech_cpp') return 'speech_cpp';
+  return 'external_bridge';
+}
+
 function classifyTtsError(err) {
   const msg = String(err?.message || err || '');
+  if (/IPC\s*プロトコル|protocol_mismatch/i.test(msg)) {
+    return {
+      label: '要再起動',
+      title: msg,
+    };
+  }
+  if (/Vulkan|speech\.cpp|未導入|セットアップ|連続起動失敗/i.test(msg)) {
+    return {
+      label: '音声未準備',
+      title: msg,
+    };
+  }
   if (/timed?\s*out|timeout|status\s*28|exit\s*code:\s*28|\(28\)/i.test(msg)) {
     return {
       label: 'TTSタイムアウト',
@@ -2198,17 +2217,22 @@ function releaseActiveTtsLease() {
   if (!activeTtsLease) return;
   const toRelease = activeTtsLease;
   activeTtsLease = null;
-  if (toRelease.leaseId && toRelease.endpointUrl) {
-    Promise.resolve(
-      invoke('release_tts_playback_turn', {
-        endpointUrl: toRelease.endpointUrl,
-        leaseId: toRelease.leaseId,
-      })
-    ).catch(() => {});
+  if (toRelease.leaseId && (toRelease.engine === 'speech_cpp' || toRelease.endpointUrl)) {
+    const releaseArgs = {
+      endpointUrl: toRelease.endpointUrl || '',
+      leaseId: toRelease.leaseId,
+    };
+    if (toRelease.engine === 'speech_cpp') {
+      releaseArgs.engine = 'speech_cpp';
+    }
+    Promise.resolve(invoke('release_tts_playback_turn', releaseArgs)).catch(() => {});
   }
 }
 
 function stopTtsPlayback() {
+  const shouldCancelSpeechHost =
+    (isTtsPipelineActive || isTtsSynthesizing) &&
+    resolveTtsEngine(pluginSettings && pluginSettings.tts) === 'speech_cpp';
   cancelPendingTtsDebounce();
   isTtsPipelineActive = false;
   isTtsSynthesizing = false;
@@ -2282,21 +2306,31 @@ function splitTextIntoTtsChunks(text) {
     }
   }
 
-  // 2. 長い単文（50文字超）は読点で自然に分割
+  // 2. 長い単文は読点で自然に分割（先頭チャンク候補のみ 24 文字目安で早めに切り、しゃべり出し遅延を短縮）
   const splitParts = [];
-  for (const s of rawSentences) {
-    for (const piece of splitLongSentenceByComma(s, TTS_CHUNK_SOFT_MAX_CHARS)) {
-      if (piece) splitParts.push(piece);
+  let leadingChars = 0;
+  for (let idx = 0; idx < rawSentences.length; idx++) {
+    const s = rawSentences[idx];
+    const isLeadingCandidate = idx === 0 || leadingChars < TTS_CHUNK_MIN_CHARS;
+    const softLimit = isLeadingCandidate ? TTS_FIRST_CHUNK_SOFT_MAX_CHARS : TTS_CHUNK_SOFT_MAX_CHARS;
+    for (const piece of splitLongSentenceByComma(s, softLimit)) {
+      if (piece) {
+        splitParts.push(piece);
+        leadingChars += piece.length;
+      }
     }
   }
 
   // 3. 極端に短い断片（10文字未満）はハルシネーション防止のため隣接チャンクと結合
+  //    ただし先頭チャンクは肥大化防止のため結合上限を 30 文字（24+6）に抑える
   const chunks = [];
   for (let i = 0; i < splitParts.length; i++) {
     let cur = splitParts[i];
+    const mergeLimit =
+      chunks.length === 0 ? TTS_FIRST_CHUNK_SOFT_MAX_CHARS + 6 : TTS_CHUNK_SOFT_MAX_CHARS + 15;
     while (cur.length < TTS_CHUNK_MIN_CHARS && i + 1 < splitParts.length) {
       const next = splitParts[i + 1];
-      if ((cur + next).length <= TTS_CHUNK_SOFT_MAX_CHARS + 15) {
+      if ((cur + next).length <= mergeLimit) {
         cur += next;
         i++;
       } else {
@@ -2339,8 +2373,9 @@ function sanitizeTextForTts(text) {
 function shouldSpeakBubbleText(text, kind) {
   const ttsCfg = pluginSettings && pluginSettings.tts;
   if (!ttsCfg || ttsCfg.enabled !== true) return false;
+  const engine = resolveTtsEngine(ttsCfg);
   const endpointUrl = typeof ttsCfg.endpoint_url === 'string' ? ttsCfg.endpoint_url.trim() : '';
-  if (!endpointUrl) return false;
+  if (engine !== 'speech_cpp' && !endpointUrl) return false;
 
   const cleaned = cleanMascotMessageText(text);
   if (!cleaned) return false;
@@ -2568,6 +2603,15 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
   }
 
   const ttsCfg = (pluginSettings && pluginSettings.tts) || {};
+  const engine = resolveTtsEngine(ttsCfg);
+  const speechModel =
+    typeof ttsCfg.speech_model === 'string' && ttsCfg.speech_model.trim() !== ''
+      ? ttsCfg.speech_model.trim()
+      : null;
+  const speechDevice =
+    typeof ttsCfg.speech_device === 'string' && ttsCfg.speech_device.trim() !== ''
+      ? ttsCfg.speech_device.trim()
+      : null;
   const { voice, caption, speaker, coordinationEnabled } = resolveTtsVoiceParams(ttsCfg);
   const priority = mapBubbleKindToTtsPriority(kind);
   const clientId = (activeProviderInfo && activeProviderInfo.key) || 'muse';
@@ -2576,6 +2620,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
   let playedAnyChunk = false;
   let lastErrorInfo = null;
   let acquiredTurnForPipeline = false;
+  let pendingTurnPromise = null;
 
   const requestChunk = (chunkText) => {
     const parsedChunk = parseMascotEmotionTags(chunkText, {
@@ -2594,6 +2639,11 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
       clientId,
       coordinationEnabled,
     };
+    if (engine === 'speech_cpp') {
+      args.engine = 'speech_cpp';
+      if (speechModel !== null) args.speechModel = speechModel;
+      if (speechDevice !== null) args.speechDevice = speechDevice;
+    }
     if (voice !== null) args.voice = voice;
     if (caption !== null) args.caption = caption;
     if (speaker !== null) args.speaker = speaker;
@@ -2617,11 +2667,12 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
       });
   };
 
-  const ensurePlaybackTurn = async () => {
-    if (acquiredTurnForPipeline) return true;
+  const ensurePlaybackTurn = () => {
+    if (acquiredTurnForPipeline) return Promise.resolve(true);
+    if (pendingTurnPromise) return pendingTurnPromise;
     if (!coordinationEnabled) {
       acquiredTurnForPipeline = true;
-      return true;
+      return Promise.resolve(true);
     }
     pendingTurnPromise = (async () => {
       try {
@@ -2794,48 +2845,8 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
         acquiredTurnForPipeline = true;
         return true;
       }
-      if (turn.status === 'skipped') {
-        return false;
-      }
-      // 503 + fallback_play: true または bypassed の場合はリースなしで即再生
-      if (turn.status === 'fallback_play' || turn.status === 'bypassed' || turn.fallback_play === true) {
-        acquiredTurnForPipeline = true;
-        return true;
-      }
-      if (turn.lease_id) {
-        activeTtsLease = { leaseId: turn.lease_id, endpointUrl, seq: mySeq };
-        clearTtsLeaseHeartbeat();
-        if (turn.lease_id !== '__FALLBACK_MUTEX__') {
-          const boundLeaseId = turn.lease_id;
-          ttsLeaseRenewTimer = setInterval(async () => {
-            if (mySeq !== ttsRequestSeq || !activeTtsLease || activeTtsLease.leaseId !== boundLeaseId) {
-              clearTtsLeaseHeartbeat();
-              return;
-            }
-            try {
-              const ren = await invoke('renew_tts_playback_turn', {
-                endpointUrl,
-                leaseId: boundLeaseId,
-                extendSec: 12,
-              });
-              // 飛行中の renew 応答が旧世代に属する場合は無視（世代番号ガード）
-              if (mySeq !== ttsRequestSeq || !activeTtsLease || activeTtsLease.leaseId !== boundLeaseId) {
-                return;
-              }
-              if (ren && (ren.preempted === true || ren.ok === false)) {
-                console.info('[TTS] Playback lease preempted by higher priority; stopping playback.');
-                stopTtsPlayback();
-              }
-            } catch (_) {}
-          }, 5000);
-        }
-      }
-      acquiredTurnForPipeline = true;
-      return true;
-    } catch (_) {
-      acquiredTurnForPipeline = true;
-      return true;
-    }
+    })();
+    return pendingTurnPromise;
   };
 
   const playChunkAudio = (dataUrl) =>
@@ -3302,7 +3313,7 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
   }
 }
 
-function speakBubbleText(text, kind = 'message') {
+function speakBubbleText(text, kind = 'message', options = {}) {
   const ttsCfg = pluginSettings && pluginSettings.tts;
   if (!ttsCfg || ttsCfg.enabled !== true) {
     setMascotTtsStatus('idle');
@@ -3315,8 +3326,9 @@ function speakBubbleText(text, kind = 'message') {
     return;
   }
 
+  const engine = resolveTtsEngine(ttsCfg);
   const endpointUrl = typeof ttsCfg.endpoint_url === 'string' ? ttsCfg.endpoint_url.trim() : '';
-  if (!endpointUrl) {
+  if (engine !== 'speech_cpp' && !endpointUrl) {
     setMascotTtsStatus('error', 'TTS未設定', 'TTS エンドポイント URL が未設定です');
     return;
   }
@@ -3352,26 +3364,38 @@ function speakBubbleText(text, kind = 'message') {
     return;
   }
 
-  // Muse からの返信（message）はストリーミング途中のポーズによる二重送信を防ぐため
-  // 1.5秒デバウンス＋生成中状態（working/making_something）の完了待ちを行う
+  // Muse からの返信（message）の二重デバウンス解消（Issue #117 P1-1）:
+  // - assistantCommitTimer（2.0 秒静止済み）で確定した場合は追加待ちなしで即時合成を開始する
+  // - idle 早期確定時はストリーミング途中の瞬断による二重送信を防ぐため、最終テキスト更新から 1.2 秒の残り分のみ待機する
+  const isStillGenerating = () =>
+    latestMuseSyncedState === 'working' || latestMuseSyncedState === 'making_something';
+  const committedByTimer = Boolean(options && options.committedByTimer);
+  const elapsedSinceTextChange =
+    lastAssistantTextChangedAt > 0 ? Math.max(0, Date.now() - lastAssistantTextChangedAt) : 1200;
+  const initialDelayMs = committedByTimer
+    ? (isStillGenerating() ? 500 : 0)
+    : Math.max(isStillGenerating() ? 500 : 0, 1200 - elapsedSinceTextChange);
+
+  if (initialDelayMs <= 0 && !isStillGenerating()) {
+    executeTtsSynthesis(sanitized, endpointUrl, timeoutSec, volumeRatio, mySeq, kind);
+    return;
+  }
+
   let waitAttempts = 0;
   const maxWaitAttempts = 4;
   const scheduleAttempt = (delayMs) => {
     ttsDebounceTimer = setTimeout(() => {
       ttsDebounceTimer = null;
       if (mySeq !== ttsRequestSeq) return;
-      if (
-        waitAttempts < maxWaitAttempts &&
-        (latestMuseSyncedState === 'working' || latestMuseSyncedState === 'making_something')
-      ) {
+      if (waitAttempts < maxWaitAttempts && isStillGenerating()) {
         waitAttempts++;
-        scheduleAttempt(1000);
+        scheduleAttempt(500);
         return;
       }
       executeTtsSynthesis(sanitized, endpointUrl, timeoutSec, volumeRatio, mySeq, kind);
     }, delayMs);
   };
-  scheduleAttempt(1500);
+  scheduleAttempt(initialDelayMs);
 }
 
 let currentTypingTargetText = '';
@@ -4628,7 +4652,7 @@ function startManualDeliveryMonitor() {
   }, MANUAL_DELIVERY_POLL_INTERVAL_MS);
 }
 
-function commitPendingAssistantMessage() {
+function commitPendingAssistantMessage({ committedByTimer = false } = {}) {
   stopManualDeliveryMonitor();
   if (assistantCommitTimer) {
     clearTimeout(assistantCommitTimer);
@@ -4777,6 +4801,9 @@ let pluginSettings = {
   monologue_cooldown_enabled: true,
   tts: {
     enabled: false,
+    engine: null,
+    speech_model: 'irodori-tts-v5-mf:q8_0',
+    speech_device: 'auto',
     endpoint_url: 'http://127.0.0.1:8080/tts',
     volume: 80,
     timeout_sec: 30,
@@ -5278,6 +5305,9 @@ function applyPluginConfigs(setting, quotes) {
       const rawDefaultTag = typeof t.default_delivery_tag === 'string' ? t.default_delivery_tag.trim() : '';
       pluginSettings.tts = {
         enabled: t.enabled === true,
+        engine: rawEngine,
+        speech_model: rawSpeechModel,
+        speech_device: rawSpeechDevice,
         endpoint_url: rawUrl || TTS_DEFAULT_ENDPOINT_URL,
         volume: Number.isFinite(rawVol) ? Math.max(0, Math.min(100, rawVol)) : 80,
         timeout_sec: Number.isFinite(rawTimeout) ? Math.max(2, Math.min(60, rawTimeout)) : 30,
@@ -5968,12 +5998,16 @@ async function loadChatMessages() {
             // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
             lastSeenAssistantText = latestAssistant;
           } else if (latestAssistant !== lastSeenAssistantText) {
+            const textActuallyChanged = latestAssistant !== pendingAssistantText;
             // 新着、またはストリーミング途中のメッセージを受信！
             stopManualDeliveryMonitor();
-            cancelPendingTtsDebounce();
+            if (textActuallyChanged) {
+              cancelPendingTtsDebounce();
+              lastAssistantTextChangedAt = Date.now();
+            }
             pendingAssistantText = latestAssistant;
             const isWakeMsg = isWakingForLiveQuotes || isLiveQuotesResponse(latestAssistant);
-            if (!isWakeMsg) recordInteraction();
+            if (!isWakeMsg && textActuallyChanged) recordInteraction();
 
             // マスコットモード時は即座に吹き出しに最新返答テキストを表示（「考え中…」から最新回答へ即座に更新・シームレス追記）
             // ただしセッション画面前面表示中・クイック入力バー展開中・ウェイク中は吹き出し再生を抑止 (Issue #29, #46, #106, #120)
@@ -5981,15 +6015,17 @@ async function loadChatMessages() {
               if (!isWakeMsg) playLupinTyping(latestAssistant, latestOptions, { skipTts: true });
             }
 
-            if (assistantCommitTimer) {
-              clearTimeout(assistantCommitTimer);
-              assistantCommitTimer = null;
-            }
+            if (textActuallyChanged || !assistantCommitTimer) {
+              if (assistantCommitTimer) {
+                clearTimeout(assistantCommitTimer);
+                assistantCommitTimer = null;
+              }
 
-            // テキストの増加・更新が止まって 2.0 秒経過したら「生成完了」とみなして完了リアクションを実行
-            assistantCommitTimer = setTimeout(() => {
-              commitPendingAssistantMessage();
-            }, 2000);
+              // テキストの増加・更新が止まって 2.0 秒経過したら「生成完了」とみなして完了リアクションを実行
+              assistantCommitTimer = setTimeout(() => {
+                commitPendingAssistantMessage({ committedByTimer: true });
+              }, 2000);
+            }
           } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
             // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)
             // 吹き出しが「このメッセージ自体」を表示しているときだけ反映する。

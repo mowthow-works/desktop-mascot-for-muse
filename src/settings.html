@@ -198,16 +198,16 @@
           </div>
         </div>
 
-        <!-- 外部 TTS ブリッジ読み上げ設定 (Issue #72, #88) -->
+        <!-- 音声読み上げ（TTS）設定 (Issue #72, #88, #117) -->
         <div class="card" id="tts-bridge-card">
           <div class="card-header stt-card-header">
-            <h3>🗣️ 音声読み上げ（外部 TTS ブリッジ）設定</h3>
+            <h3>🗣️ 音声読み上げ（TTS）設定</h3>
             <div class="stt-header-actions">
               <span class="stt-bridge-pill is-unknown" id="tts-bridge-status-pill">未確認</span>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-redetect-tts-bridge">🔄 再検出</button>
             </div>
           </div>
-          <p class="card-desc">外部のローカル TTS ブリッジサーバー（LocalTTSBridge：`POST /tts` → MP3/WAV）へ吹き出しの一言を送信して音声再生します。接続できない環境では自動的に無音で動作します。</p>
+          <p class="card-desc" id="tts-card-desc">吹き出しの一言をローカル音声合成で読み上げます。内蔵 speech.cpp（Irodori-TTS v5・高速）または外部ブリッジ（LocalTTSBridge：VOICEVOX / Irodori v4.1）を選択できます。未準備時は自動的に無音で動作します。</p>
 
           <!-- TTS エンジン選択 (Issue #117) -->
           <div class="tts-engine-selector" id="tts-engine-selector">
@@ -533,10 +533,10 @@
 
             <!-- 詳細設定（折りたたみ） (Issue #88) -->
             <details class="stt-advanced-details" id="tts-advanced-details">
-              <summary class="stt-advanced-summary">⚙️ 詳細設定（接続先 URL・タイムアウト・接続テスト）</summary>
+              <summary class="stt-advanced-summary">⚙️ 詳細設定（参照音声・話し方指示・接続先・調停）</summary>
               <div class="stt-advanced-body">
                 <div class="form-grid">
-                  <div class="form-group full-width">
+                  <div class="form-group full-width" id="tts-external-url-group">
                     <label for="input-tts-endpoint-url">
                       TTS エンドポイント URL
                       <span class="unit">http://...</span>
@@ -550,11 +550,11 @@
                       参照音声名（Irodori-TTS）
                       <span class="unit">任意 / none で無効化</span>
                     </label>
-                    <input type="text" id="input-tts-voice" value="" placeholder="空欄=ブリッジ既定 / none=参照音声なし">
-                    <p class="form-hint">空欄でブリッジ既定値を使用。<code>none</code> で参照音声を明示的に無効化します。</p>
+                    <input type="text" id="input-tts-voice" value="" placeholder="空欄=既定 / none=参照音声なし">
+                    <p class="form-hint" id="tts-voice-input-hint">空欄で既定値を使用。<code>none</code> で参照音声を明示的に無効化します。</p>
                   </div>
 
-                  <div class="form-group">
+                  <div class="form-group" id="tts-external-speaker-group">
                     <label for="input-tts-speaker">
                       VOICEVOX 話者 ID
                       <span class="unit">任意（整数）</span>
@@ -564,12 +564,12 @@
                   </div>
 
                   <div class="form-group full-width">
-                    <label for="input-tts-caption">
+                    <label for="input-tts-caption" id="label-tts-caption">
                       声質説明文 caption（Irodori-TTS）
                       <span class="unit">任意 / none で無効化</span>
                     </label>
-                    <input type="text" id="input-tts-caption" value="" placeholder="空欄=ブリッジ既定 / none=caption なし">
-                    <p class="form-hint">空欄でブリッジ既定値を使用。<code>none</code> で caption を明示的にクリアします。</p>
+                    <input type="text" id="input-tts-caption" value="" placeholder="空欄=既定 / none=指定なし">
+                    <p class="form-hint" id="hint-tts-caption">空欄で既定値を使用。<code>none</code> で明示的にクリアします。</p>
                   </div>
 
                   <div class="form-group">
@@ -585,7 +585,7 @@
                 <div class="sound-toggle-row" style="margin-top: 10px;">
                   <div class="sound-label-area">
                     <span class="sound-title">マルチマスコット TTS 優先度・再生ターン調停を有効にする</span>
-                    <span class="form-hint">複数マスコット同時起動時に声が重ならないよう直列調停します（OFF で v1.5.0 相当の単純送信へ戻せます）</span>
+                    <span class="form-hint">複数マスコット同時起動時に声が重ならないよう直列調停します（OFF で単純送信へ戻せます）</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="toggle-tts-coordination" checked>
@@ -604,7 +604,7 @@
                   </label>
                 </div>
 
-                <div class="stt-test-actions">
+                <div class="stt-test-actions" id="tts-external-test-actions">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-test-tts-health">🔍 接続テスト</button>
                   <span class="stt-test-result" id="tts-test-result">接続未確認</span>
                 </div>
