@@ -4735,4 +4735,21 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       delete window.MascotEmotionTags;
     }
   });
+
+  it('Issue #131: gentle/sad は eyeHalfBias=0 でジト目にならず、感情ベース絵配置時は eyeHalfBias をスキップしつつ通常まばたきを維持する', () => {
+    const emotionTagsCode = fs.readFileSync(path.resolve(__dirname, '../../src/emotion_tags.js'), 'utf-8');
+    const mainCode = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf-8');
+    try {
+      new Function(emotionTagsCode)();
+      const profiles = window.MascotEmotionTags.EMOTION_PROFILES;
+      expect(profiles.gentle.eyeHalfBias).toBe(0);
+      expect(profiles.sad.eyeHalfBias).toBe(0);
+      // 感情ベース絵／感情目パーツ配置時の eyeHalfBias スキップガードと、直前の通常まばたき処理が存在すること
+      expect(mainCode).toContain('if (lipsyncBlinkStartAt > 0)');
+      expect(mainCode).toContain('const hasCustomFaceForHalf = Boolean(');
+      expect(mainCode).toContain('if (!hasCustomFaceForHalf && intensity > 0 && (activeEmotionSpeaking || emotionPreviewActive) && prof && prof.eyeHalfBias > 0)');
+    } finally {
+      delete window.MascotEmotionTags;
+    }
+  });
 });

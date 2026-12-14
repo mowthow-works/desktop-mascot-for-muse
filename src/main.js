@@ -1584,7 +1584,15 @@ function computePartsBlinkEyeSlot(pack, now) {
     lipsyncBlinkStartAt = 0;
   }
 
-  if (intensity > 0 && (activeEmotionSpeaking || emotionPreviewActive) && prof && prof.eyeHalfBias > 0) {
+  // 感情専用ベース絵／感情目パーツが配置されている場合は、通常 eye_half の常時上書きを行わない (Issue #131)
+  const dispSlotForHalf = displayedEmotionSlot || activeEmotionSlot;
+  const hasCustomFaceForHalf = Boolean(
+    dispSlotForHalf && (
+      (dispSlotForHalf.baseKey && isDrawableLipsyncImage(lipsyncDecodedImages[dispSlotForHalf.baseKey])) ||
+      (dispSlotForHalf.eyeKey && isDrawableLipsyncImage(lipsyncDecodedImages[dispSlotForHalf.eyeKey]))
+    )
+  );
+  if (!hasCustomFaceForHalf && intensity > 0 && (activeEmotionSpeaking || emotionPreviewActive) && prof && prof.eyeHalfBias > 0) {
     const wave = 0.5 + 0.5 * Math.sin(now * 0.0014);
     if (wave < prof.eyeHalfBias) {
       return resolvePartsEyeSlot(pack, 'half');
