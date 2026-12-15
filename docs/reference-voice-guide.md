@@ -1,8 +1,10 @@
-https://github.com/user-attachments/assets/2ebd187e-0b35-42ed-8962-6758c9690ccc
-
 # 参照音声の作り方ガイド
 
 Desktop Mascot v2.0.0 では、設定画面から「参照音声」を作って、マスコットの声を自分好みにできます。内蔵 speech.cpp（Irodori-TTS v5）を使います。
+
+まずは動画で流れを見てください。
+
+https://github.com/user-attachments/assets/2ebd187e-0b35-42ed-8962-6758c9690ccc
 
 ## 準備
 - NVIDIA GeForce GTX / RTX シリーズなどのグラフィックボード（GPU）があるPC向けです。目安は GTX 1650 クラス以上です。
