@@ -113,6 +113,58 @@ impl PreSendPrepareOutcome {
             Self::Ready | Self::Reloaded | Self::SkippedOrFailed => None,
         }
     }
+
+    pub(crate) fn as_log_label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Reloaded => "reloaded",
+            Self::SkippedOrFailed => "skipped_or_failed",
+            Self::ReloadStillInProgress => "reload_in_progress",
+            Self::RecoveryTimedOut => "recovery_timed_out",
+        }
+    }
+}
+
+/// 送信診断ログ用の経過秒トラッカー (Issue #134)
+static LAST_BRIDGE_SEND_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+static LAST_SESSION_UNFOCUSED_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn elapsed_secs_since_atomic(tracker: &AtomicU64, now_secs: u64) -> Option<u64> {
+    let prev = tracker.load(Ordering::Acquire);
+    if prev == 0 || now_secs < prev {
+        None
+    } else {
+        Some(now_secs - prev)
+    }
+}
+
+/// 診断ログに会話本文や自由文言が絶対に混入しないよう、既知の列挙値へ丸める (Issue #134)
+fn sanitize_diagnostic_enum(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim()) {
+        Some("visible") => "visible",
+        Some("hidden") => "hidden",
+        Some("prerender") => "prerender",
+        Some("idle") => "idle",
+        Some("thinking") => "thinking",
+        Some("working") => "working",
+        Some("making") => "making",
+        Some("done") => "done",
+        Some("ready") => "ready",
+        Some("logged_out") => "logged_out",
+        Some("button") => "button",
+        Some("enter") => "enter",
+        Some("execCommand") => "execCommand",
+        Some("paste") => "paste",
+        Some("dom_paragraphs") => "dom_paragraphs",
+        _ => "unknown",
+    }
 }
 
 fn should_run_pre_send_resume_recovery(
@@ -1392,7 +1444,9 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                 }
             }
             tauri::WindowEvent::Focused(true) => {
-                // セッション画面が表に出た（フォーカス獲得）: 実際に可視状態の場合のみマスコットへ通知
+                // セッション画面が表に出た（フォーカス獲得）: 非フォーカス経過トラッカーをリセット (Issue #134)
+                LAST_SESSION_UNFOCUSED_EPOCH_SECS.store(0, Ordering::Release);
+                // 実際に可視状態の場合のみマスコットへ通知
                 let h = handle_for_session.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(s) = h.get_webview_window("session") {
@@ -1421,7 +1475,8 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                 });
             }
             tauri::WindowEvent::Focused(false) => {
-                // セッション画面が裏に回った / 最小化された / 他アプリへフォーカスが移動した
+                // セッション画面が裏に回った / 最小化された / 他アプリへフォーカスが移動した (Issue #134 経過秒記録)
+                LAST_SESSION_UNFOCUSED_EPOCH_SECS.store(now_epoch_secs(), Ordering::Release);
                 // ダイアログ表示等の一時的なフォーカス変動を考慮し、100ms 後に状態を確定してマスコットを表示
                 let h = handle_for_session.clone();
                 tauri::async_runtime::spawn(async move {
@@ -2715,36 +2770,52 @@ pub(crate) async fn send_message_via_bridge(
     trigger: &str,
 ) -> Result<serde_json::Value, String> {
     let _send_guard = bridge_send_lock().lock().await;
+    let provider_key = provider::current_provider().key;
     let chars = text.chars().count();
     let is_visible = session.is_visible().unwrap_or(false);
     let is_minimized = session.is_minimized().unwrap_or(false);
     let is_focused = session.is_focused().unwrap_or(false);
+    let now_secs = now_epoch_secs();
+    let secs_since_last_send = elapsed_secs_since_atomic(&LAST_BRIDGE_SEND_EPOCH_SECS, now_secs)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let secs_since_unfocused = if is_focused {
+        "0".to_string()
+    } else {
+        elapsed_secs_since_atomic(&LAST_SESSION_UNFOCUSED_EPOCH_SECS, now_secs)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    };
     let started = Instant::now();
 
     append_recovery_log(
         app,
         "bridge_send_start",
         &format!(
-            "trigger={}, chars={}, visible={}, minimized={}, focused={}",
-            trigger, chars, is_visible, is_minimized, is_focused
+            "provider={}, trigger={}, chars={}, visible={}, minimized={}, focused={}, secs_since_last_send={}, secs_since_unfocused={}",
+            provider_key, trigger, chars, is_visible, is_minimized, is_focused, secs_since_last_send, secs_since_unfocused
         ),
     );
 
     let prep = prepare_session_before_bridge_send(app, session, trigger).await;
+    let prep_label = prep.as_log_label();
     if let Some(err_msg) = prep.not_sent_retryable_error() {
         append_recovery_log(
             app,
             "bridge_send_err",
             &format!(
-                "trigger={}, chars={}, elapsed_ms={}, phase=pre_send_prepare, error={}",
+                "provider={}, trigger={}, chars={}, pre_send={}, elapsed_ms={}, phase=pre_send_prepare, error={}",
+                provider_key,
                 trigger,
                 chars,
+                prep_label,
                 started.elapsed().as_millis(),
                 err_msg
             ),
         );
         return Err(err_msg.to_string());
     }
+    let bridge_started = Instant::now();
     let res = run_bridge_action(
         session,
         "send_message",
@@ -2752,27 +2823,41 @@ pub(crate) async fn send_message_via_bridge(
         8000,
     )
     .await;
+    let bridge_rtt_ms = bridge_started.elapsed().as_millis();
+    LAST_BRIDGE_SEND_EPOCH_SECS.store(now_epoch_secs(), Ordering::Release);
 
     match &res {
         Ok(val) => {
-            let send_method = val
-                .get("sendMethod")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let waited_ms = val
-                .get("waitedMs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let send_method = sanitize_diagnostic_enum(val.get("sendMethod").and_then(|v| v.as_str()));
+            let clicked_send = val.get("clickedSend").and_then(|v| v.as_bool()).unwrap_or(send_method == "button");
+            let waited_ms = val.get("waitedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let pre_vis = sanitize_diagnostic_enum(val.get("preVisibilityState").and_then(|v| v.as_str()));
+            let pre_focus = val.get("preHasFocus").and_then(|v| v.as_bool()).map(|b| b.to_string()).unwrap_or_else(|| "unknown".to_string());
+            let pre_state = sanitize_diagnostic_enum(val.get("preStateEnum").and_then(|v| v.as_str()));
+            let pre_session = sanitize_diagnostic_enum(val.get("preSessionState").and_then(|v| v.as_str()));
+            let btn_disabled = match val.get("sendBtnDisabledAtCheck").and_then(|v| v.as_bool()) {
+                Some(b) => b.to_string(),
+                None => "null".to_string(),
+            };
             append_recovery_log(
                 app,
                 "bridge_send_ok",
                 &format!(
-                    "trigger={}, chars={}, elapsed_ms={}, waited_ms={}, send_method={}, focused={}",
+                    "provider={}, trigger={}, chars={}, pre_send={}, bridge_rtt_ms={}, elapsed_ms={}, waited_ms={}, send_method={}, clicked_send={}, btn_disabled_at_check={}, pre_vis={}, pre_focus={}, pre_state={}, pre_session={}, focused={}",
+                    provider_key,
                     trigger,
                     chars,
+                    prep_label,
+                    bridge_rtt_ms,
                     started.elapsed().as_millis(),
                     waited_ms,
                     send_method,
+                    clicked_send,
+                    btn_disabled,
+                    pre_vis,
+                    pre_focus,
+                    pre_state,
+                    pre_session,
                     session.is_focused().unwrap_or(false)
                 ),
             );
@@ -2782,9 +2867,12 @@ pub(crate) async fn send_message_via_bridge(
                 app,
                 "bridge_send_err",
                 &format!(
-                    "trigger={}, chars={}, elapsed_ms={}, phase=bridge_action, error={}",
+                    "provider={}, trigger={}, chars={}, pre_send={}, bridge_rtt_ms={}, elapsed_ms={}, phase=bridge_action, error={}",
+                    provider_key,
                     trigger,
                     chars,
+                    prep_label,
+                    bridge_rtt_ms,
                     started.elapsed().as_millis(),
                     err_msg
                 ),
@@ -9387,5 +9475,30 @@ mod tests {
         let g = router.inner.lock().unwrap();
         assert!(!g.waiters.contains_key("res:n3"));
         assert!(!g.buffered.contains_key("res:n3"));
+    }
+
+    #[test]
+    fn test_issue134_diagnostic_sanitizer_and_elapsed_tracker() {
+        // 既知の列挙値のみ通過し、任意の会話本文・自由文言は必ず "unknown" へ丸められること
+        assert_eq!(sanitize_diagnostic_enum(Some("visible")), "visible");
+        assert_eq!(sanitize_diagnostic_enum(Some("hidden")), "hidden");
+        assert_eq!(sanitize_diagnostic_enum(Some("idle")), "idle");
+        assert_eq!(sanitize_diagnostic_enum(Some("button")), "button");
+        assert_eq!(sanitize_diagnostic_enum(Some("enter")), "enter");
+        assert_eq!(sanitize_diagnostic_enum(Some("秘密の会話本文テキスト")), "unknown");
+        assert_eq!(sanitize_diagnostic_enum(Some("思考中: ユーザーの質問...")), "unknown");
+        assert_eq!(sanitize_diagnostic_enum(None), "unknown");
+
+        // 経過秒トラッカー（未記録=None、逆行=None、正常=差分秒）
+        let tracker = AtomicU64::new(0);
+        assert_eq!(elapsed_secs_since_atomic(&tracker, 1000), None);
+        tracker.store(900, Ordering::Release);
+        assert_eq!(elapsed_secs_since_atomic(&tracker, 1000), Some(100));
+        assert_eq!(elapsed_secs_since_atomic(&tracker, 850), None);
+
+        // PreSendPrepareOutcome ログ用ラベル
+        assert_eq!(PreSendPrepareOutcome::Ready.as_log_label(), "ready");
+        assert_eq!(PreSendPrepareOutcome::Reloaded.as_log_label(), "reloaded");
+        assert_eq!(PreSendPrepareOutcome::RecoveryTimedOut.as_log_label(), "recovery_timed_out");
     }
 }

@@ -1207,6 +1207,18 @@ const geminiAdapter = {
     const beforeTotalCount = queryAllFirst(SELECTORS.messageItems).list.length;
     const beforePathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
 
+    // 送信直前の診断メタ情報（会話本文・自由文言は一切含めない・Issue #134）
+    const preVisibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
+    const preHasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
+    const preSessionState = detectSessionState();
+    let preStateEnum = 'unknown';
+    try {
+      const st = typeof this.getStatus === 'function' ? this.getStatus() : null;
+      if (st && typeof st.state === 'string') {
+        preStateEnum = st.state;
+      }
+    } catch (_) {}
+
     try {
       window.dispatchEvent(new Event('online'));
     } catch (_) {}
@@ -1225,6 +1237,7 @@ const geminiAdapter = {
     // 送信ボタン探索（停止ボタンは絶対に押さない）
     let clickedSend = false;
     const { el: sendBtn } = queryFirst(SELECTORS.sendButton);
+    const sendBtnDisabledAtCheck = sendBtn && !isStopButtonElement(sendBtn) ? !!sendBtn.disabled : null;
     if (sendBtn && !isStopButtonElement(sendBtn) && !sendBtn.disabled && isElementVisible(sendBtn)) {
       sendBtn.click();
       clickedSend = true;
@@ -1265,13 +1278,21 @@ const geminiAdapter = {
           injectMethod,
           clickedSend,
           sendMethod: clickedSend ? 'button' : 'enter',
+          waitedMs: postInjectWaitMs,
+          preVisibilityState,
+          preHasFocus,
+          preStateEnum,
+          preSessionState,
+          sendBtnDisabledAtCheck,
           textLength: text.length,
           textSent: text
         };
       }
     }
 
-    throw new Error('SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした（二重送信防止のため再送信しません）');
+    throw new Error(
+      `SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした（二重送信防止のため再送信しません） (pre_vis=${preVisibilityState}, pre_focus=${preHasFocus}, pre_state=${preStateEnum}, pre_session=${preSessionState}, btn_disabled=${sendBtnDisabledAtCheck}, send_method=${clickedSend ? 'button' : 'enter'}, waited_ms=${postInjectWaitMs})`
+    );
   },
 
   async fetchUsageLimit() {

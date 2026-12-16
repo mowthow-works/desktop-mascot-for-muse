@@ -1534,6 +1534,17 @@ const museAdapter = {
 
     const beforeCount = queryAllFirst(SELECTORS.messageItems).list.length;
 
+    // 送信直前の診断メタ情報（会話本文・自由文言は一切含めない・Issue #134）
+    const preVisibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
+    const preHasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
+    let preStateEnum = 'unknown';
+    try {
+      const st = typeof this.getStatus === 'function' ? this.getStatus() : null;
+      if (st && typeof st.state === 'string') {
+        preStateEnum = st.state;
+      }
+    } catch (_) {}
+
     // 補助的ウェイクアップ（OS ウィンドウフォーカスは奪わない範囲の DOM 合成イベント）(Issue #92, #113 段階1)
     const dispatchSoftWakeEvents = () => {
       try {
@@ -1576,11 +1587,15 @@ const museAdapter = {
     const pollStepMs = Math.max(10, Number(options?.pollStepMs ?? 50));
     const waitStarted = Date.now();
     let sendBtn = null;
+    let sendBtnDisabledAtCheck = null;
     if (minWaitMs > 0) {
       await new Promise(r => setTimeout(r, minWaitMs));
     }
     while (true) {
       const candidate = queryFirst(SELECTORS.sendButton).el;
+      if (sendBtnDisabledAtCheck === null && candidate && !isStopButton(candidate)) {
+        sendBtnDisabledAtCheck = !!candidate.disabled;
+      }
       if (candidate && !candidate.disabled && !isStopButton(candidate)) {
         sendBtn = candidate;
         break;
@@ -1617,12 +1632,19 @@ const museAdapter = {
           textSent: text,
           textLength: text.length,
           sendMethod,
-          waitedMs
+          clickedSend: sendMethod === 'button',
+          waitedMs,
+          preVisibilityState,
+          preHasFocus,
+          preStateEnum,
+          sendBtnDisabledAtCheck
         };
       }
     }
 
-    throw new Error("SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした");
+    throw new Error(
+      `SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした (pre_vis=${preVisibilityState}, pre_focus=${preHasFocus}, pre_state=${preStateEnum}, btn_disabled=${sendBtnDisabledAtCheck}, send_method=${sendMethod}, waited_ms=${waitedMs})`
+    );
   },
 
   /**
