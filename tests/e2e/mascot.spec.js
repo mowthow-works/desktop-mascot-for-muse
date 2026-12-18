@@ -2315,7 +2315,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       document.body.classList.add('scale-standard');
       const nameEl = document.getElementById('avatar-name-text');
       const limitEl = document.getElementById('avatar-limit-badge');
-      if (nameEl) nameEl.textContent = 'メガネ秘書';
+      if (nameEl) nameEl.textContent = 'メガネ秘書サブ担当です';
       if (limitEl) limitEl.textContent = 'Hydrogen';
     });
     const hydrogenMetrics = await page.evaluate(() => {

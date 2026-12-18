@@ -1117,7 +1117,7 @@ body.mode-mascot .avatar-limit-badge {
 body.mode-mascot #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
   width: 100%;
   min-width: 132px;
-  max-width: 224px;
+  max-width: 252px;
   padding: 2px 8px;
   justify-content: center;
   border-radius: 11px 11px 0 0;
@@ -1127,7 +1127,7 @@ body.mode-mascot #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:no
 
 body.mode-mascot.scale-small #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
   min-width: 108px;
-  max-width: 182px;
+  max-width: 204px;
   padding: 2px 6px;
 }
 
@@ -1139,7 +1139,7 @@ body.mode-mascot .avatar-thread-badge {
   display: block;
   width: 100%;
   min-width: 132px;
-  max-width: 224px;
+  max-width: 252px;
   padding: 2px 17px 3px 8px;
   font-size: 9.5px;
   font-weight: 600;
@@ -1189,7 +1189,7 @@ body.mode-mascot .avatar-thread-badge.hidden {
 body.mode-mascot.scale-small .avatar-thread-badge {
   width: 100%;
   min-width: 108px;
-  max-width: 182px;
+  max-width: 204px;
   padding: 1.5px 15px 2.5px 6px;
   font-size: 9px;
 }
