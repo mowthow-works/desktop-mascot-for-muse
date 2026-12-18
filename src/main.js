@@ -3735,7 +3735,7 @@ function renderThreadPopoverItems(threads) {
           pendingAssistantText = null;
           consecutiveEmptyChatPollCount = 0;
           threadSwitchIgnorePrevText = prevBaselineText || null;
-          threadSwitchIgnoreUntil = Date.now() + 4000;
+          threadSwitchIgnoreUntil = Date.now() + 5000;
           closeThreadPopover();
           if (res.title) {
             updateCurrentChatTitle(res.title);
@@ -6243,8 +6243,9 @@ async function loadChatMessages() {
 
     // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期 (Issue #106)
     if (Array.isArray(messages)) {
+      const inThreadSwitchWindow = Date.now() < threadSwitchIgnoreUntil;
       if (messages.length === 0) {
-        if (lastSeenAssistantText === null) {
+        if (lastSeenAssistantText === null && !inThreadSwitchWindow) {
           // SPA ロード直後の一瞬の空配列（Muse 起動時）で過去ログを誤爆させないため、
           // 連続2回エラーなく空チャットを観測した時点で「初期履歴0件」と確定する（高速返信レース対策）
           consecutiveEmptyChatPollCount += 1;
@@ -6261,8 +6262,8 @@ async function loadChatMessages() {
         const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
 
         // Issue #106 シグナル2: user 発話あり・assistant 0 件なら新規チャット1発目の応答待ちと確定
-        // （MCP 送信やセッション画面直接送信の1発目も取りこぼさない）
-        if (assistantMsgs.length === 0 && userMsgs.length > 0 && lastSeenAssistantText === null) {
+        // （ただしスレッド切替直後の遷移ウィンドウ中は過去回答 DOM の遅延描画待ちのため確定しない）
+        if (assistantMsgs.length === 0 && userMsgs.length > 0 && lastSeenAssistantText === null && !inThreadSwitchWindow) {
           markEmptyChatBaselineIfUnset();
         }
 
