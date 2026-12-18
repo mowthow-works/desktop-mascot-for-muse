@@ -289,6 +289,22 @@
       return adapter.inspectReloadSafety();
     },
 
+    async listThreads(options = {}) {
+      const adapter = getAdapter();
+      if (!adapter || typeof adapter.listThreads !== 'function') {
+        return { status: 'unsupported', threads: [], currentTitle: null };
+      }
+      return adapter.listThreads(options);
+    },
+
+    async switchThread(id, options = {}) {
+      const adapter = getAdapter();
+      if (!adapter || typeof adapter.switchThread !== 'function') {
+        return { success: false, reason: 'unsupported' };
+      }
+      return adapter.switchThread(id, options);
+    },
+
     /**
      * Title Bridge アクション実行ディスパッチャー（Fail-Closed）
      */

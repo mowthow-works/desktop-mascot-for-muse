@@ -210,6 +210,8 @@ let isThreadPopoverOpen = false;
 let isSwitchingThread = false;
 let threadPopoverLoadSeq = 0;
 let threadBadgePointerDownPos = null;
+let threadSwitchIgnorePrevText = null;
+let threadSwitchIgnoreUntil = 0;
 let pendingUpdateBubbleVersion = null;
 let isCheckingAppUpdate = false;
 
@@ -3721,8 +3723,16 @@ function renderThreadPopoverItems(threads) {
         b.disabled = true;
       });
       try {
+        const prevBaselineText = lastSeenAssistantText;
         const res = await invoke('switch_session_thread', { id: item.id });
         if (res && res.success) {
+          // 切替先スレッドの過去最新メッセージを新着返信と誤認して読み上げないようベースラインをリセット (Issue #136)
+          lastSeenAssistantText = null;
+          lastCommittedAssistantText = null;
+          pendingAssistantText = null;
+          consecutiveEmptyChatPollCount = 0;
+          threadSwitchIgnorePrevText = prevBaselineText || null;
+          threadSwitchIgnoreUntil = Date.now() + 4000;
           closeThreadPopover();
           if (res.title) {
             updateCurrentChatTitle(res.title);
@@ -6255,8 +6265,20 @@ async function loadChatMessages() {
 
         if (latestAssistant) {
           if (lastSeenAssistantText === null) {
-            // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
-            lastSeenAssistantText = latestAssistant;
+            // スレッド切替直後に旧スレッドの最新文が一瞬残っている場合はスキップし、新スレッド側をベースライン化 (Issue #136)
+            if (
+              threadSwitchIgnorePrevText &&
+              Date.now() < threadSwitchIgnoreUntil &&
+              latestAssistant === threadSwitchIgnorePrevText
+            ) {
+              // 切替完了待ち
+            } else {
+              threadSwitchIgnorePrevText = null;
+              threadSwitchIgnoreUntil = 0;
+              // 初回起動時 / スレッド切替直後: 過去の最新メッセージを記録するのみ（過去ログをタイピング・読み上げしない）
+              lastSeenAssistantText = latestAssistant;
+              lastCommittedAssistantText = latestAssistant;
+            }
           } else if (latestAssistant !== lastSeenAssistantText) {
             const textActuallyChanged = latestAssistant !== pendingAssistantText;
             // 新着、またはストリーミング途中のメッセージを受信！

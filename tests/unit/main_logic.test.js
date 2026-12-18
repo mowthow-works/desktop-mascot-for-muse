@@ -4815,7 +4815,7 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
   });
 
   it('Issue #136 Phase 2: バッジクリックで一覧ポップアップが開き、XSS安全な描画・isCurrent非通信クローズ・別スレッド切替・下書き保護・Escクローズが機能すること', async () => {
-    const { invokeMock } = bootMascotForChatTitle({ initialChatTitle: '現在スレッド' });
+    const { invokeMock, state } = bootMascotForChatTitle({ initialChatTitle: '現在スレッド' });
     const switchCalls = [];
     let switchResponse = { success: true, method: 'click', id: 'thread-2', title: '切替先スレッド' };
     const xssTitle = '<img src=x onerror=alert(1)>悪意タイトル';
@@ -4880,12 +4880,20 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(popover.classList.contains('hidden')).toBe(false);
     expect(statusEl.textContent).toContain('未送信の下書き');
 
-    // 5. 切替成功時はポップアップが閉じてタイトル更新＆ハイライトすること
+    // 5. 切替成功時はポップアップが閉じてタイトル更新＆ハイライトし、切替先過去ログを新着誤認しないこと
     switchResponse = { success: true, method: 'click', id: 'thread-2', title: '切替先スレッド' };
     list.querySelectorAll('button.mascot-thread-item')[1].click();
     await vi.advanceTimersByTimeAsync(50);
     expect(popover.classList.contains('hidden')).toBe(true);
     expect(badge.textContent).toBe('切替先スレッド');
     expect(badge.classList.contains('is-highlighted')).toBe(true);
+
+    // 切替先スレッドの過去最新メッセージが返っても、吹き出し表示されないこと
+    const mascotBubble = document.getElementById('mascot-bubble');
+    mascotBubble.classList.add('hidden');
+    state.messages = [{ role: 'assistant', text: '切替先スレッドの過去メッセージ' }];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
   });
 });
