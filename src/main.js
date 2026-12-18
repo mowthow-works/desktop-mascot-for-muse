@@ -98,6 +98,7 @@ const mascotBubbleOptions = document.getElementById('mascot-bubble-options');
 const mascotInputBar = document.getElementById('mascot-input-bar');
 const mascotInputChatHeaderEl = document.getElementById('mascot-input-chat-header');
 const mascotInputChatNameEl = document.getElementById('mascot-input-chat-name');
+const avatarThreadBadgeEl = document.getElementById('avatar-thread-badge');
 const mascotInputField = document.getElementById('mascot-input-field');
 const btnMascotInputSend = document.getElementById('btn-mascot-input-send');
 const btnMascotInputMic = document.getElementById('btn-mascot-input-mic');
@@ -199,6 +200,8 @@ let currentUpdateBubbleVersion = null;
 let currentUpdateInfo = null;
 let currentChatTitle = null; // セッション WebView から同期された現在のチャット名 (Issue #94)
 let bubbleSnapshotChatTitle = null; // 表示中の吹き出し本文に紐付くスナップショットチャット名 (Issue #94)
+let threadBadgeHighlightTimer = null;
+const THREAD_BADGE_HIGHLIGHT_MS = 1200;
 let pendingUpdateBubbleVersion = null;
 let isCheckingAppUpdate = false;
 
@@ -3627,17 +3630,61 @@ function syncMascotChatNameDisplays() {
       scheduleSyncMascotHitRects();
     }
   }
+
+  if (avatarThreadBadgeEl) {
+    const showThreadBadge = !isSessionForeground && Boolean(currentChatTitle);
+    if (showThreadBadge) {
+      avatarThreadBadgeEl.textContent = currentChatTitle;
+      avatarThreadBadgeEl.title = currentChatTitle;
+      avatarThreadBadgeEl.classList.remove('hidden');
+    } else {
+      avatarThreadBadgeEl.textContent = '';
+      avatarThreadBadgeEl.removeAttribute('title');
+      avatarThreadBadgeEl.classList.add('hidden');
+      clearAvatarThreadBadgeHighlight();
+    }
+  }
+}
+
+function clearAvatarThreadBadgeHighlight() {
+  if (threadBadgeHighlightTimer) {
+    clearTimeout(threadBadgeHighlightTimer);
+    threadBadgeHighlightTimer = null;
+  }
+  if (avatarThreadBadgeEl) {
+    avatarThreadBadgeEl.classList.remove('is-highlighted');
+  }
+}
+
+function triggerAvatarThreadBadgeHighlight() {
+  if (!avatarThreadBadgeEl) return;
+  clearAvatarThreadBadgeHighlight();
+  void avatarThreadBadgeEl.offsetWidth;
+  avatarThreadBadgeEl.classList.add('is-highlighted');
+  threadBadgeHighlightTimer = setTimeout(() => {
+    threadBadgeHighlightTimer = null;
+    if (avatarThreadBadgeEl) {
+      avatarThreadBadgeEl.classList.remove('is-highlighted');
+    }
+  }, THREAD_BADGE_HIGHLIGHT_MS);
 }
 
 function updateCurrentChatTitle(rawTitle) {
+  const prevTitle = currentChatTitle;
   const nextTitle = normalizeChatTitleText(rawTitle);
-  if (nextTitle === currentChatTitle) {
+  if (nextTitle === prevTitle) {
     syncMascotChatNameDisplays();
     return;
   }
   currentChatTitle = nextTitle;
   // 吹き出し側のスナップショット (bubbleSnapshotChatTitle) は上書きせず、入力バー側のみリアルタイム追随させる
   syncMascotChatNameDisplays();
+
+  // 初回同期および null からの復帰、セッション前面時は光らせず、待機中に別の名前に変わった瞬間だけ約 1.2 秒ハイライト (Issue #136)
+  const isSessionForeground = isSessionVisible && isSessionFocused;
+  if (!isSessionForeground && prevTitle !== null && nextTitle !== null && prevTitle !== nextTitle) {
+    triggerAvatarThreadBadgeHighlight();
+  }
 }
 
 function applyMascotBubbleAppearance(kind) {
