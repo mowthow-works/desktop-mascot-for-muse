@@ -1808,24 +1808,32 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 is_focused,
                                 fullscreen_busy,
                             );
+                            let mut wake_actually_applied = false;
                             if should_wake {
-                                if let Ok(mut store) = job_store_mutex().lock() {
-                                    if let Some(job) = store.jobs.get_mut(&target_job_id) {
-                                        job.noactivate_wake_attempted = true;
+                                let restore = try_show_session_noactivate(&session);
+                                wake_actually_applied = restore.is_some();
+                                let show_ret = restore.map(|r| r.show_ret).unwrap_or(-1);
+                                let wake_gen = restore.map(|r| r.generation).unwrap_or(0);
+                                if wake_actually_applied {
+                                    if let Ok(mut store) = job_store_mutex().lock() {
+                                        if let Some(job) = store.jobs.get_mut(&target_job_id) {
+                                            job.noactivate_wake_attempted = true;
+                                        }
                                     }
                                 }
-                                let restore = try_show_session_noactivate(&session);
                                 crate::append_recovery_log(
                                     app,
                                     "noactivate_wake_start",
                                     &format!(
-                                        "phase=stall_warning, job_id={}, gap_secs={}, was_visible={}, was_minimized={}, focused={}, applied={}",
+                                        "phase=stall_warning, job_id={}, gap_secs={}, was_visible={}, was_minimized={}, focused={}, applied={}, show_ret={}, gen={}",
                                         target_job_id,
                                         gap_secs,
                                         is_visible,
                                         is_minimized,
                                         is_focused,
-                                        restore.is_some()
+                                        wake_actually_applied,
+                                        show_ret,
+                                        wake_gen
                                     ),
                                 );
                                 if let Some(r) = restore {
@@ -1850,7 +1858,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                     last_state,
                                     meta_is_gen,
                                     is_focused,
-                                    should_wake || wake_attempted,
+                                    wake_actually_applied || wake_attempted,
                                     gap_secs
                                 ),
                             );

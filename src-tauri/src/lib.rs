@@ -2766,20 +2766,72 @@ pub(crate) const NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS: u64 = 600;
 pub(crate) const NO_ACTIVATE_WAKE_STALL_GAP_SECS: u64 = 300;
 const NO_ACTIVATE_WAKE_SETTLE_DELAY_MS: u64 = 350;
 const NO_ACTIVATE_WAKE_RESTORE_POLL_MS: u64 = 500;
-const NO_ACTIVATE_WAKE_RESTORE_MAX_POLLS: usize = 12;
+const NO_ACTIVATE_WAKE_RESTORE_DEADLINE_SECS: u64 = 90;
+
+/// 新規送信やユーザー操作で古い復元タスクを無効化する世代トークン (Issue #134)
+static NOACTIVATE_WAKE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoActivateWakeRestore {
     pub was_visible: bool,
     pub was_minimized: bool,
     pub was_focused: bool,
+    pub show_ret: i32,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestorePollDecision {
+    KeepWaiting,
+    Restore(&'static str),
+    Superseded,
+    KeepForUser,
 }
 
 pub(crate) fn compute_send_gap_secs(
     secs_since_last_send: Option<u64>,
     secs_since_unfocused: Option<u64>,
+    is_focused: bool,
 ) -> u64 {
+    // 非フォーカス時は「前回送信からの秒数」と「フォーカス喪失後の秒数」の小さい方を採用し、
+    // 直前に手動でセッション画面を触っていた場合の不要な可視化を防ぐ。
+    // ただし最小化中に is_focused=true を返す誤検知ケースでは secs_since_last_send を採用する。
+    if !is_focused {
+        if let (Some(s), Some(u)) = (secs_since_last_send, secs_since_unfocused) {
+            return s.min(u);
+        }
+    }
     secs_since_last_send.or(secs_since_unfocused).unwrap_or(0)
+}
+
+pub(crate) fn bump_noactivate_wake_generation() -> u64 {
+    NOACTIVATE_WAKE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn evaluate_restore_poll_decision(
+    my_generation: u64,
+    current_generation: u64,
+    user_interacted: bool,
+    observed_activity: bool,
+    is_generating: bool,
+    reply_tail_present: bool,
+    deadline_reached: bool,
+) -> RestorePollDecision {
+    if my_generation != current_generation {
+        return RestorePollDecision::Superseded;
+    }
+    if user_interacted {
+        return RestorePollDecision::KeepForUser;
+    }
+    // 生成開始直後に再最小化するとストリーミング描画・完了検知が鈍る恐れがあるため、
+    // 返信完了（生成終了かつ末尾 assistant 出現）を確認するか deadline 到達まで可視化を保つ。
+    if !is_generating && reply_tail_present {
+        return RestorePollDecision::Restore("reply_completed");
+    }
+    if deadline_reached {
+        return RestorePollDecision::Restore("deadline");
+    }
+    RestorePollDecision::KeepWaiting
 }
 
 pub(crate) fn should_wake_before_send(
@@ -2870,30 +2922,21 @@ pub(crate) fn is_session_foreground_win32(_session: &WebviewWindow) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn try_show_session_noactivate(session: &WebviewWindow) -> Option<NoActivateWakeRestore> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
     let was_visible = session.is_visible().unwrap_or(false);
     let was_minimized = session.is_minimized().unwrap_or(false);
     let was_focused = session.is_focused().unwrap_or(false);
     let hwnd = session.hwnd().ok()?.0 as _;
-    unsafe {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
+    // HWND_BOTTOM へ送ると他ウィンドウ遮蔽でウェイク効果が消えたり次回手動表示まで最背面化が残るため、
+    // まずは SW_SHOWNOACTIVATE 単体で元の Z オーダーを保ったまま描画エンジンを起こす (Issue #134)。
+    let show_ret = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    let generation = bump_noactivate_wake_generation();
     Some(NoActivateWakeRestore {
         was_visible,
         was_minimized,
         was_focused,
+        show_ret,
+        generation,
     })
 }
 
@@ -2934,45 +2977,111 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
     phase: &'static str,
 ) {
     tokio::spawn(async move {
-        let mut trigger_reason = "timeout";
-        for _ in 0..NO_ACTIVATE_WAKE_RESTORE_MAX_POLLS {
-            tokio::time::sleep(Duration::from_millis(NO_ACTIVATE_WAKE_RESTORE_POLL_MS)).await;
+        let deadline = Instant::now() + Duration::from_secs(NO_ACTIVATE_WAKE_RESTORE_DEADLINE_SECS);
+        let mut observed_activity = false;
+        let mut baseline_last_assistant: Option<i64> = None;
+        let mut restore_reason = "deadline";
+
+        loop {
+            let now = Instant::now();
+            if now < deadline {
+                let remaining = deadline.saturating_duration_since(now);
+                let sleep_dur = remaining.min(Duration::from_millis(NO_ACTIVATE_WAKE_RESTORE_POLL_MS));
+                tokio::time::sleep(sleep_dur).await;
+            }
+
+            let cur_gen = NOACTIVATE_WAKE_GENERATION.load(Ordering::Acquire);
             let focused_now = session.is_focused().unwrap_or(false);
             let fg_now = is_session_foreground_win32(&session);
-            if fg_now || (!restore.was_focused && focused_now) {
-                append_recovery_log(
-                    &app,
-                    "noactivate_wake_kept_by_user",
-                    &format!("phase={}, focused={}, fg={}", phase, focused_now, fg_now),
-                );
-                return;
+            let user_interacted = fg_now || (!restore.was_focused && focused_now);
+
+            let mut is_gen = false;
+            let mut reply_tail_present = false;
+            if cur_gen == restore.generation && !user_interacted {
+                let bridge_timeout_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 2500) as u64;
+                if let Ok(meta_val) = run_bridge_action(
+                    &session,
+                    "get_messages_meta",
+                    &serde_json::json!({ "limit": 2, "includeMessages": false }),
+                    bridge_timeout_ms,
+                )
+                .await
+                {
+                    is_gen = meta_val
+                        .get("is_generating")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let last_u = meta_val
+                        .get("last_user_index")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(-1);
+                    let last_a = meta_val
+                        .get("last_assistant_index")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(-1);
+                    if baseline_last_assistant.is_none() {
+                        baseline_last_assistant = Some(last_a);
+                    }
+                    if is_gen || (last_u >= 0 && last_a > last_u) {
+                        observed_activity = true;
+                    }
+                    let new_assistant_appeared = baseline_last_assistant
+                        .map(|b| last_a > b && last_a > last_u)
+                        .unwrap_or(false);
+                    reply_tail_present = new_assistant_appeared
+                        || (observed_activity && last_u >= 0 && last_a > last_u);
+                }
             }
-            if let Ok(meta_val) = run_bridge_action(
-                &session,
-                "get_messages_meta",
-                &serde_json::json!({ "limit": 2, "includeMessages": false }),
-                2500,
-            )
-            .await
-            {
-                let is_gen = meta_val
-                    .get("is_generating")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let last_u = meta_val
-                    .get("last_user_index")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(-1);
-                let last_a = meta_val
-                    .get("last_assistant_index")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(-1);
-                if is_gen || (last_u >= 0 && last_a > last_u) {
-                    trigger_reason = if is_gen { "generating" } else { "reply_started" };
+
+            let cur_gen_after = NOACTIVATE_WAKE_GENERATION.load(Ordering::Acquire);
+            let focused_after = session.is_focused().unwrap_or(false);
+            let fg_after = is_session_foreground_win32(&session);
+            let user_interacted_after =
+                user_interacted || fg_after || (!restore.was_focused && focused_after);
+            let deadline_reached = Instant::now() >= deadline;
+
+            match evaluate_restore_poll_decision(
+                restore.generation,
+                cur_gen_after,
+                user_interacted_after,
+                observed_activity,
+                is_gen,
+                reply_tail_present,
+                deadline_reached,
+            ) {
+                RestorePollDecision::KeepWaiting => continue,
+                RestorePollDecision::Superseded => {
+                    append_recovery_log(
+                        &app,
+                        "noactivate_wake_superseded",
+                        &format!(
+                            "phase={}, gen={}, cur_gen={}",
+                            phase, restore.generation, cur_gen_after
+                        ),
+                    );
+                    return;
+                }
+                RestorePollDecision::KeepForUser => {
+                    append_recovery_log(
+                        &app,
+                        "noactivate_wake_kept_by_user",
+                        &format!(
+                            "phase={}, gen={}, focused={}, fg={}",
+                            phase, restore.generation, focused_after, fg_after
+                        ),
+                    );
+                    return;
+                }
+                RestorePollDecision::Restore(reason) => {
+                    restore_reason = reason;
                     break;
                 }
             }
         }
+
         let focused_now = session.is_focused().unwrap_or(false);
         let fg_now = is_session_foreground_win32(&session);
         match should_restore_window_after_wake(
@@ -2988,8 +3097,8 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
                     &app,
                     "noactivate_wake_restored",
                     &format!(
-                        "phase={}, action={}, applied={}, reason={}",
-                        phase, action, applied, trigger_reason
+                        "phase={}, gen={}, action={}, applied={}, reason={}",
+                        phase, restore.generation, action, applied, restore_reason
                     ),
                 );
             }
@@ -2998,8 +3107,8 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
                     &app,
                     "noactivate_wake_kept_by_user",
                     &format!(
-                        "phase={}, focused={}, fg={}, reason={}",
-                        phase, focused_now, fg_now, trigger_reason
+                        "phase={}, gen={}, focused={}, fg={}, reason={}",
+                        phase, restore.generation, focused_now, fg_now, restore_reason
                     ),
                 );
             }
@@ -3027,7 +3136,9 @@ pub(crate) async fn send_message_via_bridge_with_diag(
     } else {
         elapsed_secs_since_atomic(&LAST_SESSION_UNFOCUSED_EPOCH_SECS, now_secs)
     };
-    let gap_secs = compute_send_gap_secs(send_gap_opt, unfocused_gap_opt);
+    let gap_secs = compute_send_gap_secs(send_gap_opt, unfocused_gap_opt, is_focused);
+    // 新規送信が始まった時点で、直前の古い復元タスクは必ず無効化する (Issue #134)
+    bump_noactivate_wake_generation();
     let secs_since_last_send = send_gap_opt
         .map(|s| s.to_string())
         .unwrap_or_else(|| "none".to_string());
@@ -3070,20 +3181,25 @@ pub(crate) async fn send_message_via_bridge_with_diag(
     let mut wake_restore: Option<NoActivateWakeRestore> = None;
     let mut pre_send_wake_attempted = false;
     if should_wake_before_send(gap_secs, is_visible, is_minimized, is_focused, fullscreen_busy) {
-        pre_send_wake_attempted = true;
         wake_restore = try_show_session_noactivate(session);
+        // 実際にウェイク適用できた場合のみ試行済みフラグを立て、失敗時は 18 秒警告時の再試行を許可する
+        pre_send_wake_attempted = wake_restore.is_some();
+        let show_ret = wake_restore.map(|r| r.show_ret).unwrap_or(-1);
+        let wake_gen = wake_restore.map(|r| r.generation).unwrap_or(0);
         append_recovery_log(
             app,
             "noactivate_wake_start",
             &format!(
-                "phase=pre_send, provider={}, trigger={}, gap_secs={}, was_visible={}, was_minimized={}, focused={}, applied={}",
+                "phase=pre_send, provider={}, trigger={}, gap_secs={}, was_visible={}, was_minimized={}, focused={}, applied={}, show_ret={}, gen={}",
                 provider_key,
                 trigger,
                 gap_secs,
                 is_visible,
                 is_minimized,
                 is_focused,
-                wake_restore.is_some()
+                pre_send_wake_attempted,
+                show_ret,
+                wake_gen
             ),
         );
         if wake_restore.is_some() {
@@ -9834,10 +9950,35 @@ mod tests {
 
     #[test]
     fn test_issue134_noactivate_wake_decision_and_restore() {
-        // gap 算出: last_send 優先、未記録時は unfocused 経過秒にフォールバック
-        assert_eq!(compute_send_gap_secs(Some(120), Some(900)), 120);
-        assert_eq!(compute_send_gap_secs(None, Some(900)), 900);
-        assert_eq!(compute_send_gap_secs(None, None), 0);
+        // gap 算出: 非フォーカス時は last_send と unfocused の小さい方、
+        // 最小化中の is_focused=true 誤検知時は last_send を優先する
+        assert_eq!(compute_send_gap_secs(Some(120), Some(900), false), 120);
+        assert_eq!(compute_send_gap_secs(Some(900), Some(120), false), 120);
+        assert_eq!(compute_send_gap_secs(Some(644), Some(0), true), 644);
+        assert_eq!(compute_send_gap_secs(None, Some(900), false), 900);
+        assert_eq!(compute_send_gap_secs(None, None, false), 0);
+
+        // 復元ポーリング判定: 世代競合・ユーザー操作・生成中継続・完了復元・deadline復元
+        assert_eq!(
+            evaluate_restore_poll_decision(1, 2, false, false, false, false, false),
+            RestorePollDecision::Superseded
+        );
+        assert_eq!(
+            evaluate_restore_poll_decision(2, 2, true, true, true, false, false),
+            RestorePollDecision::KeepForUser
+        );
+        assert_eq!(
+            evaluate_restore_poll_decision(2, 2, false, true, true, false, false),
+            RestorePollDecision::KeepWaiting
+        );
+        assert_eq!(
+            evaluate_restore_poll_decision(2, 2, false, true, false, true, false),
+            RestorePollDecision::Restore("reply_completed")
+        );
+        assert_eq!(
+            evaluate_restore_poll_decision(2, 2, false, true, true, false, true),
+            RestorePollDecision::Restore("deadline")
+        );
 
         // 送信前ウェイク: 10分(600s)以上 かつ (非表示 or 最小化) かつ フルスクリーン外
         // （Windows では最小化中でも session.is_focused() が true を返すことがあるため、可視非最小化のみ除外）
