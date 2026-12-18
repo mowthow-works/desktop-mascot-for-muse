@@ -1095,16 +1095,29 @@ body.mode-mascot .avatar-name.refreshing {
 }
 
 body.mode-mascot #avatar-column {
-  min-width: 132px;
+  min-width: 144px;
 }
 
 body.mode-mascot.scale-small #avatar-column {
-  min-width: 108px;
+  min-width: 118px;
+}
+
+body.mode-mascot .avatar-name-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+body.mode-mascot .avatar-limit-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 body.mode-mascot #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
-  width: 132px;
-  max-width: 136px;
+  width: 144px;
+  max-width: 148px;
+  padding: 2px 7px;
   justify-content: center;
   border-radius: 11px 11px 0 0;
   border-bottom-color: rgba(148, 163, 184, 0.24);
@@ -1112,8 +1125,9 @@ body.mode-mascot #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:no
 }
 
 body.mode-mascot.scale-small #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
-  width: 108px;
-  max-width: 112px;
+  width: 118px;
+  max-width: 122px;
+  padding: 2px 6px;
 }
 
 body.mode-mascot .avatar-thread-badge {
@@ -1122,8 +1136,8 @@ body.mode-mascot .avatar-thread-badge {
   left: 50%;
   transform: translateX(-50%);
   display: block;
-  width: 132px;
-  max-width: 136px;
+  width: 144px;
+  max-width: 148px;
   padding: 2px 17px 3px 8px;
   font-size: 9.5px;
   font-weight: 600;
@@ -1171,8 +1185,8 @@ body.mode-mascot .avatar-thread-badge.hidden {
 }
 
 body.mode-mascot.scale-small .avatar-thread-badge {
-  width: 108px;
-  max-width: 112px;
+  width: 118px;
+  max-width: 122px;
   padding: 1.5px 15px 2.5px 6px;
   font-size: 9px;
 }
