@@ -53,8 +53,18 @@
         <div class="avatar-status-pill hidden" id="avatar-status-pill">
           <span class="avatar-status-text" id="avatar-status-text">🛠️ は動作中です</span>
         </div>
-        <!-- マスコットモード専用: 現在のスレッド名常時表示バッジ (Issue #136 Phase 1) -->
-        <div class="avatar-thread-badge hidden" id="avatar-thread-badge"></div>
+        <!-- マスコットモード専用: 現在のスレッド名常時表示バッジ (Issue #136 Phase 1/2) -->
+        <div class="avatar-thread-badge hidden" id="avatar-thread-badge" role="button" tabindex="0"></div>
+      </div>
+
+      <!-- マスコットモード専用: スレッド一覧切替ポップアップ (Issue #136 Phase 2) -->
+      <div class="mascot-thread-popover hidden" id="mascot-thread-popover" role="dialog" aria-label="スレッドを切り替え">
+        <div class="mascot-thread-popover-header">
+          <span class="mascot-thread-popover-title">スレッドを切り替え</span>
+          <button type="button" class="mascot-thread-popover-close" id="btn-thread-popover-close" title="閉じる (Esc)">×</button>
+        </div>
+        <div class="mascot-thread-popover-status hidden" id="mascot-thread-popover-status"></div>
+        <div class="mascot-thread-popover-list" id="mascot-thread-popover-list"></div>
       </div>
 
       <!-- マスコットモード専用: クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68) -->

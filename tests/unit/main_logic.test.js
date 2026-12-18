@@ -4757,6 +4757,8 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     const { eventListeners, state } = bootMascotForChatTitle({ initialChatTitle: null });
 
     await vi.advanceTimersByTimeAsync(150);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
     const badge = document.getElementById('avatar-thread-badge');
     const bubbleChat = document.getElementById('mascot-bubble-chat-name');
     const inputChat = document.getElementById('mascot-input-chat-name');
@@ -4810,5 +4812,80 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(badge.classList.contains('is-highlighted')).toBe(false);
     expect(inputChat.textContent).toBe('');
     expect(bubbleChat.classList.contains('hidden')).toBe(true);
+  });
+
+  it('Issue #136 Phase 2: バッジクリックで一覧ポップアップが開き、XSS安全な描画・isCurrent非通信クローズ・別スレッド切替・下書き保護・Escクローズが機能すること', async () => {
+    const { invokeMock } = bootMascotForChatTitle({ initialChatTitle: '現在スレッド' });
+    const switchCalls = [];
+    let switchResponse = { success: true, method: 'click', id: 'thread-2', title: '切替先スレッド' };
+    const xssTitle = '<img src=x onerror=alert(1)>悪意タイトル';
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'list_session_threads') {
+        return {
+          status: 'ok',
+          threads: [
+            { id: 'thread-1', title: '現在スレッド', isCurrent: true },
+            { id: 'thread-2', title: xssTitle, isCurrent: false },
+          ],
+          currentTitle: '現在スレッド',
+        };
+      }
+      if (cmd === 'switch_session_thread') {
+        switchCalls.push(args);
+        return switchResponse;
+      }
+      return origImpl ? origImpl(cmd, args) : {};
+    });
+
+    await vi.advanceTimersByTimeAsync(150);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    const badge = document.getElementById('avatar-thread-badge');
+    const popover = document.getElementById('mascot-thread-popover');
+    const list = document.getElementById('mascot-thread-popover-list');
+    const statusEl = document.getElementById('mascot-thread-popover-status');
+
+    // 1. バッジクリックでポップアップが開き、XSS文字列がHTML解釈されずテキスト描画されること
+    badge.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(popover.classList.contains('hidden')).toBe(false);
+    expect(list.querySelectorAll('img').length).toBe(0);
+    const items = list.querySelectorAll('button.mascot-thread-item');
+    expect(items.length).toBe(2);
+    expect(items[1].title).toBe(xssTitle);
+    expect(items[1].textContent).toContain(xssTitle);
+
+    // 2. isCurrent クリック時は switch_session_thread を呼ばず閉じること
+    items[0].click();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(switchCalls.length).toBe(0);
+    expect(popover.classList.contains('hidden')).toBe(true);
+
+    // 3. 再度開いて Esc キーで閉じること
+    badge.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(popover.classList.contains('hidden')).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(popover.classList.contains('hidden')).toBe(true);
+
+    // 4. has_draft 失敗時はポップアップを閉じず案内を表示すること
+    switchResponse = { success: false, reason: 'has_draft' };
+    badge.click();
+    await vi.advanceTimersByTimeAsync(50);
+    list.querySelectorAll('button.mascot-thread-item')[1].click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(switchCalls.length).toBe(1);
+    expect(switchCalls[0]).toEqual({ id: 'thread-2' });
+    expect(popover.classList.contains('hidden')).toBe(false);
+    expect(statusEl.textContent).toContain('未送信の下書き');
+
+    // 5. 切替成功時はポップアップが閉じてタイトル更新＆ハイライトすること
+    switchResponse = { success: true, method: 'click', id: 'thread-2', title: '切替先スレッド' };
+    list.querySelectorAll('button.mascot-thread-item')[1].click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(popover.classList.contains('hidden')).toBe(true);
+    expect(badge.textContent).toBe('切替先スレッド');
+    expect(badge.classList.contains('is-highlighted')).toBe(true);
   });
 });

@@ -337,6 +337,20 @@
             case 'fetch_limit':
               result = await this.fetchUsageLimit(!!args?.passiveOnly, args?.options);
               break;
+            case 'list_threads':
+              if (typeof this.listThreads !== 'function') {
+                result = { status: 'unsupported', threads: [], currentTitle: null };
+              } else {
+                result = await this.listThreads(args?.options);
+              }
+              break;
+            case 'switch_thread':
+              if (typeof this.switchThread !== 'function') {
+                result = { success: false, reason: 'unsupported' };
+              } else {
+                result = await this.switchThread(args?.id, args?.options);
+              }
+              break;
             default:
               handled = false;
               if (typeof console !== 'undefined' && typeof console.warn === 'function') {

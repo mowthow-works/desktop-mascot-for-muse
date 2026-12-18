@@ -1913,6 +1913,100 @@ const museAdapter = {
       hasFocus,
       currentUrl: window.location.href
     };
+  },
+
+  /**
+   * サイドバーから既存スレッド一覧をオンデマンド取得する (Issue #136 Phase 2)
+   * - 非スレッドリンク（設定・プロジェクト等）を除外し、id 重複排除・最大 15 件＋現在スレッド保証
+   */
+  listThreads(options = {}) {
+    const maxItems = Math.max(1, Math.min(20, Number(options?.maxItems) || 15));
+    const currentOrigin = window.location.origin;
+    const currentPath = (window.location.pathname || '').replace(/\/+$/, '');
+    const parseThreadLink = (rawHref) => {
+      if (!rawHref || typeof rawHref !== 'string') return null;
+      try {
+        const u = new URL(rawHref, currentOrigin);
+        if (u.origin !== currentOrigin) return null;
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
+        if (!m) return null;
+        return { prefix: m[1], id: m[2], pathname: `/${m[1]}/${m[2]}` };
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
+    const seen = new Set();
+    const collected = [];
+    for (const a of links) {
+      const parsed = parseThreadLink(a.getAttribute('href') || a.href);
+      if (!parsed || seen.has(parsed.id)) continue;
+      const rawTitle = (a.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!rawTitle) continue;
+      const isCurrent =
+        a.getAttribute('aria-current') === 'page' ||
+        parsed.pathname === currentPath ||
+        currentPath.endsWith(`/${parsed.id}`);
+      seen.add(parsed.id);
+      collected.push({ id: parsed.id, title: rawTitle, isCurrent });
+    }
+
+    const currentTitle = typeof this.getChatTitle === 'function' ? this.getChatTitle() : null;
+    let result = collected.slice(0, maxItems);
+    if (!result.some((t) => t.isCurrent)) {
+      const currentInAll = collected.find((t) => t.isCurrent);
+      if (currentInAll) {
+        result = [currentInAll, ...result.slice(0, maxItems - 1)];
+      } else {
+        const curParsed = parseThreadLink(window.location.href);
+        if (curParsed && currentTitle) {
+          result = [{ id: curParsed.id, title: currentTitle, isCurrent: true }, ...result.slice(0, maxItems - 1)];
+        }
+      }
+    }
+
+    return {
+      status: result.length > 0 ? 'ok' : 'empty',
+      threads: result,
+      currentTitle
+    };
+  },
+
+  /**
+   * 指定されたスレッド ID へ切り替える (Issue #136 Phase 2)
+   * - URL ではなく id のみを受け取り、形式検証・下書き/生成中保護・DOM再検索クリックを行う
+   */
+  async switchThread(threadId) {
+    if (typeof threadId !== 'string' || !/^[A-Za-z0-9_-]{2,128}$/.test(threadId.trim())) {
+      return { success: false, reason: 'invalid_id' };
+    }
+    const id = threadId.trim();
+    const safety = this.inspectReloadSafety();
+    if (safety.hasDraft) {
+      return { success: false, reason: 'has_draft' };
+    }
+    if (safety.isGenerating) {
+      return { success: false, reason: 'generating' };
+    }
+
+    const currentOrigin = window.location.origin;
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
+    for (const a of links) {
+      try {
+        const u = new URL(a.getAttribute('href') || a.href, currentOrigin);
+        if (u.origin !== currentOrigin) continue;
+        const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
+        if (m && m[2] === id) {
+          const targetTitle = (a.textContent || '').replace(/\s+/g, ' ').trim() || null;
+          triggerReactClick(a);
+          return { success: true, method: 'click', id, title: targetTitle };
+        }
+      } catch (_) {}
+    }
+
+    return { success: false, reason: 'not_found' };
   }
 };
 
