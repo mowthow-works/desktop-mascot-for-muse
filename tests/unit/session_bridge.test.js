@@ -1135,4 +1135,55 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
       document.removeEventListener('visibilitychange', onVis);
     }
   });
+
+  it('Issue #136 Phase 2: bridge_core 転送と Muse React サイドバー抽出（本文リンク除外・経過時間除外・非表示not_found）が機能すること', async () => {
+    document.body.innerHTML = `
+      <div id="sidebar" style="width:260px;height:600px;">
+        <div id="heading">サイドチャット</div>
+        <button id="sb-main">メインチャット</button>
+        <button id="sb-1"><span>メイン2</span><span>1h</span></button>
+        <button id="sb-2"><span>Muse mascot 開発を確認</span><span>47m</span></button>
+      </div>
+      <main>
+        <div class="prose"><a href="/thread/in-body-link-999">本文内リンク</a></div>
+      </main>
+    `;
+    const mockRect = (el, r) => {
+      el.getBoundingClientRect = () => ({ left: r.left, top: r.top, width: r.width, height: r.height, right: r.left + r.width, bottom: r.top + r.height });
+    };
+    mockRect(document.getElementById('sidebar'), { left: 0, top: 0, width: 260, height: 600 });
+    mockRect(document.getElementById('heading'), { left: 20, top: 40, width: 120, height: 24 });
+    mockRect(document.getElementById('sb-main'), { left: 20, top: 10, width: 180, height: 32 });
+    mockRect(document.getElementById('sb-1'), { left: 20, top: 80, width: 180, height: 32 });
+    mockRect(document.getElementById('sb-2'), { left: 20, top: 120, width: 180, height: 32 });
+
+    // 1. bridge_core 経由で listThreads が転送され、本文内リンクを拾わず React サイドバーから経過時間を除いて抽出すること
+    const listed = await window.__MASCOT_BRIDGE__.listThreads();
+    expect(listed.status).toBe('ok');
+    expect(listed.sidebarEmpty).toBe(false);
+    const titles = listed.threads.map((t) => t.title);
+    expect(titles).toContain('メインチャット');
+    expect(titles).toContain('メイン2');
+    expect(titles).toContain('Muse mascot 開発を確認');
+    expect(titles).not.toContain('本文内リンク');
+    expect(titles.some((t) => t.includes('1h') || t.includes('47m'))).toBe(false);
+
+    // 2. bridge_core 経由で switchThread が転送され、対象要素をクリックしてクリーンなタイトルを返すこと
+    const targetItem = listed.threads.find((t) => t.title === 'Muse mascot 開発を確認');
+    expect(targetItem).toBeTruthy();
+    let sb2Clicked = false;
+    document.getElementById('sb-2').addEventListener('click', () => { sb2Clicked = true; });
+    const switched = await window.__MASCOT_BRIDGE__.switchThread(targetItem.id);
+    expect(switched.success).toBe(true);
+    expect(switched.title).toBe('Muse mascot 開発を確認');
+    expect(sb2Clicked).toBe(true);
+
+    // 3. 対象要素が非表示の場合はクリックせず not_found を返すこと
+    document.getElementById('sb-2').style.display = 'none';
+    sb2Clicked = false;
+    const hiddenSwitch = await window.__MASCOT_BRIDGE__.switchThread(targetItem.id);
+    expect(hiddenSwitch.success).toBe(false);
+    expect(hiddenSwitch.reason).toBe('not_found');
+    expect(sb2Clicked).toBe(false);
+  });
 });

@@ -1916,8 +1916,46 @@ const museAdapter = {
   },
 
   /**
+   * サイドバー項目要素から経過時間ラベル・非表示要素を除いたクリーンなタイトルを抽出する (Issue #136 Phase 2)
+   */
+  _extractSidebarThreadTitle(rootEl) {
+    if (!rootEl) return '';
+    const timeOnlyRe = /^(?:\d+\s*[smhdwy]|たった今|今|just now|now|\d+\s*(?:秒|分|時間|日|週|か月|ヶ月|年)前?|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|[月火水木金土日](?:曜|曜日)?|(?:mon|tue|wed|thu|fri|sat|sun))$/i;
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (t && !timeOnlyRe.test(t)) {
+          parts.push(t);
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'TIME' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
+      if (node.classList && (node.classList.contains('sr-only') || node.getAttribute('aria-hidden') === 'true')) return;
+      try {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return;
+      } catch (_) {}
+      if (node.children && node.children.length === 0) {
+        const leaf = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!leaf || timeOnlyRe.test(leaf)) return;
+        parts.push(leaf);
+        return;
+      }
+      for (const child of Array.from(node.childNodes || [])) {
+        walk(child);
+      }
+    };
+    walk(rootEl);
+    return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  },
+
+  /**
    * サイドバーから既存スレッド一覧をオンデマンド取得する (Issue #136 Phase 2)
-   * - 非スレッドリンク（設定・プロジェクト等）を除外し、id 重複排除・最大 15 件＋現在スレッド保証
+   * - 本文内リンクや非スレッドリンクを除外し、id 重複排除・最大 15 件＋現在スレッド保証
    */
   listThreads(options = {}) {
     const maxItems = Math.max(1, Math.min(20, Number(options?.maxItems) || 15));
@@ -1938,51 +1976,15 @@ const museAdapter = {
       }
     };
 
-    const extractSidebarThreadTitle = (rootEl) => {
-      if (!rootEl) return '';
-      const timeOnlyRe = /^(?:\d+\s*[smhdwy]|たった今|今|just now|now|\d+\s*(?:秒|分|時間|日|週|か月|ヶ月|年)前?|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|[月火水木金土日](?:曜|曜日)?|(?:mon|tue|wed|thu|fri|sat|sun))$/i;
-      const parts = [];
-      const walk = (node) => {
-        if (!node) return;
-        if (node.nodeType === 3) {
-          const t = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
-          if (t && !timeOnlyRe.test(t)) {
-            parts.push(t);
-          }
-          return;
-        }
-        if (node.nodeType !== 1) return;
-        const tag = (node.tagName || '').toUpperCase();
-        if (tag === 'TIME' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
-        if (node.classList && (node.classList.contains('sr-only') || node.getAttribute('aria-hidden') === 'true')) return;
-        try {
-          const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
-          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return;
-        } catch (_) {}
-        // 単一テキスト子要素が経過時間ラベルのみなら丸ごと除外
-        if (node.children && node.children.length === 0) {
-          const leaf = (node.textContent || '').replace(/\s+/g, ' ').trim();
-          if (!leaf || timeOnlyRe.test(leaf)) return;
-          parts.push(leaf);
-          return;
-        }
-        for (const child of Array.from(node.childNodes || [])) {
-          walk(child);
-        }
-      };
-      walk(rootEl);
-      const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
-      return joined.slice(0, 200);
-    };
-
-    // 1. 従来の a[href] 形式（同一オリジンのスレッド path）を探索
-    const links = Array.from(document.querySelectorAll('a[href]'));
+    // 1. 従来の a[href] 形式はサイドバー領域（nav / aside / [role="navigation"]）かつ本文外のみに限定
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
     const seen = new Set();
     const collected = [];
     for (const a of links) {
+      if (a.closest && a.closest('main, .prose, [class*="group/msg"]')) continue;
       const parsed = parseThreadLink(a.getAttribute('href') || a.href);
       if (!parsed || seen.has(parsed.id)) continue;
-      const rawTitle = extractSidebarThreadTitle(a);
+      const rawTitle = this._extractSidebarThreadTitle(a);
       if (!rawTitle) continue;
       const isCurrent =
         a.getAttribute('aria-current') === 'page' ||
@@ -2056,7 +2058,7 @@ const museAdapter = {
         if (!rect || rect.width < 40 || rect.width > 340 || rect.height < 18 || rect.height > 64) continue;
         if (rect.left > 340) continue;
         if (sideChatHeadingTop > 0 && rect.top <= sideChatHeadingTop + 4) continue;
-        const rawTitle = extractSidebarThreadTitle(el);
+        const rawTitle = this._extractSidebarThreadTitle(el);
         if (!rawTitle || rawTitle.length > 120) continue;
         if (ignoreLabels.has(rawTitle.toLowerCase()) || ignoreLabels.has(rawTitle)) continue;
         if (seenTitles.has(rawTitle)) continue;
@@ -2114,6 +2116,17 @@ const museAdapter = {
       return { success: false, reason: 'generating' };
     }
 
+    const isElementClickableVisible = (el) => {
+      if (!el || el.hidden) return false;
+      try {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch (_) {}
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (rect && rect.width === 0 && rect.height === 0) return false;
+      return true;
+    };
+
     const currentOrigin = window.location.origin;
     if (id === '__main__') {
       // 左サイドバー内の「メインチャット」項目を最優先でクリック
@@ -2143,27 +2156,26 @@ const museAdapter = {
       return { success: false, reason: 'not_found' };
     }
 
-    // サイドバー合成 ID（muse-sb-*）の場合は付与済み属性から要素を再取得してクリック
+    // サイドバー合成 ID（muse-sb-*）の場合は listThreads() を再実行せず対象要素から直接タイトル抽出＆可視検証
     if (id.startsWith('muse-sb-')) {
       const targetEl = document.querySelector(`[data-mascot-thread-id="${id}"]`);
-      if (targetEl) {
-        const listed = this.listThreads();
-        const matched = listed && Array.isArray(listed.threads) ? listed.threads.find((t) => t.id === id) : null;
-        const targetTitle = (matched && matched.title) || (targetEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) || null;
+      if (targetEl && isElementClickableVisible(targetEl)) {
+        const targetTitle = this._extractSidebarThreadTitle(targetEl) || null;
         triggerReactClick(targetEl);
         return { success: true, method: 'click', id, title: targetTitle };
       }
       return { success: false, reason: 'not_found' };
     }
 
-    const links = Array.from(document.querySelectorAll('a[href]'));
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
     for (const a of links) {
+      if (a.closest && a.closest('main, .prose, [class*="group/msg"]')) continue;
       try {
         const u = new URL(a.getAttribute('href') || a.href, currentOrigin);
         if (u.origin !== currentOrigin) continue;
         const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
         if (m && m[2] === id) {
-          const targetTitle = (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) || null;
+          const targetTitle = this._extractSidebarThreadTitle(a) || null;
           triggerReactClick(a);
           return { success: true, method: 'click', id, title: targetTitle };
         }
