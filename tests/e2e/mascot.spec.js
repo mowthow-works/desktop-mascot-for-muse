@@ -2296,7 +2296,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(afterBox.y).toBe(beforeBox.y);
 
     await page.screenshot({
-      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue136_standard.png',
+      path: 'test-results/issue136_standard.png',
     });
 
     // 小サイズ（scale: small）でも崩れず表示されること
@@ -2306,7 +2306,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     });
     await expect(badge).toBeVisible();
     await page.screenshot({
-      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue136_small.png',
+      path: 'test-results/issue136_small.png',
     });
 
     // Issue #139 回帰: 長いアバター名＋長いモデル名（メガネ秘書 + Hydrogen）でも折り返し・省略されず上下同幅で収まること
@@ -2336,7 +2336,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(hydrogenMetrics.nameTextHeight).toBeLessThanOrEqual(22);
     expect(Math.abs(hydrogenMetrics.nameWrapWidth - hydrogenMetrics.threadBadgeWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({
-      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue139_hydrogen.png',
+      path: 'test-results/issue139_hydrogen.png',
     });
   });
 });
