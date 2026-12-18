@@ -2897,6 +2897,41 @@ async fn send_chat_message(
     send_message_via_bridge(&app, &session, &text, "send_chat_message").await
 }
 
+/// スレッド切替 ID の厳格なバリデーション（URL やパス区切り・相対パスを拒否・Issue #136 Phase 2）
+fn is_valid_thread_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.len() < 2 || trimmed.len() > 128 {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[tauri::command]
+async fn list_session_threads(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    run_bridge_action(&session, "list_threads", &serde_json::json!({}), 4000).await
+}
+
+#[tauri::command]
+async fn switch_session_thread(
+    app: AppHandle,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    if !is_valid_thread_id(&id) {
+        return Ok(serde_json::json!({ "success": false, "reason": "invalid_id" }));
+    }
+    let session = ensure_session_window(&app)?;
+    run_bridge_action(
+        &session,
+        "switch_thread",
+        &serde_json::json!({ "id": id.trim() }),
+        5000,
+    )
+    .await
+}
+
 #[tauri::command]
 async fn get_usage_limit(
     app: AppHandle,
@@ -7835,6 +7870,8 @@ pub fn run() {
             get_delivery_status,
             inspect_latest_message,
             send_chat_message,
+            list_session_threads,
+            switch_session_thread,
             get_usage_limit,
             get_gadget_config,
             save_gadget_config,
@@ -9500,5 +9537,18 @@ mod tests {
         assert_eq!(PreSendPrepareOutcome::Ready.as_log_label(), "ready");
         assert_eq!(PreSendPrepareOutcome::Reloaded.as_log_label(), "reloaded");
         assert_eq!(PreSendPrepareOutcome::RecoveryTimedOut.as_log_label(), "recovery_timed_out");
+    }
+
+    #[test]
+    fn test_issue136_thread_id_validation() {
+        assert!(is_valid_thread_id("abc123_DEF-456"));
+        assert!(is_valid_thread_id("a1"));
+        assert!(!is_valid_thread_id(""));
+        assert!(!is_valid_thread_id("a"));
+        assert!(!is_valid_thread_id("https://evil.example/app/1234"));
+        assert!(!is_valid_thread_id("//evil.example/1234"));
+        assert!(!is_valid_thread_id("../settings"));
+        assert!(!is_valid_thread_id("id/with/slash"));
+        assert!(!is_valid_thread_id("id with space"));
     }
 }

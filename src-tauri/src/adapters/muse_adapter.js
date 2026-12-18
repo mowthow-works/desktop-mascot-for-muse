@@ -1913,6 +1913,276 @@ const museAdapter = {
       hasFocus,
       currentUrl: window.location.href
     };
+  },
+
+  /**
+   * サイドバー項目要素から経過時間ラベル・非表示要素を除いたクリーンなタイトルを抽出する (Issue #136 Phase 2)
+   */
+  _extractSidebarThreadTitle(rootEl) {
+    if (!rootEl) return '';
+    const timeOnlyRe = /^(?:\d+\s*[smhdwy]|たった今|今|just now|now|\d+\s*(?:秒|分|時間|日|週|か月|ヶ月|年)前?|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|[月火水木金土日](?:曜|曜日)?|(?:mon|tue|wed|thu|fri|sat|sun))$/i;
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (t && !timeOnlyRe.test(t)) {
+          parts.push(t);
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'TIME' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
+      if (node.classList && (node.classList.contains('sr-only') || node.getAttribute('aria-hidden') === 'true')) return;
+      try {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return;
+      } catch (_) {}
+      if (node.children && node.children.length === 0) {
+        const leaf = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!leaf || timeOnlyRe.test(leaf)) return;
+        parts.push(leaf);
+        return;
+      }
+      for (const child of Array.from(node.childNodes || [])) {
+        walk(child);
+      }
+    };
+    walk(rootEl);
+    return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  },
+
+  /**
+   * サイドバーから既存スレッド一覧をオンデマンド取得する (Issue #136 Phase 2)
+   * - 本文内リンクや非スレッドリンクを除外し、id 重複排除・最大 15 件＋現在スレッド保証
+   */
+  listThreads(options = {}) {
+    const maxItems = Math.max(1, Math.min(20, Number(options?.maxItems) || 15));
+    const currentOrigin = window.location.origin;
+    const currentPath = (window.location.pathname || '').replace(/\/+$/, '');
+    const isMainRootRoute = currentPath === '' || currentPath === '/' || /^\/chat$/i.test(currentPath);
+    const parseThreadLink = (rawHref) => {
+      if (!rawHref || typeof rawHref !== 'string') return null;
+      try {
+        const u = new URL(rawHref, currentOrigin);
+        if (u.origin !== currentOrigin) return null;
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
+        if (!m) return null;
+        return { prefix: m[1], id: m[2], pathname: `/${m[1]}/${m[2]}` };
+      } catch (_) {
+        return null;
+      }
+    };
+
+    // 1. 従来の a[href] 形式はサイドバー領域（nav / aside / [role="navigation"]）かつ本文外のみに限定
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
+    const seen = new Set();
+    const collected = [];
+    for (const a of links) {
+      if (a.closest && a.closest('main, .prose, [class*="group/msg"]')) continue;
+      const parsed = parseThreadLink(a.getAttribute('href') || a.href);
+      if (!parsed || seen.has(parsed.id)) continue;
+      const rawTitle = this._extractSidebarThreadTitle(a);
+      if (!rawTitle) continue;
+      const isCurrent =
+        a.getAttribute('aria-current') === 'page' ||
+        parsed.pathname === currentPath ||
+        currentPath.endsWith(`/${parsed.id}`);
+      seen.add(parsed.id);
+      collected.push({ id: parsed.id, title: rawTitle.slice(0, 200), isCurrent });
+    }
+
+    const currentTitle = typeof this.getChatTitle === 'function' ? this.getChatTitle() : null;
+
+    // 2. a[href] が 0 件の場合、React 製サイドバー（「サイドチャット」配下の button/div 項目）を走査
+    if (collected.length === 0) {
+      const ignoreLabels = new Set(['メインチャット', 'サイドチャット', '検索', 'search', 'main chat', 'side chats', '+', 'new chat', '新しいチャット']);
+      const isActiveSidebarItem = (el, title) => {
+        if (el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true' || el.getAttribute('data-active') === 'true') {
+          return true;
+        }
+        try {
+          const bg = window.getComputedStyle(el).backgroundColor || '';
+          if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+            if (m) {
+              const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]), a = m[4] !== undefined ? Number(m[4]) : 1;
+              if (a > 0.05 && !(r > 250 && g > 250 && b > 250)) {
+                return true;
+              }
+            }
+          }
+        } catch (_) {}
+        if (currentTitle && currentTitle !== 'メインチャット') {
+          const clean = title.replace(/^📌\s*/, '').replace(/\.\.\.$/, '').trim();
+          if (clean.length >= 2 && (currentTitle === clean || currentTitle.startsWith(clean) || clean.startsWith(currentTitle))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      // 「サイドチャット」見出し要素を探し、その親コンテナ配下のクリック可能項目を優先収集
+      let sidebarRoot = null;
+      let sideChatHeadingTop = 0;
+      const allEls = Array.from(document.querySelectorAll('div, span, p, h2, h3, button, section, aside, nav'));
+      for (const el of allEls) {
+        if (el.children && el.children.length > 2) continue;
+        const txt = (el.textContent || '').trim();
+        if (txt === 'サイドチャット' || txt.toLowerCase() === 'side chats') {
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (rect && rect.left < 380 && rect.width > 0) {
+            sideChatHeadingTop = rect.top;
+            let p = el.parentElement;
+            for (let depth = 0; depth < 4 && p; depth++) {
+              const pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+              if (pr && pr.height > 150 && pr.width < 420) {
+                sidebarRoot = p;
+                break;
+              }
+              p = p.parentElement;
+            }
+            break;
+          }
+        }
+      }
+
+      const scanRoot = sidebarRoot || document;
+      const candidates = Array.from(scanRoot.querySelectorAll('button, [role="button"], a, li, div[tabindex="0"]'));
+      const seenTitles = new Set();
+      let idx = 0;
+      for (const el of candidates) {
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!rect || rect.width < 40 || rect.width > 340 || rect.height < 18 || rect.height > 64) continue;
+        if (rect.left > 340) continue;
+        if (sideChatHeadingTop > 0 && rect.top <= sideChatHeadingTop + 4) continue;
+        const rawTitle = this._extractSidebarThreadTitle(el);
+        if (!rawTitle || rawTitle.length > 120) continue;
+        if (ignoreLabels.has(rawTitle.toLowerCase()) || ignoreLabels.has(rawTitle)) continue;
+        if (seenTitles.has(rawTitle)) continue;
+        // 入れ子になった子要素の重複を避けるため、すでに収集した要素の子孫はスキップ
+        if (el.closest && el.closest('[data-mascot-thread-id]') && !el.hasAttribute('data-mascot-thread-id')) continue;
+        const syntheticId = `muse-sb-${idx++}`;
+        el.setAttribute('data-mascot-thread-id', syntheticId);
+        seenTitles.add(rawTitle);
+        collected.push({
+          id: syntheticId,
+          title: rawTitle.slice(0, 200),
+          isCurrent: isActiveSidebarItem(el, rawTitle)
+        });
+        if (collected.length >= maxItems) break;
+      }
+    }
+
+    const anySideCurrent = collected.some((t) => t.isCurrent);
+    const mainItem = { id: '__main__', title: 'メインチャット', isCurrent: !anySideCurrent && isMainRootRoute };
+    let result = [mainItem, ...collected].slice(0, maxItems);
+    if (!result.some((t) => t.isCurrent)) {
+      const currentInAll = collected.find((t) => t.isCurrent);
+      if (currentInAll) {
+        result = [mainItem, currentInAll, ...collected.filter((t) => t.id !== currentInAll.id)].slice(0, maxItems);
+      } else {
+        const curParsed = parseThreadLink(window.location.href);
+        if (curParsed && currentTitle) {
+          result = [mainItem, { id: curParsed.id, title: currentTitle.slice(0, 200), isCurrent: true }, ...collected].slice(0, maxItems);
+        }
+      }
+    }
+
+    return {
+      status: result.length > 0 ? 'ok' : 'empty',
+      sidebarEmpty: collected.length === 0,
+      threads: result,
+      currentTitle
+    };
+  },
+
+  /**
+   * 指定されたスレッド ID へ切り替える (Issue #136 Phase 2)
+   * - URL ではなく id のみを受け取り、形式検証・下書き/生成中保護・DOM再検索クリックを行う
+   */
+  async switchThread(threadId) {
+    if (typeof threadId !== 'string' || !/^[A-Za-z0-9_-]{2,128}$/.test(threadId.trim())) {
+      return { success: false, reason: 'invalid_id' };
+    }
+    const id = threadId.trim();
+    const safety = this.inspectReloadSafety();
+    if (safety.hasDraft) {
+      return { success: false, reason: 'has_draft' };
+    }
+    if (safety.isGenerating) {
+      return { success: false, reason: 'generating' };
+    }
+
+    const isElementClickableVisible = (el) => {
+      if (!el || el.hidden) return false;
+      try {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch (_) {}
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (rect && rect.width === 0 && rect.height === 0) return false;
+      return true;
+    };
+
+    const currentOrigin = window.location.origin;
+    if (id === '__main__') {
+      // 左サイドバー内の「メインチャット」項目を最優先でクリック
+      const mainCandidates = Array.from(document.querySelectorAll('button, [role="button"], a, div[tabindex="0"], li'));
+      for (const el of mainCandidates) {
+        const txt = (el.textContent || '').trim();
+        if (txt === 'メインチャット' || txt.toLowerCase() === 'main chat') {
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (!rect || (rect.left < 340 && rect.width > 0)) {
+            triggerReactClick(el);
+            return { success: true, method: 'click', id, title: 'メインチャット' };
+          }
+        }
+      }
+      const { el: chatNav } = queryFirst(SELECTORS.chatNavButton);
+      if (chatNav) {
+        triggerReactClick(chatNav);
+        return { success: true, method: 'click', id, title: 'メインチャット' };
+      }
+      try {
+        const mainUrl = new URL('/?__pwa=1', currentOrigin);
+        if (mainUrl.origin === currentOrigin) {
+          window.location.assign(mainUrl.href);
+          return { success: true, method: 'navigate', id, title: 'メインチャット' };
+        }
+      } catch (_) {}
+      return { success: false, reason: 'not_found' };
+    }
+
+    // サイドバー合成 ID（muse-sb-*）の場合は listThreads() を再実行せず対象要素から直接タイトル抽出＆可視検証
+    if (id.startsWith('muse-sb-')) {
+      const targetEl = document.querySelector(`[data-mascot-thread-id="${id}"]`);
+      if (targetEl && isElementClickableVisible(targetEl)) {
+        const targetTitle = this._extractSidebarThreadTitle(targetEl) || null;
+        triggerReactClick(targetEl);
+        return { success: true, method: 'click', id, title: targetTitle };
+      }
+      return { success: false, reason: 'not_found' };
+    }
+
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
+    for (const a of links) {
+      if (a.closest && a.closest('main, .prose, [class*="group/msg"]')) continue;
+      try {
+        const u = new URL(a.getAttribute('href') || a.href, currentOrigin);
+        if (u.origin !== currentOrigin) continue;
+        const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
+        if (m && m[2] === id) {
+          const targetTitle = this._extractSidebarThreadTitle(a) || null;
+          triggerReactClick(a);
+          return { success: true, method: 'click', id, title: targetTitle };
+        }
+      } catch (_) {}
+    }
+
+    return { success: false, reason: 'not_found' };
   }
 };
 

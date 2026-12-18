@@ -1373,6 +1373,135 @@ const geminiAdapter = {
       hasFocus,
       currentUrl: window.location.href
     };
+  },
+
+  /**
+   * サイドバーから既存の Gemini 会話スレッド（/app/<id> のみ、/gem/ は除外）をオンデマンド取得する (Issue #136 Phase 2)
+   */
+  listThreads(options = {}) {
+    if (detectSessionState() === 'logged_out') {
+      return { status: 'logged_out', threads: [], currentTitle: null };
+    }
+    if (!isPrimaryGeminiHost()) {
+      return { status: 'error', threads: [], currentTitle: null };
+    }
+    const maxItems = Math.max(1, Math.min(20, Number(options?.maxItems) || 15));
+    const currentOrigin = window.location.origin;
+    const currentPath = (window.location.pathname || '').replace(/\/+$/, '');
+    const parseAppThreadId = (rawHref) => {
+      if (!rawHref || typeof rawHref !== 'string') return null;
+      try {
+        const u = new URL(rawHref, currentOrigin);
+        if (u.origin !== currentOrigin) return null;
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        // /gem/ は新規会話になり得るため除外し、既存スレッド /app/<id> のみに限定
+        const m = u.pathname.match(/^\/app\/([A-Za-z0-9_-]{4,128})\/?$/);
+        if (!m) return null;
+        return { id: m[1], pathname: `/app/${m[1]}` };
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const links = Array.from(
+      document.querySelectorAll(
+        'side-navigation-content a[href*="/app/"], [data-test-id="conversations-list"] a[href*="/app/"], nav a[href*="/app/"]'
+      )
+    );
+    const seen = new Set();
+    const collected = [];
+    for (const a of links) {
+      const parsed = parseAppThreadId(a.getAttribute('href') || a.href);
+      if (!parsed || seen.has(parsed.id)) continue;
+      const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
+      const rawTitle = ((titleEl ? titleEl.textContent : a.textContent) || '').replace(/\s+/g, ' ').trim();
+      if (!rawTitle) continue;
+      const isCurrent =
+        a.getAttribute('aria-current') === 'page' ||
+        a.classList.contains('selected') ||
+        parsed.pathname === currentPath;
+      seen.add(parsed.id);
+      collected.push({ id: parsed.id, title: rawTitle, isCurrent });
+    }
+
+    const currentTitle = typeof this.getChatTitle === 'function' ? this.getChatTitle() : null;
+    let result = collected.slice(0, maxItems);
+    if (!result.some((t) => t.isCurrent)) {
+      const currentInAll = collected.find((t) => t.isCurrent);
+      if (currentInAll) {
+        result = [currentInAll, ...result.slice(0, maxItems - 1)];
+      } else {
+        const curParsed = parseAppThreadId(window.location.href);
+        if (curParsed && currentTitle) {
+          result = [{ id: curParsed.id, title: currentTitle, isCurrent: true }, ...result.slice(0, maxItems - 1)];
+        }
+      }
+    }
+
+    return {
+      status: result.length > 0 ? 'ok' : 'empty',
+      sidebarEmpty: collected.length === 0,
+      threads: result,
+      currentTitle
+    };
+  },
+
+  /**
+   * 指定された Gemini スレッド ID（/app/<id>）へ切り替える (Issue #136 Phase 2)
+   */
+  async switchThread(threadId) {
+    if (detectSessionState() === 'logged_out') {
+      return { success: false, reason: 'logged_out' };
+    }
+    if (!isPrimaryGeminiHost()) {
+      return { success: false, reason: 'invalid_origin' };
+    }
+    if (typeof threadId !== 'string' || !/^[A-Za-z0-9_-]{4,128}$/.test(threadId.trim())) {
+      return { success: false, reason: 'invalid_id' };
+    }
+    const id = threadId.trim();
+    const safety = this.inspectReloadSafety();
+    if (safety.hasDraft) {
+      return { success: false, reason: 'has_draft' };
+    }
+    if (safety.isGenerating) {
+      return { success: false, reason: 'generating' };
+    }
+
+    const currentOrigin = window.location.origin;
+    const links = Array.from(
+      document.querySelectorAll(
+        'side-navigation-content a[href*="/app/"], [data-test-id="conversations-list"] a[href*="/app/"], nav a[href*="/app/"]'
+      )
+    );
+    for (const a of links) {
+      try {
+        const u = new URL(a.getAttribute('href') || a.href, currentOrigin);
+        if (u.origin !== currentOrigin) continue;
+        const m = u.pathname.match(/^\/app\/([A-Za-z0-9_-]{4,128})\/?$/);
+        if (m && m[1] === id) {
+          const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
+          const targetTitle = ((titleEl ? titleEl.textContent : a.textContent) || '').replace(/\s+/g, ' ').trim() || null;
+          a.click();
+          return { success: true, method: 'click', id, title: targetTitle };
+        }
+      } catch (_) {}
+    }
+
+    // DOM にリンクが無い場合のみ、id から厳密検証済みの同一オリジン /app/<id> URL を組み立てて遷移
+    try {
+      const targetUrl = new URL(`/app/${id}`, currentOrigin);
+      if (
+        (targetUrl.protocol === 'https:' || targetUrl.protocol === 'http:') &&
+        targetUrl.origin === currentOrigin &&
+        targetUrl.pathname === `/app/${id}`
+      ) {
+        window.location.assign(targetUrl.href);
+        return { success: true, method: 'navigate', id, title: null };
+      }
+    } catch (_) {}
+
+    return { success: false, reason: 'not_found' };
   }
 };
 
