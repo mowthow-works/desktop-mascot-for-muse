@@ -1403,6 +1403,7 @@ const museAdapter = {
     }
 
     const delivery = this.detectDeliveryStatus(messageEls, allMessages);
+    const isGenerating = !!findActiveStopButton();
 
     return {
       total_count: allMessages.length,
@@ -1413,7 +1414,8 @@ const museAdapter = {
       latest_assistant: latestAssistant,
       messages: includeMessages ? allMessages.slice(-parsedLimit) : [],
       delivery_status: delivery.delivery_status,
-      delivery_detail: delivery.delivery_detail
+      delivery_detail: delivery.delivery_detail,
+      is_generating: isGenerating
     };
   },
 
@@ -1537,11 +1539,17 @@ const museAdapter = {
     // 送信直前の診断メタ情報（会話本文・自由文言は一切含めない・Issue #134）
     const preVisibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
     const preHasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
+    const preSessionState = findActiveStopButton() ? 'generating' : 'ready';
     let preStateEnum = 'unknown';
     try {
-      const st = typeof this.getStatus === 'function' ? this.getStatus() : null;
-      if (st && typeof st.state === 'string') {
-        preStateEnum = st.state;
+      if (typeof this.getAvatarState === 'function') {
+        const st = await Promise.race([
+          Promise.resolve(this.getAvatarState()),
+          new Promise((resolve) => setTimeout(() => resolve(null), 250))
+        ]);
+        if (st && typeof st.state === 'string') {
+          preStateEnum = st.state;
+        }
       }
     } catch (_) {}
 
@@ -1637,13 +1645,14 @@ const museAdapter = {
           preVisibilityState,
           preHasFocus,
           preStateEnum,
+          preSessionState,
           sendBtnDisabledAtCheck
         };
       }
     }
 
     throw new Error(
-      `SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした (pre_vis=${preVisibilityState}, pre_focus=${preHasFocus}, pre_state=${preStateEnum}, btn_disabled=${sendBtnDisabledAtCheck}, send_method=${sendMethod}, waited_ms=${waitedMs})`
+      `SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした (pre_vis=${preVisibilityState}, pre_focus=${preHasFocus}, pre_state=${preStateEnum}, pre_session=${preSessionState}, btn_disabled=${sendBtnDisabledAtCheck}, send_method=${sendMethod}, waited_ms=${waitedMs})`
     );
   },
 
