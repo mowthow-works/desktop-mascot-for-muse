@@ -2772,6 +2772,7 @@ const NO_ACTIVATE_WAKE_RESTORE_MAX_POLLS: usize = 12;
 pub(crate) struct NoActivateWakeRestore {
     pub was_visible: bool,
     pub was_minimized: bool,
+    pub was_focused: bool,
 }
 
 pub(crate) fn compute_send_gap_secs(
@@ -2785,12 +2786,13 @@ pub(crate) fn should_wake_before_send(
     gap_secs: u64,
     is_visible: bool,
     is_minimized: bool,
-    is_focused: bool,
+    _is_focused: bool,
     is_user_busy_fullscreen: bool,
 ) -> bool {
+    // Windows では最小化・非表示のまま session.is_focused() が true を返すケースがある（2026-12-19 07:30 再現）。
+    // ユーザーが実際に表示して見ている状態 (is_visible && !is_minimized) だけを除外する。
     !is_user_busy_fullscreen
         && (!is_visible || is_minimized)
-        && !is_focused
         && gap_secs >= NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS
 }
 
@@ -2799,23 +2801,23 @@ pub(crate) fn should_wake_on_stall_warning(
     gap_secs: u64,
     is_visible: bool,
     is_minimized: bool,
-    is_focused: bool,
+    _is_focused: bool,
     is_user_busy_fullscreen: bool,
 ) -> bool {
     !already_attempted
         && !is_user_busy_fullscreen
         && (!is_visible || is_minimized)
-        && !is_focused
         && gap_secs >= NO_ACTIVATE_WAKE_STALL_GAP_SECS
 }
 
 pub(crate) fn should_restore_window_after_wake(
     was_visible: bool,
     was_minimized: bool,
+    was_focused_at_wake: bool,
     is_focused_now: bool,
     is_foreground_now: bool,
 ) -> Option<&'static str> {
-    if is_focused_now || is_foreground_now {
+    if is_foreground_now || (!was_focused_at_wake && is_focused_now) {
         return None;
     }
     if was_minimized {
@@ -2874,6 +2876,7 @@ pub(crate) fn try_show_session_noactivate(session: &WebviewWindow) -> Option<NoA
     };
     let was_visible = session.is_visible().unwrap_or(false);
     let was_minimized = session.is_minimized().unwrap_or(false);
+    let was_focused = session.is_focused().unwrap_or(false);
     let hwnd = session.hwnd().ok()?.0 as _;
     unsafe {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -2890,6 +2893,7 @@ pub(crate) fn try_show_session_noactivate(session: &WebviewWindow) -> Option<NoA
     Some(NoActivateWakeRestore {
         was_visible,
         was_minimized,
+        was_focused,
     })
 }
 
@@ -2935,7 +2939,7 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
             tokio::time::sleep(Duration::from_millis(NO_ACTIVATE_WAKE_RESTORE_POLL_MS)).await;
             let focused_now = session.is_focused().unwrap_or(false);
             let fg_now = is_session_foreground_win32(&session);
-            if focused_now || fg_now {
+            if fg_now || (!restore.was_focused && focused_now) {
                 append_recovery_log(
                     &app,
                     "noactivate_wake_kept_by_user",
@@ -2974,6 +2978,7 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
         match should_restore_window_after_wake(
             restore.was_visible,
             restore.was_minimized,
+            restore.was_focused,
             focused_now,
             fg_now,
         ) {
@@ -9834,29 +9839,34 @@ mod tests {
         assert_eq!(compute_send_gap_secs(None, Some(900)), 900);
         assert_eq!(compute_send_gap_secs(None, None), 0);
 
-        // 送信前ウェイク: 10分(600s)以上 かつ (非表示 or 最小化) かつ 非フォーカス かつ フルスクリーン外
+        // 送信前ウェイク: 10分(600s)以上 かつ (非表示 or 最小化) かつ フルスクリーン外
+        // （Windows では最小化中でも session.is_focused() が true を返すことがあるため、可視非最小化のみ除外）
         assert!(should_wake_before_send(600, false, true, false, false));
+        assert!(should_wake_before_send(644, false, true, true, false));
         assert!(should_wake_before_send(900, false, false, false, false));
         assert!(should_wake_before_send(900, true, true, false, false));
         assert!(!should_wake_before_send(599, false, true, false, false));
         assert!(!should_wake_before_send(900, true, false, false, false));
-        assert!(!should_wake_before_send(900, false, true, true, false));
+        assert!(!should_wake_before_send(900, true, false, true, false));
         assert!(!should_wake_before_send(900, false, true, false, true));
 
-        // 18秒警告時ウェイク: 未試行 かつ 5分(300s)以上 かつ (非表示 or 最小化) かつ 非フォーカス かつ フルスクリーン外
+        // 18秒警告時ウェイク: 未試行 かつ 5分(300s)以上 かつ (非表示 or 最小化) かつ フルスクリーン外
         assert!(should_wake_on_stall_warning(false, 300, false, true, false, false));
+        assert!(should_wake_on_stall_warning(false, 450, false, true, true, false));
         assert!(should_wake_on_stall_warning(false, 450, false, false, false, false));
         assert!(!should_wake_on_stall_warning(true, 900, false, true, false, false));
         assert!(!should_wake_on_stall_warning(false, 299, false, true, false, false));
-        assert!(!should_wake_on_stall_warning(false, 450, false, true, true, false));
+        assert!(!should_wake_on_stall_warning(false, 450, true, false, false, false));
         assert!(!should_wake_on_stall_warning(false, 450, false, true, false, true));
 
-        // 復元判定: ユーザーがフォーカス/前面化していたら絶対に戻さない
-        assert_eq!(should_restore_window_after_wake(false, true, false, false), Some("minimize"));
-        assert_eq!(should_restore_window_after_wake(false, false, false, false), Some("hide"));
-        assert_eq!(should_restore_window_after_wake(true, false, false, false), None);
-        assert_eq!(should_restore_window_after_wake(false, true, true, false), None);
-        assert_eq!(should_restore_window_after_wake(false, true, false, true), None);
+        // 復元判定: ユーザーが新たにフォーカス/前面化していたら絶対に戻さない
+        // （ただしウェイク前から focused=true が誤検知されていた最小化状態は foreground でない限り戻す）
+        assert_eq!(should_restore_window_after_wake(false, true, false, false, false), Some("minimize"));
+        assert_eq!(should_restore_window_after_wake(false, true, true, true, false), Some("minimize"));
+        assert_eq!(should_restore_window_after_wake(false, false, false, false, false), Some("hide"));
+        assert_eq!(should_restore_window_after_wake(true, false, false, false, false), None);
+        assert_eq!(should_restore_window_after_wake(false, true, false, true, false), None);
+        assert_eq!(should_restore_window_after_wake(false, true, true, true, true), None);
     }
 
     #[test]
