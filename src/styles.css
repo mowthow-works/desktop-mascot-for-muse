@@ -1089,6 +1089,73 @@ body.mode-mascot .avatar-name.refreshing {
   display: none !important;
 }
 
+/* マスコット待機状態: 現在のスレッド名常時表示バッジ (Issue #136 Phase 1) */
+.avatar-thread-badge {
+  display: none;
+}
+
+body.mode-mascot .avatar-thread-badge {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: block;
+  max-width: 132px;
+  padding: 1.5px 7px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: rgba(226, 232, 240, 0.92);
+  background: rgba(15, 23, 42, 0.84);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  cursor: default;
+  z-index: 9;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease, background-color 0.2s ease;
+}
+
+body.mode-mascot .avatar-thread-badge.hidden {
+  display: none !important;
+}
+
+body.mode-mascot.scale-small .avatar-thread-badge {
+  max-width: 106px;
+  font-size: 9px;
+}
+
+/* ステータス表示中は情報優先度のためスレッド名バッジを一時非表示にする */
+body.mode-mascot .avatar-status-pill:not(.hidden) ~ .avatar-thread-badge {
+  display: none !important;
+}
+
+body.mode-mascot .avatar-thread-badge.is-highlighted {
+  color: #f8fafc;
+  background: rgba(14, 116, 144, 0.94);
+  border-color: rgba(56, 189, 248, 0.95);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.72), 0 2px 8px rgba(0, 0, 0, 0.6);
+  animation: thread-badge-highlight 1.2s ease-out;
+}
+
+@keyframes thread-badge-highlight {
+  0% {
+    transform: translateX(-50%) scale(1.06);
+    filter: brightness(1.3);
+  }
+  40% {
+    transform: translateX(-50%) scale(1.02);
+    filter: brightness(1.15);
+  }
+  100% {
+    transform: translateX(-50%) scale(1);
+    filter: brightness(1);
+  }
+}
+
 @keyframes pulse-status {
   0%, 100% {
     border-color: rgba(56, 189, 248, 0.45);

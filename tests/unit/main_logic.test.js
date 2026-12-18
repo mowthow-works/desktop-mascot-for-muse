@@ -4752,4 +4752,63 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       delete window.MascotEmotionTags;
     }
   });
+
+  it('Issue #136 Phase 1: 待機状態でスレッド名が常時表示され、名前変更時のみ約1.2秒ハイライトし、null/前面時は非表示になること', async () => {
+    const { eventListeners, state } = bootMascotForChatTitle({ initialChatTitle: null });
+
+    await vi.advanceTimersByTimeAsync(150);
+    const badge = document.getElementById('avatar-thread-badge');
+    const bubbleChat = document.getElementById('mascot-bubble-chat-name');
+    const inputChat = document.getElementById('mascot-input-chat-name');
+    expect(badge).toBeTruthy();
+
+    // 1. chat_title が null のときは非表示
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+
+    // 2. 初回同期（null -> スレッドA）では表示されるが光らない
+    state.chatTitle = 'スレッドA';
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.classList.contains('hidden')).toBe(false);
+    expect(badge.textContent).toBe('スレッドA');
+    expect(badge.title).toBe('スレッドA');
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+    // 既存の入力バー側チャット名表示も回帰しないこと
+    expect(inputChat.textContent).toBe('スレッドA');
+
+    // 3. 前の名前があり、別の名前に変わったときだけ約1.2秒ハイライトする
+    const longTitle = 'とても長いスレッドタイトルで省略表示とtitle属性全文確認をするテストケース';
+    state.chatTitle = longTitle;
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.textContent).toBe(longTitle);
+    expect(badge.title).toBe(longTitle);
+    expect(badge.classList.contains('is-highlighted')).toBe(true);
+
+    // 1200ms 経過後にハイライトが外れること
+    await vi.advanceTimersByTimeAsync(1250);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+
+    // 4. chat_title が null になったら非表示になり、null からの復帰では光らない
+    state.chatTitle = null;
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.textContent).toBe('');
+    expect(badge.hasAttribute('title')).toBe(false);
+
+    state.chatTitle = '復帰後スレッド';
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.classList.contains('hidden')).toBe(false);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+
+    // 5. セッション画面が前面のときは重複表示せず、ハイライトもクリアされること
+    eventListeners['session-visibility-changed']({ payload: true });
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+    expect(inputChat.textContent).toBe('');
+    expect(bubbleChat.classList.contains('hidden')).toBe(true);
+  });
 });

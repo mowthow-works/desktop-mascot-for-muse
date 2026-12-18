@@ -2250,4 +2250,63 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     });
     expect(transitionDur).toBe('0s');
   });
+
+  test('Issue #136 Phase 1: 待機状態スレッド名バッジが通常サイズ・小サイズで省略表示＆アバター位置ブレゼロで表示されること', async ({ page }) => {
+    const longTitle = 'Issue #136 長いスレッド名でも1行省略されてレイアウトが崩れないことの確認用タイトル';
+    await page.addInitScript((initialTitle) => {
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: '待機中',
+        chat_title: initialTitle,
+      };
+    }, longTitle);
+
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    const badge = page.locator('#avatar-thread-badge');
+    const avatarContainer = page.locator('#avatar-container');
+    const beforeBox = await avatarContainer.boundingBox();
+    expect(beforeBox).not.toBeNull();
+
+    await page.evaluate(async () => {
+      await syncAvatarStateWithMuse();
+    });
+
+    await expect(badge).toBeVisible();
+    await expect(badge).toHaveAttribute('title', longTitle);
+
+    const metrics = await badge.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        whiteSpace: cs.whiteSpace,
+        overflow: cs.overflow,
+        textOverflow: cs.textOverflow,
+        clientWidth: el.clientWidth,
+        scrollWidth: el.scrollWidth,
+      };
+    });
+    expect(metrics.whiteSpace).toBe('nowrap');
+    expect(metrics.overflow).toBe('hidden');
+    expect(metrics.textOverflow).toBe('ellipsis');
+    expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth);
+
+    const afterBox = await avatarContainer.boundingBox();
+    expect(afterBox.x).toBe(beforeBox.x);
+    expect(afterBox.y).toBe(beforeBox.y);
+
+    await page.screenshot({
+      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue136_standard.png',
+    });
+
+    // 小サイズ（scale: small）でも崩れず表示されること
+    await page.evaluate(() => {
+      document.body.classList.remove('scale-standard', 'scale-large');
+      document.body.classList.add('scale-small');
+    });
+    await expect(badge).toBeVisible();
+    await page.screenshot({
+      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue136_small.png',
+    });
+  });
 });
