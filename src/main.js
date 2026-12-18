@@ -3729,13 +3729,17 @@ function renderThreadPopoverItems(threads) {
         const prevBaselineText = lastSeenAssistantText;
         const res = await invoke('switch_session_thread', { id: item.id });
         if (res && res.success) {
-          // 切替先スレッドの過去最新メッセージを新着返信と誤認して読み上げないようベースラインをリセット (Issue #136)
+          // 切替先スレッドの過去最新メッセージを新着返信と誤認して読み上げ・未読化しないようベースライン＆タイマーをリセット (Issue #136, #139)
+          if (assistantCommitTimer) {
+            clearTimeout(assistantCommitTimer);
+            assistantCommitTimer = null;
+          }
           lastSeenAssistantText = null;
           lastCommittedAssistantText = null;
           pendingAssistantText = null;
           consecutiveEmptyChatPollCount = 0;
           threadSwitchIgnorePrevText = prevBaselineText || null;
-          threadSwitchIgnoreUntil = Date.now() + 5000;
+          threadSwitchIgnoreUntil = Date.now() + 8000;
           closeThreadPopover();
           if (res.title) {
             updateCurrentChatTitle(res.title);
@@ -6272,21 +6276,25 @@ async function loadChatMessages() {
             // スレッド切替直後に旧スレッドの最新文が一瞬残っている場合はスキップし、新スレッド側をベースライン化 (Issue #136)
             if (
               threadSwitchIgnorePrevText &&
-              Date.now() < threadSwitchIgnoreUntil &&
+              inThreadSwitchWindow &&
               latestAssistant === threadSwitchIgnorePrevText
             ) {
               // 切替完了待ち
             } else {
-              threadSwitchIgnorePrevText = null;
-              threadSwitchIgnoreUntil = 0;
-              // 初回起動時 / スレッド切替直後: 過去の最新メッセージを記録するのみ（過去ログをタイピング・読み上げしない）
+              // 初回起動時 / スレッド切替直後: 過去の最新メッセージを記録するのみ（過去ログをタイピング・読み上げ・未読化しない）
               lastSeenAssistantText = latestAssistant;
               lastCommittedAssistantText = latestAssistant;
             }
           } else if (latestAssistant !== lastSeenAssistantText) {
-            const textActuallyChanged = latestAssistant !== pendingAssistantText;
-            // 新着、またはストリーミング途中のメッセージを受信！
-            stopManualDeliveryMonitor();
+            if (inThreadSwitchWindow && !isSessionGenerating) {
+              // スレッド切替直後の遅延レンダリング（コードブロック・装飾等の後から描画）による微変化も静かに吸収 (Issue #139)
+              lastSeenAssistantText = latestAssistant;
+              lastCommittedAssistantText = latestAssistant;
+              pendingAssistantText = null;
+            } else {
+              const textActuallyChanged = latestAssistant !== pendingAssistantText;
+              // 新着、またはストリーミング途中のメッセージを受信！
+              stopManualDeliveryMonitor();
             if (textActuallyChanged) {
               cancelPendingTtsDebounce();
               lastAssistantTextChangedAt = Date.now();
@@ -6311,6 +6319,7 @@ async function loadChatMessages() {
               assistantCommitTimer = setTimeout(() => {
                 commitPendingAssistantMessage({ committedByTimer: true });
               }, 2000);
+            }
             }
           } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
             // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)
