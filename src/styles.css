@@ -1089,27 +1089,52 @@ body.mode-mascot .avatar-name.refreshing {
   display: none !important;
 }
 
-/* マスコット待機状態: 現在のスレッド名常時表示バッジ (Issue #136 Phase 1) */
+/* マスコット待機状態: ネームプレート一体型 2 行カードの下段スレッド名行 (Issue #136, #139 案B) */
 .avatar-thread-badge {
   display: none;
 }
 
+body.mode-mascot #avatar-column {
+  min-width: 132px;
+}
+
+body.mode-mascot.scale-small #avatar-column {
+  min-width: 108px;
+}
+
+body.mode-mascot #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
+  width: 132px;
+  max-width: 136px;
+  justify-content: center;
+  border-radius: 11px 11px 0 0;
+  border-bottom-color: rgba(148, 163, 184, 0.24);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+body.mode-mascot.scale-small #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
+  width: 108px;
+  max-width: 112px;
+}
+
 body.mode-mascot .avatar-thread-badge {
   position: absolute;
-  top: calc(100% + 3px);
+  top: 100%;
   left: 50%;
   transform: translateX(-50%);
   display: block;
-  max-width: 132px;
-  padding: 1.5px 7px;
+  width: 132px;
+  max-width: 136px;
+  padding: 2px 17px 3px 8px;
   font-size: 9.5px;
   font-weight: 600;
   line-height: 1.3;
-  color: rgba(226, 232, 240, 0.92);
-  background: rgba(15, 23, 42, 0.84);
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  border-radius: 10px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  text-align: center;
+  color: rgba(203, 213, 225, 0.96);
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-top: none;
+  border-radius: 0 0 11px 11px;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.6);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1119,9 +1144,26 @@ body.mode-mascot .avatar-thread-badge {
   transition: border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease, background-color 0.2s ease;
 }
 
+body.mode-mascot .avatar-thread-badge::after {
+  content: '⌄';
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-56%);
+  font-size: 10px;
+  line-height: 1;
+  color: rgba(148, 163, 184, 0.9);
+  pointer-events: none;
+}
+
 body.mode-mascot .avatar-thread-badge:hover {
+  background: rgba(30, 41, 59, 0.96);
   border-color: rgba(56, 189, 248, 0.75);
   color: #ffffff;
+}
+
+body.mode-mascot .avatar-thread-badge:hover::after {
+  color: #38bdf8;
 }
 
 body.mode-mascot .avatar-thread-badge.hidden {
@@ -1129,7 +1171,9 @@ body.mode-mascot .avatar-thread-badge.hidden {
 }
 
 body.mode-mascot.scale-small .avatar-thread-badge {
-  max-width: 106px;
+  width: 108px;
+  max-width: 112px;
+  padding: 1.5px 15px 2.5px 6px;
   font-size: 9px;
 }
 

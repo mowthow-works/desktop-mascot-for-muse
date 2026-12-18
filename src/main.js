@@ -3644,14 +3644,17 @@ function syncMascotChatNameDisplays() {
   if (avatarThreadBadgeEl) {
     const wasHidden = avatarThreadBadgeEl.classList.contains('hidden');
     const showThreadBadge = !isSessionForeground && Boolean(currentChatTitle);
+    const avatarColumnEl = document.getElementById('avatar-column');
     if (showThreadBadge) {
       avatarThreadBadgeEl.textContent = currentChatTitle;
       avatarThreadBadgeEl.title = currentChatTitle;
       avatarThreadBadgeEl.classList.remove('hidden');
+      if (avatarColumnEl) avatarColumnEl.classList.add('has-thread-badge');
     } else {
       avatarThreadBadgeEl.textContent = '';
       avatarThreadBadgeEl.removeAttribute('title');
       avatarThreadBadgeEl.classList.add('hidden');
+      if (avatarColumnEl) avatarColumnEl.classList.remove('has-thread-badge');
       clearAvatarThreadBadgeHighlight();
       closeThreadPopover();
     }
