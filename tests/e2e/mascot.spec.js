@@ -2296,7 +2296,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     expect(afterBox.y).toBe(beforeBox.y);
 
     await page.screenshot({
-      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue136_standard.png',
+      path: 'test-results/issue136_standard.png',
     });
 
     // 小サイズ（scale: small）でも崩れず表示されること
@@ -2306,7 +2306,37 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     });
     await expect(badge).toBeVisible();
     await page.screenshot({
-      path: 'C:/Users/kusak/.gemini/antigravity/brain/2d919f06-a775-446f-a4d0-3f5c09d27480/scratch/issue136_small.png',
+      path: 'test-results/issue136_small.png',
+    });
+
+    // Issue #139 回帰: 長いアバター名＋長いモデル名（メガネ秘書 + Hydrogen）でも折り返し・省略されず上下同幅で収まること
+    await page.evaluate(() => {
+      document.body.classList.remove('scale-small', 'scale-large');
+      document.body.classList.add('scale-standard');
+      const nameEl = document.getElementById('avatar-name-text');
+      const limitEl = document.getElementById('avatar-limit-badge');
+      if (nameEl) nameEl.textContent = 'メガネ秘書サブ担当です';
+      if (limitEl) limitEl.textContent = 'Hydrogen';
+    });
+    const hydrogenMetrics = await page.evaluate(() => {
+      const nameWrap = document.getElementById('avatar-name');
+      const nameText = document.getElementById('avatar-name-text');
+      const threadBadge = document.getElementById('avatar-thread-badge');
+      const nwRect = nameWrap.getBoundingClientRect();
+      const ntRect = nameText.getBoundingClientRect();
+      const tbRect = threadBadge.getBoundingClientRect();
+      return {
+        nameWrapWidth: Math.round(nwRect.width),
+        threadBadgeWidth: Math.round(tbRect.width),
+        nameTextHeight: Math.round(ntRect.height),
+        nameTextOverflowing: nameText.scrollWidth > nameText.clientWidth + 1,
+      };
+    });
+    expect(hydrogenMetrics.nameTextOverflowing).toBe(false);
+    expect(hydrogenMetrics.nameTextHeight).toBeLessThanOrEqual(22);
+    expect(Math.abs(hydrogenMetrics.nameWrapWidth - hydrogenMetrics.threadBadgeWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({
+      path: 'test-results/issue139_hydrogen.png',
     });
   });
 });

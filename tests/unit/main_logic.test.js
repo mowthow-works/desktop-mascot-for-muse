@@ -4888,12 +4888,42 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(badge.textContent).toBe('切替先スレッド');
     expect(badge.classList.contains('is-highlighted')).toBe(true);
 
-    // 切替先スレッドの過去最新メッセージが返っても、吹き出し表示されないこと
+    // 切替先スレッドの遷移中に空配列×2・質問DOM先行描画を挟んだ後に過去最新メッセージが返っても、吹き出し表示されないこと
     const mascotBubble = document.getElementById('mascot-bubble');
     mascotBubble.classList.add('hidden');
-    state.messages = [{ role: 'assistant', text: '切替先スレッドの過去メッセージ' }];
+    state.messages = [];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    state.messages = [{ role: 'user', text: '過去の質問' }];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    state.messages = [
+      { role: 'user', text: '過去の質問' },
+      { role: 'assistant', text: '切替先スレッドの過去メッセージ' },
+    ];
     document.getElementById('btn-refresh-all').click();
     await vi.advanceTimersByTimeAsync(50);
     expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+    // 切替後8秒以内にコードブロック等の遅延描画で過去メッセージ本文が変化しても、
+    // ReferenceError を起こさずベースラインへ静かに吸収され、8秒経過後も吹き出し・未読バッジが誤点灯しないこと (Issue #139)
+    const unreadBadge = document.getElementById('unread-badge');
+    state.messages = [
+      { role: 'user', text: '過去の質問' },
+      { role: 'assistant', text: '切替先スレッドの過去メッセージ\nコードブロック遅延描画分' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
+
+    // 8秒の保護ウィンドウ経過後に再ポーリングしても、吸収済みベースラインのため吹き出しも未読バッジも出ないこと
+    await vi.advanceTimersByTimeAsync(9000);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
   });
 });
