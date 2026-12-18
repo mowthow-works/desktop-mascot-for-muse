@@ -2770,6 +2770,8 @@ const NO_ACTIVATE_WAKE_RESTORE_DEADLINE_SECS: u64 = 90;
 
 /// 新規送信やユーザー操作で古い復元タスクを無効化する世代トークン (Issue #134)
 static NOACTIVATE_WAKE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_NOACTIVATE_WAKE_RESTORE: std::sync::Mutex<Option<NoActivateWakeRestore>> =
+    std::sync::Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoActivateWakeRestore {
@@ -2778,6 +2780,40 @@ pub(crate) struct NoActivateWakeRestore {
     pub was_focused: bool,
     pub show_ret: i32,
     pub generation: u64,
+}
+
+/// 連続送信や割り込み送信時に、元の復元状態（was_visible / was_minimized / was_focused）を失わずに世代を引き継ぐ
+pub(crate) fn inherit_wake_restore_state(
+    existing: Option<NoActivateWakeRestore>,
+    new_generation: u64,
+    fresh_show_ret: Option<i32>,
+) -> Option<NoActivateWakeRestore> {
+    let base = existing?;
+    Some(NoActivateWakeRestore {
+        was_visible: base.was_visible,
+        was_minimized: base.was_minimized,
+        was_focused: base.was_focused,
+        show_ret: fresh_show_ret.unwrap_or(base.show_ret),
+        generation: new_generation,
+    })
+}
+
+fn take_or_clear_active_restore_if_gen(generation: u64) {
+    if let Ok(mut guard) = ACTIVE_NOACTIVATE_WAKE_RESTORE.lock() {
+        if guard.map(|r| r.generation) == Some(generation) {
+            *guard = None;
+        }
+    }
+}
+
+fn set_active_restore(restore: NoActivateWakeRestore) {
+    if let Ok(mut guard) = ACTIVE_NOACTIVATE_WAKE_RESTORE.lock() {
+        *guard = Some(restore);
+    }
+}
+
+fn peek_active_restore() -> Option<NoActivateWakeRestore> {
+    ACTIVE_NOACTIVATE_WAKE_RESTORE.lock().ok().and_then(|g| *g)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2812,7 +2848,6 @@ pub(crate) fn evaluate_restore_poll_decision(
     my_generation: u64,
     current_generation: u64,
     user_interacted: bool,
-    observed_activity: bool,
     is_generating: bool,
     reply_tail_present: bool,
     deadline_reached: bool,
@@ -2931,13 +2966,18 @@ pub(crate) fn try_show_session_noactivate(session: &WebviewWindow) -> Option<NoA
     // まずは SW_SHOWNOACTIVATE 単体で元の Z オーダーを保ったまま描画エンジンを起こす (Issue #134)。
     let show_ret = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     let generation = bump_noactivate_wake_generation();
-    Some(NoActivateWakeRestore {
-        was_visible,
-        was_minimized,
-        was_focused,
-        show_ret,
-        generation,
-    })
+    let existing = peek_active_restore();
+    let restore = inherit_wake_restore_state(existing, generation, Some(show_ret)).unwrap_or(
+        NoActivateWakeRestore {
+            was_visible,
+            was_minimized,
+            was_focused,
+            show_ret,
+            generation,
+        },
+    );
+    set_active_restore(restore);
+    Some(restore)
 }
 
 #[cfg(not(windows))]
@@ -2980,7 +3020,7 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
         let deadline = Instant::now() + Duration::from_secs(NO_ACTIVATE_WAKE_RESTORE_DEADLINE_SECS);
         let mut observed_activity = false;
         let mut baseline_last_assistant: Option<i64> = None;
-        let mut restore_reason = "deadline";
+        let restore_reason: &'static str;
 
         loop {
             let now = Instant::now();
@@ -3047,7 +3087,6 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
                 restore.generation,
                 cur_gen_after,
                 user_interacted_after,
-                observed_activity,
                 is_gen,
                 reply_tail_present,
                 deadline_reached,
@@ -3065,6 +3104,7 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
                     return;
                 }
                 RestorePollDecision::KeepForUser => {
+                    take_or_clear_active_restore_if_gen(restore.generation);
                     append_recovery_log(
                         &app,
                         "noactivate_wake_kept_by_user",
@@ -3084,6 +3124,7 @@ pub(crate) fn spawn_noactivate_wake_restore_task(
 
         let focused_now = session.is_focused().unwrap_or(false);
         let fg_now = is_session_foreground_win32(&session);
+        take_or_clear_active_restore_if_gen(restore.generation);
         match should_restore_window_after_wake(
             restore.was_visible,
             restore.was_minimized,
@@ -3137,8 +3178,14 @@ pub(crate) async fn send_message_via_bridge_with_diag(
         elapsed_secs_since_atomic(&LAST_SESSION_UNFOCUSED_EPOCH_SECS, now_secs)
     };
     let gap_secs = compute_send_gap_secs(send_gap_opt, unfocused_gap_opt, is_focused);
-    // 新規送信が始まった時点で、直前の古い復元タスクは必ず無効化する (Issue #134)
-    bump_noactivate_wake_generation();
+    // 新規送信が始まった時点で世代を進め、前の復元タスクから所有権を引き継ぐ。
+    // gap 不足等で今回新規ウェイクしない場合でも、元の最小化・非表示状態を失わないようにする (Issue #134)。
+    let send_gen = bump_noactivate_wake_generation();
+    let mut wake_restore: Option<NoActivateWakeRestore> =
+        inherit_wake_restore_state(peek_active_restore(), send_gen, None);
+    if let Some(inherited) = wake_restore {
+        set_active_restore(inherited);
+    }
     let secs_since_last_send = send_gap_opt
         .map(|s| s.to_string())
         .unwrap_or_else(|| "none".to_string());
@@ -3172,20 +3219,30 @@ pub(crate) async fn send_message_via_bridge_with_diag(
                 err_msg
             ),
         );
+        if let Some(restore) = wake_restore {
+            spawn_noactivate_wake_restore_task(
+                app.clone(),
+                session.clone(),
+                restore,
+                "inherited_abort",
+            );
+        }
         return (Err(err_msg.to_string()), false, gap_secs);
     }
 
     // 候補2a (Issue #134): 非表示/最小化＋非フォーカス＋前回送信から10分以上なら
     // OS フォーカスを奪わずに SW_SHOWNOACTIVATE で一時可視化し、描画エンジンを起こしてから送信する。
     let fullscreen_busy = is_user_in_fullscreen_or_presentation();
-    let mut wake_restore: Option<NoActivateWakeRestore> = None;
     let mut pre_send_wake_attempted = false;
     if should_wake_before_send(gap_secs, is_visible, is_minimized, is_focused, fullscreen_busy) {
-        wake_restore = try_show_session_noactivate(session);
+        let attempted_restore = try_show_session_noactivate(session);
         // 実際にウェイク適用できた場合のみ試行済みフラグを立て、失敗時は 18 秒警告時の再試行を許可する
-        pre_send_wake_attempted = wake_restore.is_some();
-        let show_ret = wake_restore.map(|r| r.show_ret).unwrap_or(-1);
-        let wake_gen = wake_restore.map(|r| r.generation).unwrap_or(0);
+        pre_send_wake_attempted = attempted_restore.is_some();
+        if let Some(r) = attempted_restore {
+            wake_restore = Some(r);
+        }
+        let show_ret = attempted_restore.map(|r| r.show_ret).unwrap_or(-1);
+        let wake_gen = attempted_restore.map(|r| r.generation).unwrap_or(0);
         append_recovery_log(
             app,
             "noactivate_wake_start",
@@ -3273,7 +3330,12 @@ pub(crate) async fn send_message_via_bridge_with_diag(
     }
 
     if let Some(restore) = wake_restore {
-        spawn_noactivate_wake_restore_task(app.clone(), session.clone(), restore, "pre_send");
+        let phase = if pre_send_wake_attempted {
+            "pre_send"
+        } else {
+            "inherited_send"
+        };
+        spawn_noactivate_wake_restore_task(app.clone(), session.clone(), restore, phase);
     }
 
     (res, pre_send_wake_attempted, gap_secs)
@@ -9960,25 +10022,55 @@ mod tests {
 
         // 復元ポーリング判定: 世代競合・ユーザー操作・生成中継続・完了復元・deadline復元
         assert_eq!(
-            evaluate_restore_poll_decision(1, 2, false, false, false, false, false),
+            evaluate_restore_poll_decision(1, 2, false, false, false, false),
             RestorePollDecision::Superseded
         );
         assert_eq!(
-            evaluate_restore_poll_decision(2, 2, true, true, true, false, false),
+            evaluate_restore_poll_decision(2, 2, true, true, false, false),
             RestorePollDecision::KeepForUser
         );
         assert_eq!(
-            evaluate_restore_poll_decision(2, 2, false, true, true, false, false),
+            evaluate_restore_poll_decision(2, 2, false, true, false, false),
             RestorePollDecision::KeepWaiting
         );
         assert_eq!(
-            evaluate_restore_poll_decision(2, 2, false, true, false, true, false),
+            evaluate_restore_poll_decision(2, 2, false, false, true, false),
             RestorePollDecision::Restore("reply_completed")
         );
         assert_eq!(
-            evaluate_restore_poll_decision(2, 2, false, true, true, false, true),
+            evaluate_restore_poll_decision(2, 2, false, true, false, true),
             RestorePollDecision::Restore("deadline")
         );
+
+        // 復元所有権引き継ぎ: 既存ウェイク中に gap 不足の新規送信が来ても元の was_minimized / was_visible を維持する
+        let prev = NoActivateWakeRestore {
+            was_visible: false,
+            was_minimized: true,
+            was_focused: false,
+            show_ret: 1,
+            generation: 10,
+        };
+        assert_eq!(
+            inherit_wake_restore_state(Some(prev), 11, None),
+            Some(NoActivateWakeRestore {
+                was_visible: false,
+                was_minimized: true,
+                was_focused: false,
+                show_ret: 1,
+                generation: 11,
+            })
+        );
+        assert_eq!(
+            inherit_wake_restore_state(Some(prev), 12, Some(2)),
+            Some(NoActivateWakeRestore {
+                was_visible: false,
+                was_minimized: true,
+                was_focused: false,
+                show_ret: 2,
+                generation: 12,
+            })
+        );
+        assert_eq!(inherit_wake_restore_state(None, 12, None), None);
 
         // 送信前ウェイク: 10分(600s)以上 かつ (非表示 or 最小化) かつ フルスクリーン外
         // （Windows では最小化中でも session.is_focused() が true を返すことがあるため、可視非最小化のみ除外）
