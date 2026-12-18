@@ -1131,6 +1131,7 @@ const geminiAdapter = {
     const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
     const url = (typeof window !== 'undefined' && window.location && window.location.href) || '';
     const delivery = this.detectDeliveryStatus(allMessages);
+    const isGenerating = !!findActiveStopButton() || isThinkingActive() || isToolExecutionActive();
 
     return {
       total_count: allMessages.length,
@@ -1143,7 +1144,8 @@ const geminiAdapter = {
       pathname,
       url,
       delivery_status: delivery.delivery_status,
-      delivery_detail: delivery.delivery_detail
+      delivery_detail: delivery.delivery_detail,
+      is_generating: isGenerating
     };
   },
 
@@ -1213,9 +1215,14 @@ const geminiAdapter = {
     const preSessionState = detectSessionState();
     let preStateEnum = 'unknown';
     try {
-      const st = typeof this.getStatus === 'function' ? this.getStatus() : null;
-      if (st && typeof st.state === 'string') {
-        preStateEnum = st.state;
+      if (typeof this.getAvatarState === 'function') {
+        const st = await Promise.race([
+          Promise.resolve(this.getAvatarState()),
+          new Promise((resolve) => setTimeout(() => resolve(null), 250))
+        ]);
+        if (st && typeof st.state === 'string') {
+          preStateEnum = st.state;
+        }
       }
     } catch (_) {}
 

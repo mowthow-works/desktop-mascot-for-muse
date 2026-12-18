@@ -2761,14 +2761,254 @@ pub(crate) async fn prepare_session_before_bridge_send(
     }
 }
 
-/// 入力バー送信・MCP 送信・ライブつぶやきウェイクの 3 経路で共有する単一ブリッジ送信ヘルパー (Issue #93, #113)。
-/// 送信前リカバリと送信直列化ロックを必ず経由させ、経路ごとの抜け漏れ・インターリーブ防止と共通メタログ記録を行う。
-pub(crate) async fn send_message_via_bridge(
+/// フォーカスを奪わない一時可視化ウェイク (SW_SHOWNOACTIVATE) の閾値と状態管理 (Issue #134)
+pub(crate) const NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS: u64 = 600;
+pub(crate) const NO_ACTIVATE_WAKE_STALL_GAP_SECS: u64 = 300;
+const NO_ACTIVATE_WAKE_SETTLE_DELAY_MS: u64 = 350;
+const NO_ACTIVATE_WAKE_RESTORE_POLL_MS: u64 = 500;
+const NO_ACTIVATE_WAKE_RESTORE_MAX_POLLS: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoActivateWakeRestore {
+    pub was_visible: bool,
+    pub was_minimized: bool,
+}
+
+pub(crate) fn compute_send_gap_secs(
+    secs_since_last_send: Option<u64>,
+    secs_since_unfocused: Option<u64>,
+) -> u64 {
+    secs_since_last_send.or(secs_since_unfocused).unwrap_or(0)
+}
+
+pub(crate) fn should_wake_before_send(
+    gap_secs: u64,
+    is_visible: bool,
+    is_minimized: bool,
+    is_focused: bool,
+    is_user_busy_fullscreen: bool,
+) -> bool {
+    !is_user_busy_fullscreen
+        && (!is_visible || is_minimized)
+        && !is_focused
+        && gap_secs >= NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS
+}
+
+pub(crate) fn should_wake_on_stall_warning(
+    already_attempted: bool,
+    gap_secs: u64,
+    is_visible: bool,
+    is_minimized: bool,
+    is_focused: bool,
+    is_user_busy_fullscreen: bool,
+) -> bool {
+    !already_attempted
+        && !is_user_busy_fullscreen
+        && (!is_visible || is_minimized)
+        && !is_focused
+        && gap_secs >= NO_ACTIVATE_WAKE_STALL_GAP_SECS
+}
+
+pub(crate) fn should_restore_window_after_wake(
+    was_visible: bool,
+    was_minimized: bool,
+    is_focused_now: bool,
+    is_foreground_now: bool,
+) -> Option<&'static str> {
+    if is_focused_now || is_foreground_now {
+        return None;
+    }
+    if was_minimized {
+        Some("minimize")
+    } else if !was_visible {
+        Some("hide")
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_user_in_fullscreen_or_presentation() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+    let mut state = 0i32;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    if hr != 0 {
+        return false;
+    }
+    matches!(
+        state,
+        x if x == QUNS_BUSY || x == QUNS_RUNNING_D3D_FULL_SCREEN || x == QUNS_PRESENTATION_MODE
+    )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_user_in_fullscreen_or_presentation() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn is_session_foreground_win32(session: &WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    match session.hwnd() {
+        Ok(hwnd) => {
+            let fg = unsafe { GetForegroundWindow() };
+            !fg.is_null() && fg == hwnd.0 as _
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_session_foreground_win32(_session: &WebviewWindow) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn try_show_session_noactivate(session: &WebviewWindow) -> Option<NoActivateWakeRestore> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    };
+    let was_visible = session.is_visible().unwrap_or(false);
+    let was_minimized = session.is_minimized().unwrap_or(false);
+    let hwnd = session.hwnd().ok()?.0 as _;
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    Some(NoActivateWakeRestore {
+        was_visible,
+        was_minimized,
+    })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn try_show_session_noactivate(_session: &WebviewWindow) -> Option<NoActivateWakeRestore> {
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_session_restore_action(session: &WebviewWindow, action: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWMINNOACTIVE};
+    let Ok(hwnd_raw) = session.hwnd() else {
+        return false;
+    };
+    let hwnd = hwnd_raw.0 as _;
+    match action {
+        "minimize" => unsafe {
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            true
+        },
+        "hide" => unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            true
+        },
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_session_restore_action(_session: &WebviewWindow, _action: &str) -> bool {
+    false
+}
+
+pub(crate) fn spawn_noactivate_wake_restore_task(
+    app: AppHandle,
+    session: WebviewWindow,
+    restore: NoActivateWakeRestore,
+    phase: &'static str,
+) {
+    tokio::spawn(async move {
+        let mut trigger_reason = "timeout";
+        for _ in 0..NO_ACTIVATE_WAKE_RESTORE_MAX_POLLS {
+            tokio::time::sleep(Duration::from_millis(NO_ACTIVATE_WAKE_RESTORE_POLL_MS)).await;
+            let focused_now = session.is_focused().unwrap_or(false);
+            let fg_now = is_session_foreground_win32(&session);
+            if focused_now || fg_now {
+                append_recovery_log(
+                    &app,
+                    "noactivate_wake_kept_by_user",
+                    &format!("phase={}, focused={}, fg={}", phase, focused_now, fg_now),
+                );
+                return;
+            }
+            if let Ok(meta_val) = run_bridge_action(
+                &session,
+                "get_messages_meta",
+                &serde_json::json!({ "limit": 2, "includeMessages": false }),
+                2500,
+            )
+            .await
+            {
+                let is_gen = meta_val
+                    .get("is_generating")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let last_u = meta_val
+                    .get("last_user_index")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
+                let last_a = meta_val
+                    .get("last_assistant_index")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
+                if is_gen || (last_u >= 0 && last_a > last_u) {
+                    trigger_reason = if is_gen { "generating" } else { "reply_started" };
+                    break;
+                }
+            }
+        }
+        let focused_now = session.is_focused().unwrap_or(false);
+        let fg_now = is_session_foreground_win32(&session);
+        match should_restore_window_after_wake(
+            restore.was_visible,
+            restore.was_minimized,
+            focused_now,
+            fg_now,
+        ) {
+            Some(action) => {
+                let applied = apply_session_restore_action(&session, action);
+                append_recovery_log(
+                    &app,
+                    "noactivate_wake_restored",
+                    &format!(
+                        "phase={}, action={}, applied={}, reason={}",
+                        phase, action, applied, trigger_reason
+                    ),
+                );
+            }
+            None => {
+                append_recovery_log(
+                    &app,
+                    "noactivate_wake_kept_by_user",
+                    &format!(
+                        "phase={}, focused={}, fg={}, reason={}",
+                        phase, focused_now, fg_now, trigger_reason
+                    ),
+                );
+            }
+        }
+    });
+}
+
+/// 診断・ウェイク連携用の詳細戻り値付きブリッジ送信ヘルパー (Issue #93, #113, #134)。
+pub(crate) async fn send_message_via_bridge_with_diag(
     app: &AppHandle,
     session: &WebviewWindow,
     text: &str,
     trigger: &str,
-) -> Result<serde_json::Value, String> {
+) -> (Result<serde_json::Value, String>, bool, u64) {
     let _send_guard = bridge_send_lock().lock().await;
     let provider_key = provider::current_provider().key;
     let chars = text.chars().count();
@@ -2776,16 +3016,19 @@ pub(crate) async fn send_message_via_bridge(
     let is_minimized = session.is_minimized().unwrap_or(false);
     let is_focused = session.is_focused().unwrap_or(false);
     let now_secs = now_epoch_secs();
-    let secs_since_last_send = elapsed_secs_since_atomic(&LAST_BRIDGE_SEND_EPOCH_SECS, now_secs)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "none".to_string());
-    let secs_since_unfocused = if is_focused {
-        "0".to_string()
+    let send_gap_opt = elapsed_secs_since_atomic(&LAST_BRIDGE_SEND_EPOCH_SECS, now_secs);
+    let unfocused_gap_opt = if is_focused {
+        Some(0)
     } else {
         elapsed_secs_since_atomic(&LAST_SESSION_UNFOCUSED_EPOCH_SECS, now_secs)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "none".to_string())
     };
+    let gap_secs = compute_send_gap_secs(send_gap_opt, unfocused_gap_opt);
+    let secs_since_last_send = send_gap_opt
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let secs_since_unfocused = unfocused_gap_opt
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_string());
     let started = Instant::now();
 
     append_recovery_log(
@@ -2813,8 +3056,36 @@ pub(crate) async fn send_message_via_bridge(
                 err_msg
             ),
         );
-        return Err(err_msg.to_string());
+        return (Err(err_msg.to_string()), false, gap_secs);
     }
+
+    // 候補2a (Issue #134): 非表示/最小化＋非フォーカス＋前回送信から10分以上なら
+    // OS フォーカスを奪わずに SW_SHOWNOACTIVATE で一時可視化し、描画エンジンを起こしてから送信する。
+    let fullscreen_busy = is_user_in_fullscreen_or_presentation();
+    let mut wake_restore: Option<NoActivateWakeRestore> = None;
+    let mut pre_send_wake_attempted = false;
+    if should_wake_before_send(gap_secs, is_visible, is_minimized, is_focused, fullscreen_busy) {
+        pre_send_wake_attempted = true;
+        wake_restore = try_show_session_noactivate(session);
+        append_recovery_log(
+            app,
+            "noactivate_wake_start",
+            &format!(
+                "phase=pre_send, provider={}, trigger={}, gap_secs={}, was_visible={}, was_minimized={}, focused={}, applied={}",
+                provider_key,
+                trigger,
+                gap_secs,
+                is_visible,
+                is_minimized,
+                is_focused,
+                wake_restore.is_some()
+            ),
+        );
+        if wake_restore.is_some() {
+            tokio::time::sleep(Duration::from_millis(NO_ACTIVATE_WAKE_SETTLE_DELAY_MS)).await;
+        }
+    }
+
     let bridge_started = Instant::now();
     let res = run_bridge_action(
         session,
@@ -2880,7 +3151,24 @@ pub(crate) async fn send_message_via_bridge(
         }
     }
 
-    res
+    if let Some(restore) = wake_restore {
+        spawn_noactivate_wake_restore_task(app.clone(), session.clone(), restore, "pre_send");
+    }
+
+    (res, pre_send_wake_attempted, gap_secs)
+}
+
+/// 入力バー送信・MCP 送信・ライブつぶやきウェイクの 3 経路で共有する単一ブリッジ送信ヘルパー (Issue #93, #113)。
+/// 送信前リカバリと送信直列化ロックを必ず経由させ、経路ごとの抜け漏れ・インターリーブ防止と共通メタログ記録を行う。
+pub(crate) async fn send_message_via_bridge(
+    app: &AppHandle,
+    session: &WebviewWindow,
+    text: &str,
+    trigger: &str,
+) -> Result<serde_json::Value, String> {
+    send_message_via_bridge_with_diag(app, session, text, trigger)
+        .await
+        .0
 }
 
 #[tauri::command]
@@ -9537,6 +9825,38 @@ mod tests {
         assert_eq!(PreSendPrepareOutcome::Ready.as_log_label(), "ready");
         assert_eq!(PreSendPrepareOutcome::Reloaded.as_log_label(), "reloaded");
         assert_eq!(PreSendPrepareOutcome::RecoveryTimedOut.as_log_label(), "recovery_timed_out");
+    }
+
+    #[test]
+    fn test_issue134_noactivate_wake_decision_and_restore() {
+        // gap 算出: last_send 優先、未記録時は unfocused 経過秒にフォールバック
+        assert_eq!(compute_send_gap_secs(Some(120), Some(900)), 120);
+        assert_eq!(compute_send_gap_secs(None, Some(900)), 900);
+        assert_eq!(compute_send_gap_secs(None, None), 0);
+
+        // 送信前ウェイク: 10分(600s)以上 かつ (非表示 or 最小化) かつ 非フォーカス かつ フルスクリーン外
+        assert!(should_wake_before_send(600, false, true, false, false));
+        assert!(should_wake_before_send(900, false, false, false, false));
+        assert!(should_wake_before_send(900, true, true, false, false));
+        assert!(!should_wake_before_send(599, false, true, false, false));
+        assert!(!should_wake_before_send(900, true, false, false, false));
+        assert!(!should_wake_before_send(900, false, true, true, false));
+        assert!(!should_wake_before_send(900, false, true, false, true));
+
+        // 18秒警告時ウェイク: 未試行 かつ 5分(300s)以上 かつ (非表示 or 最小化) かつ 非フォーカス かつ フルスクリーン外
+        assert!(should_wake_on_stall_warning(false, 300, false, true, false, false));
+        assert!(should_wake_on_stall_warning(false, 450, false, false, false, false));
+        assert!(!should_wake_on_stall_warning(true, 900, false, true, false, false));
+        assert!(!should_wake_on_stall_warning(false, 299, false, true, false, false));
+        assert!(!should_wake_on_stall_warning(false, 450, false, true, true, false));
+        assert!(!should_wake_on_stall_warning(false, 450, false, true, false, true));
+
+        // 復元判定: ユーザーがフォーカス/前面化していたら絶対に戻さない
+        assert_eq!(should_restore_window_after_wake(false, true, false, false), Some("minimize"));
+        assert_eq!(should_restore_window_after_wake(false, false, false, false), Some("hide"));
+        assert_eq!(should_restore_window_after_wake(true, false, false, false), None);
+        assert_eq!(should_restore_window_after_wake(false, true, true, false), None);
+        assert_eq!(should_restore_window_after_wake(false, true, false, true), None);
     }
 
     #[test]
