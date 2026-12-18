@@ -208,6 +208,7 @@ let threadBadgeHighlightTimer = null;
 const THREAD_BADGE_HIGHLIGHT_MS = 1200;
 let isThreadPopoverOpen = false;
 let isSwitchingThread = false;
+let threadPopoverLoadSeq = 0;
 let threadBadgePointerDownPos = null;
 let pendingUpdateBubbleVersion = null;
 let isCheckingAppUpdate = false;
@@ -3676,7 +3677,11 @@ function closeThreadPopover() {
   if (!mascotThreadPopoverEl) return;
   const wasOpen = isThreadPopoverOpen || !mascotThreadPopoverEl.classList.contains('hidden');
   isThreadPopoverOpen = false;
+  threadPopoverLoadSeq += 1;
   mascotThreadPopoverEl.classList.add('hidden');
+  if (avatarThreadBadgeEl) {
+    avatarThreadBadgeEl.setAttribute('aria-expanded', 'false');
+  }
   if (wasOpen) {
     scheduleSyncMascotHitRects();
   }
@@ -3761,16 +3766,21 @@ async function openThreadPopover() {
     return;
   }
   isThreadPopoverOpen = true;
+  const loadSeq = ++threadPopoverLoadSeq;
   mascotThreadPopoverListEl.textContent = '';
   setThreadPopoverStatus('スレッド一覧を読み込み中…', false);
   mascotThreadPopoverEl.classList.remove('hidden');
+  if (avatarThreadBadgeEl) {
+    avatarThreadBadgeEl.setAttribute('aria-expanded', 'true');
+  }
   scheduleSyncMascotHitRects();
 
   try {
     const res = await invoke('list_session_threads');
-    if (!isThreadPopoverOpen) return;
+    if (!isThreadPopoverOpen || loadSeq !== threadPopoverLoadSeq) return;
     const status = res && typeof res.status === 'string' ? res.status : 'error';
     const threads = res && Array.isArray(res.threads) ? res.threads : [];
+    const sidebarEmpty = Boolean(res && res.sidebarEmpty);
     if (status === 'logged_out') {
       setThreadPopoverStatus('未ログイン状態です。セッション画面からログインしてください。', true);
       return;
@@ -3783,11 +3793,15 @@ async function openThreadPopover() {
       setThreadPopoverStatus('スレッド一覧を取得できませんでした（サイドバーを開くと表示される場合があります）。', false);
       return;
     }
-    setThreadPopoverStatus('', false);
+    if (sidebarEmpty) {
+      setThreadPopoverStatus('他のスレッドはサイドバーを開くと表示される場合があります。', false);
+    } else {
+      setThreadPopoverStatus('', false);
+    }
     renderThreadPopoverItems(threads);
     scheduleSyncMascotHitRects();
   } catch (_) {
-    if (!isThreadPopoverOpen) return;
+    if (!isThreadPopoverOpen || loadSeq !== threadPopoverLoadSeq) return;
     setThreadPopoverStatus('スレッド一覧の取得に失敗しました。', true);
   }
 }
@@ -3805,6 +3819,13 @@ if (avatarThreadBadgeEl) {
       if (dx > 5 || dy > 5) return;
     }
     openThreadPopover();
+  });
+  avatarThreadBadgeEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      openThreadPopover();
+    }
   });
 }
 

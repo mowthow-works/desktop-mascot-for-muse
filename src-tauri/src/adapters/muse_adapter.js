@@ -1969,6 +1969,7 @@ const museAdapter = {
 
     return {
       status: result.length > 0 ? 'ok' : 'empty',
+      sidebarEmpty: collected.length === 0,
       threads: result,
       currentTitle
     };
