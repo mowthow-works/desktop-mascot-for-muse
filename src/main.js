@@ -6236,11 +6236,11 @@ async function syncAvatarStateWithMuse() {
 // 2. チャットスレッド (R2)
 // ==========================================
 async function loadChatMessages() {
-  if (isNavigatingForWake) return;
+  if (isNavigatingForWake || isSwitchingThread) return;
   chatSyncIndicator.classList.add('syncing');
   try {
     const messages = await invoke('get_chat_messages', { limit: currentLimit });
-    if (isNavigatingForWake) return;
+    if (isNavigatingForWake || isSwitchingThread) return;
     if (!isWakingForLiveQuotes) {
       renderMessages(messages);
     }
@@ -6286,8 +6286,16 @@ async function loadChatMessages() {
               lastCommittedAssistantText = latestAssistant;
             }
           } else if (latestAssistant !== lastSeenAssistantText) {
-            if (inThreadSwitchWindow && !isSessionGenerating) {
+            const isGeneratingNow =
+              latestMuseSyncedState === 'working' ||
+              latestMuseSyncedState === 'making_something' ||
+              latestMuseSyncedState === 'waking';
+            if (inThreadSwitchWindow && !isGeneratingNow) {
               // スレッド切替直後の遅延レンダリング（コードブロック・装飾等の後から描画）による微変化も静かに吸収 (Issue #139)
+              if (assistantCommitTimer) {
+                clearTimeout(assistantCommitTimer);
+                assistantCommitTimer = null;
+              }
               lastSeenAssistantText = latestAssistant;
               lastCommittedAssistantText = latestAssistant;
               pendingAssistantText = null;

@@ -4906,5 +4906,24 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     document.getElementById('btn-refresh-all').click();
     await vi.advanceTimersByTimeAsync(50);
     expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+    // 切替後8秒以内にコードブロック等の遅延描画で過去メッセージ本文が変化しても、
+    // ReferenceError を起こさずベースラインへ静かに吸収され、8秒経過後も吹き出し・未読バッジが誤点灯しないこと (Issue #139)
+    const unreadBadge = document.getElementById('unread-badge');
+    state.messages = [
+      { role: 'user', text: '過去の質問' },
+      { role: 'assistant', text: '切替先スレッドの過去メッセージ\nコードブロック遅延描画分' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
+
+    // 8秒の保護ウィンドウ経過後に再ポーリングしても、吸収済みベースラインのため吹き出しも未読バッジも出ないこと
+    await vi.advanceTimersByTimeAsync(9000);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
   });
 });
