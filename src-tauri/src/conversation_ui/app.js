@@ -1,20 +1,29 @@
 (function (globalScope) {
   'use strict';
 
+  // Phase 2a: 終了理由 8 分類（＋Phase 1 旧コード後方互換）
   const REASON_LABELS = {
-    stop_no_prefix: 'Prefixなしのため終了',
+    human_stop: '手動停止',
+    no_prefix: 'Prefixなしで自然終了',
+    max_rounds: '往復上限で完了',
+    send_uncertain: '送信結果不明で停止',
+    rate_limited: 'MCP送信レート上限で停止',
+    timeout: 'タイムアウトで停止',
+    login_required: 'ログイン・確認画面が必要で停止',
+    host_error: '会話ホストエラーで停止',
+    // Phase 1 後方互換
+    stop_no_prefix: 'Prefixなしで自然終了',
     stop_ambiguous_prefix: '曖昧なPrefixのため停止',
     stop_self_addressed: '自己宛てPrefixのため停止',
     stop_empty_body: '本文が空のため停止',
     max_rounds_reached: '往復上限で完了',
     user_stopped: '手動停止',
     user_stopped_during_send: '送信中に手動停止（送信済みの可能性あり）',
-    send_uncertain: '送信結果不明で停止',
     reply_error: '返信取得エラーで停止',
-    reply_timeout: '返信待ちタイムアウトで停止',
-    challenge_blocked: '確認画面検知で停止',
-    storage_write_failed: '会話ログ保存失敗で停止',
-    host_shutdown: 'ホスト終了で停止',
+    reply_timeout: 'タイムアウトで停止',
+    challenge_blocked: 'ログイン・確認画面が必要で停止',
+    storage_write_failed: '会話ホストエラー（保存失敗）で停止',
+    host_shutdown: '会話ホスト終了で停止',
   };
 
   function getCsrfToken(doc) {
@@ -45,6 +54,10 @@
   function isErrorReason(reason) {
     return (
       reason === 'send_uncertain' ||
+      reason === 'rate_limited' ||
+      reason === 'timeout' ||
+      reason === 'login_required' ||
+      reason === 'host_error' ||
       reason === 'user_stopped_during_send' ||
       reason === 'reply_error' ||
       reason === 'reply_timeout' ||
@@ -66,15 +79,19 @@
     container.classList.toggle('multi-4', list.length >= 3);
 
     const activeSpeaker = runtimeState && runtimeState.running ? runtimeState.active_speaker : null;
+    const speakingSpeaker = runtimeState && runtimeState.running ? runtimeState.speaking_speaker : null;
     const phase = runtimeState && runtimeState.running ? runtimeState.phase : 'idle';
+    const cooldownSecs = runtimeState && runtimeState.running ? runtimeState.cooldown_remaining_secs : null;
     const isStopped = runtimeState && !runtimeState.running && runtimeState.last_stop_reason;
 
     for (const pid of list) {
       const slot = doc.createElement('div');
+      const isSpeaking = speakingSpeaker === pid;
       const isActive = activeSpeaker === pid;
       slot.className = `mascot-slot role-${pid}`;
-      if (isActive) slot.classList.add('is-active');
-      if (isStopped && !isActive) slot.classList.add('is-stopped');
+      if (isSpeaking) slot.classList.add('is-speaking');
+      else if (isActive) slot.classList.add('is-active');
+      if (isStopped && !isActive && !isSpeaking) slot.classList.add('is-stopped');
       slot.setAttribute('data-participant-id', pid);
 
       const av = doc.createElement('div');
@@ -88,10 +105,18 @@
 
       const pill = doc.createElement('div');
       pill.className = 'm-pill';
-      if (isActive) {
-        if (phase === 'sending') pill.textContent = '送信中…';
-        else if (phase === 'waiting_reply') pill.textContent = '思考・返信待ち…';
-        else pill.textContent = '発話中';
+      if (isSpeaking) {
+        pill.textContent = '🔊 読み上げ中';
+      } else if (isActive) {
+        if (phase === 'cooldown') {
+          pill.textContent = cooldownSecs ? `次の送信まで待機中 (${cooldownSecs}秒)` : '次の送信まで待機中';
+        } else if (phase === 'sending') {
+          pill.textContent = '送信中…';
+        } else if (phase === 'waiting_reply') {
+          pill.textContent = '思考・返信待ち…';
+        } else {
+          pill.textContent = '発話中';
+        }
       } else if (runtimeState && runtimeState.running) {
         pill.textContent = '待機中';
       } else if (isStopped) {
@@ -141,11 +166,16 @@
 
     els.resList.textContent = '';
     const isRunningThis = Boolean(runtimeState && runtimeState.running && runtimeState.thread_id === meta.thread_id);
+    const speakingResNo = isRunningThis ? runtimeState.speaking_res_no : null;
 
     posts.forEach((post, idx) => {
       const card = doc.createElement('article');
       card.className = 'res';
-      if (isRunningThis && idx === posts.length - 1) {
+      const resNo = post.res_no || idx + 1;
+      const isSpeakingThis = speakingResNo != null && Number(speakingResNo) === Number(resNo);
+      if (isSpeakingThis) {
+        card.classList.add('is-speaking');
+      } else if (isRunningThis && idx === posts.length - 1) {
         card.classList.add('is-active');
       }
 
@@ -154,7 +184,7 @@
 
       const noEl = doc.createElement('span');
       noEl.className = 'res-no';
-      noEl.textContent = String(post.res_no || idx + 1);
+      noEl.textContent = String(resNo);
 
       const nameEl = doc.createElement('span');
       nameEl.className = `res-name ${post.speaker || ''}`;
@@ -177,6 +207,12 @@
       head.appendChild(noEl);
       head.appendChild(nameEl);
       head.appendChild(targetEl);
+      if (isSpeakingThis) {
+        const spBadge = doc.createElement('span');
+        spBadge.className = 'res-speaking-badge';
+        spBadge.textContent = '🔊 読み上げ中';
+        head.appendChild(spBadge);
+      }
       head.appendChild(timeEl);
       head.appendChild(rawBtn);
 
@@ -195,6 +231,21 @@
 
       card.appendChild(head);
       card.appendChild(bodyEl);
+      if (post.speech_status && post.speech_status !== 'completed') {
+        const noteEl = doc.createElement('div');
+        const isWarn =
+          post.speech_status.startsWith('timeout') || post.speech_status === 'error';
+        noteEl.className = `res-speech-note${isWarn ? ' is-warn' : ''}`;
+        const label =
+          post.speech_status === 'skipped'
+            ? '🔇 読み上げ省略'
+            : post.speech_status === 'cancelled'
+              ? '⏹ 読み上げ中断'
+              : '⚠️ 音声省略（会話継続）';
+        const reasonTxt = post.speech_reason ? `: ${post.speech_reason}` : '';
+        noteEl.textContent = `${label}${reasonTxt}`;
+        card.appendChild(noteEl);
+      }
       card.appendChild(rawBox);
       els.resList.appendChild(card);
     });
@@ -203,12 +254,29 @@
       const stopped = threadData.stopped;
       if (stopped && stopped.reason) {
         els.stopBanner.classList.remove('hidden');
-        els.stopBanner.classList.toggle('is-error', isErrorReason(stopped.reason));
+        const showError = isErrorReason(stopped.reason) || Boolean(stopped.possible_sent);
+        els.stopBanner.classList.toggle('is-error', showError);
+        const possibleNote = stopped.possible_sent ? ' [相手へ送信済みの可能性あり・非再送]' : '';
         const detail = stopped.detail ? `（${stopped.detail}）` : '';
-        els.stopBannerText.textContent = `⏹ 停止済み：${formatReasonLabel(stopped.reason)}${detail}`;
-        els.stopBannerCode.textContent = stopped.reason;
+        els.stopBannerText.textContent = `⏹ 停止済み：${formatReasonLabel(stopped.reason)}${possibleNote}${detail}`;
+        els.stopBannerCode.textContent = stopped.sub_reason
+          ? `${stopped.reason} / ${stopped.sub_reason}`
+          : stopped.reason;
       } else {
         els.stopBanner.classList.add('hidden');
+      }
+    }
+
+    if (els.restoreWarningBanner && els.restoreWarningText) {
+      const warnings = Array.isArray(threadData.restore_warnings) ? threadData.restore_warnings : [];
+      if (warnings.length > 0) {
+        els.restoreWarningBanner.classList.remove('hidden');
+        els.restoreWarningText.textContent = warnings
+          .map((w) => `⚠️ 単体マスコット復元警告 [${w.provider}]: ${w.detail}`)
+          .join('\n');
+      } else {
+        els.restoreWarningBanner.classList.add('hidden');
+        els.restoreWarningText.textContent = '';
       }
     }
 
@@ -293,6 +361,8 @@
       topicInput: doc.getElementById('topic-input'),
       firstSpeakerSelect: doc.getElementById('first-speaker-select'),
       maxRoundsInput: doc.getElementById('max-rounds-input'),
+      speechGlobalToggle: doc.getElementById('speech-global-toggle'),
+      speechParticipantToggles: doc.getElementById('speech-participant-toggles'),
       btnStart: doc.getElementById('btn-start'),
       formError: doc.getElementById('form-error'),
       btnRefreshThreads: doc.getElementById('btn-refresh-threads'),
@@ -300,6 +370,7 @@
       statePill: doc.getElementById('state-pill'),
       roundPill: doc.getElementById('round-pill'),
       streamPill: doc.getElementById('stream-pill'),
+      btnExitMode: doc.getElementById('btn-exit-mode'),
       btnStop: doc.getElementById('btn-stop'),
       boardScroll: doc.getElementById('board-scroll'),
       threadTitle: doc.getElementById('thread-title'),
@@ -308,6 +379,8 @@
       stopBanner: doc.getElementById('stop-banner'),
       stopBannerText: doc.getElementById('stop-banner-text'),
       stopBannerCode: doc.getElementById('stop-banner-code'),
+      restoreWarningBanner: doc.getElementById('restore-warning-banner'),
+      restoreWarningText: doc.getElementById('restore-warning-text'),
       stageGrid: doc.getElementById('stage-grid'),
       footerThreadId: doc.getElementById('footer-thread-id'),
     };
@@ -318,6 +391,43 @@
     let latestThreads = [];
     let pollTimer = null;
     let eventSource = null;
+    let speechDefaultsInitialized = false;
+    const speechParticipantState = { muse: true, gemini: true };
+
+    function renderSpeechParticipantToggles(names) {
+      if (!els.speechParticipantToggles) return;
+      const globalOn = els.speechGlobalToggle ? Boolean(els.speechGlobalToggle.checked) : true;
+      els.speechParticipantToggles.textContent = '';
+      els.speechParticipantToggles.classList.toggle('is-disabled', !globalOn);
+      for (const pid of ['muse', 'gemini']) {
+        const label = doc.createElement('label');
+        label.className = 'speech-participant-item';
+        const cb = doc.createElement('input');
+        cb.type = 'checkbox';
+        cb.setAttribute('data-speech-participant', pid);
+        cb.checked = Boolean(speechParticipantState[pid]);
+        cb.disabled = !globalOn;
+        cb.addEventListener('change', () => {
+          speechParticipantState[pid] = cb.checked;
+        });
+        const span = doc.createElement('span');
+        span.textContent = names[pid] || pid;
+        label.appendChild(cb);
+        label.appendChild(span);
+        els.speechParticipantToggles.appendChild(label);
+      }
+    }
+
+    if (els.speechGlobalToggle) {
+      els.speechGlobalToggle.addEventListener('change', () => {
+        const muse = latestStatus && latestStatus.providers ? latestStatus.providers.muse : null;
+        const gemini = latestStatus && latestStatus.providers ? latestStatus.providers.gemini : null;
+        renderSpeechParticipantToggles({
+          muse: (muse && muse.avatar_name) || 'ラッキー',
+          gemini: (gemini && gemini.avatar_name) || 'Gemini',
+        });
+      });
+    }
 
     function showFormError(msg) {
       if (!els.formError) return;
@@ -361,6 +471,20 @@
         els.firstSpeakerSelect.options[1].textContent = `Gemini（${names.gemini}）`;
       }
 
+      if (!speechDefaultsInitialized && muse && gemini) {
+        speechDefaultsInitialized = true;
+        const mDef = typeof muse.default_tts_enabled === 'boolean' ? muse.default_tts_enabled : true;
+        const gDef = typeof gemini.default_tts_enabled === 'boolean' ? gemini.default_tts_enabled : true;
+        speechParticipantState.muse = mDef;
+        speechParticipantState.gemini = gDef;
+        if (els.speechGlobalToggle) {
+          els.speechGlobalToggle.checked = mDef || gDef;
+        }
+        renderSpeechParticipantToggles(names);
+      } else if (els.speechParticipantToggles && els.speechParticipantToggles.children.length === 0) {
+        renderSpeechParticipantToggles(names);
+      }
+
       const running = Boolean(status && status.running);
       const bothReady = Boolean(muse && muse.ready && gemini && gemini.ready);
       if (els.btnStart) {
@@ -369,14 +493,27 @@
       if (els.btnStop) {
         els.btnStop.disabled = !running;
       }
+      if (els.btnExitMode) {
+        const boardActive = Boolean(status && status.board_mode_active);
+        els.btnExitMode.disabled = !boardActive && !running;
+      }
 
       if (els.statePill) {
         els.statePill.className = 'state-pill';
         if (running) {
-          els.statePill.classList.add('running');
-          const sp = status.active_speaker ? names[status.active_speaker] || status.active_speaker : '';
-          const ph = status.phase === 'sending' ? '送信中' : status.phase === 'waiting_reply' ? '返信待ち' : '進行中';
-          els.statePill.textContent = sp ? `${ph}: ${sp}` : '進行中';
+          if (status.phase === 'cooldown') {
+            els.statePill.classList.add('cooldown');
+            const sp = status.active_speaker ? names[status.active_speaker] || status.active_speaker : '';
+            const rem = status.cooldown_remaining_secs ? `（あと ${status.cooldown_remaining_secs} 秒）` : '';
+            els.statePill.textContent = sp
+              ? `次の送信まで待機中${rem} → ${sp}`
+              : `次の送信まで待機中${rem}`;
+          } else {
+            els.statePill.classList.add('running');
+            const sp = status.active_speaker ? names[status.active_speaker] || status.active_speaker : '';
+            const ph = status.phase === 'sending' ? '送信中' : status.phase === 'waiting_reply' ? '返信待ち' : '進行中';
+            els.statePill.textContent = sp ? `${ph}: ${sp}` : '進行中';
+          }
         } else if (status && status.last_stop_reason) {
           els.statePill.classList.add(isErrorReason(status.last_stop_reason) ? 'error' : 'stopped');
           els.statePill.textContent = `停止済み（${formatReasonLabel(status.last_stop_reason)}）`;
@@ -461,6 +598,13 @@
               topic,
               first_speaker: firstSpeaker,
               max_rounds: maxRounds,
+              speech_config: {
+                enabled: els.speechGlobalToggle ? Boolean(els.speechGlobalToggle.checked) : true,
+                participants: {
+                  muse: Boolean(speechParticipantState.muse),
+                  gemini: Boolean(speechParticipantState.gemini),
+                },
+              },
             }),
           });
           const body = await resp.json().catch(() => ({}));
@@ -475,6 +619,23 @@
         } catch (err) {
           showFormError(`開始エラー: ${err && err.message ? err.message : err}`);
         }
+      });
+    }
+
+    if (els.btnExitMode) {
+      els.btnExitMode.addEventListener('click', async () => {
+        els.btnExitMode.disabled = true;
+        try {
+          await fetchImpl('/api/mode/exit', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Conversation-Token': csrfToken,
+            },
+            body: JSON.stringify({}),
+          });
+          await refreshAll();
+        } catch (_) {}
       });
     }
 
