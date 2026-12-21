@@ -8,6 +8,12 @@ fn main() {
         return;
     }
 
+    // 共有会話ホストモード（`--conversation-host`）も同様にヘッドレス起動する（Issue #110）。
+    if std::env::args().any(|a| a == "--conversation-host") {
+        desktop_mascot_for_muse_lib::conversation_host::run_conversation_host_from_cli();
+        return;
+    }
+
     // プロバイダ単位の単一インスタンス排他（Local\DesktopMascot_Instance_<provider>）と
     // 既存ウィンドウ前面化は desktop_mascot_for_muse_lib::run() 内の ipc_sync で制御する。
     desktop_mascot_for_muse_lib::run()

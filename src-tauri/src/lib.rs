@@ -13,6 +13,7 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_autostart::ManagerExt;
 use base64::prelude::*;
 
+pub mod conversation_host;
 mod ipc_sync;
 mod mcp_server;
 mod provider;
@@ -3774,6 +3775,21 @@ fn launch_other_provider(app: AppHandle) -> Result<(), String> {
     ipc_sync::spawn_other_provider_process(spec.other_provider_key)
 }
 
+#[tauri::command]
+async fn open_conversation_board(app: AppHandle) -> Result<String, String> {
+    match conversation_host::ensure_conversation_host_running().await {
+        Ok(url) => {
+            append_recovery_log(&app, "open_conversation_board", &format!("url={}", url));
+            let _ = app.opener().open_url(&url, None::<&str>);
+            Ok(url)
+        }
+        Err(err) => {
+            append_recovery_log(&app, "open_conversation_board_error", &err);
+            Err(err)
+        }
+    }
+}
+
 async fn restore_mascot_window(app: &AppHandle, focus: bool) {
     if let Some(main_win) = app.get_webview_window("main") {
         let mut cfg = load_config_internal(app);
@@ -7503,6 +7519,13 @@ pub fn run() {
             let launch_other_label = format!("{} マスコットを起動", spec.other_provider_label);
             let item_launch_other =
                 MenuItem::with_id(handle, "launch_other_provider", &launch_other_label, true, None::<&str>)?;
+            let item_conversation_board = MenuItem::with_id(
+                handle,
+                "open_conversation_board",
+                "会話モード（掲示板を開く）",
+                true,
+                None::<&str>,
+            )?;
             let open_browser_label = format!("ブラウザで {} を開く", spec.display_name);
             let open_browser = MenuItem::with_id(handle, "open_browser", &open_browser_label, true, None::<&str>)?;
             let quit = MenuItem::with_id(handle, "quit", "終了", true, None::<&str>)?;
@@ -7517,6 +7540,7 @@ pub fn run() {
                     &reload_session_item,
                     &item_resume_challenge,
                     &item_launch_other,
+                    &item_conversation_board,
                     &item_settings,
                     &item_open_mascot_devtools,
                     &item_open_session_devtools,
@@ -7565,6 +7589,12 @@ pub fn run() {
                     }
                     "launch_other_provider" => {
                         let _ = launch_other_provider(app.clone());
+                    }
+                    "open_conversation_board" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_conversation_board(app_clone).await;
+                        });
                     }
                     "open_settings" => {
                         let app_clone = app.clone();
@@ -7888,6 +7918,7 @@ pub fn run() {
             set_avatar_name,
             set_default_session_url,
             launch_other_provider,
+            open_conversation_board,
             open_or_show_session,
             hide_session,
             reload_session,
