@@ -1186,4 +1186,34 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(hiddenSwitch.reason).toBe('not_found');
     expect(sb2Clicked).toBe(false);
   });
+
+  it('Issue #134 案1: getMessagesMeta が停止ボタン基準の is_generating を返し、sendMessage が preStateEnum / preSessionState を返すこと', async () => {
+    document.body.innerHTML = `
+      <main>
+        <textarea placeholder="メッセージを入力"></textarea>
+        <button aria-label="送信">送信</button>
+      </main>
+    `;
+    const metaIdle = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaIdle.is_generating).toBe(false);
+
+    const stopBtn = document.createElement('button');
+    stopBtn.setAttribute('aria-label', '停止');
+    stopBtn.textContent = '停止';
+    document.querySelector('main').appendChild(stopBtn);
+    const metaGen = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaGen.is_generating).toBe(true);
+
+    // 送信テスト: getAvatarState 経由で preStateEnum が unknown にならず idle として返ること
+    stopBtn.remove();
+    const ta = document.querySelector('textarea');
+    const sendBtn = document.querySelector('button[aria-label="送信"]');
+    sendBtn.addEventListener('click', () => {
+      ta.value = '';
+    });
+    const res = await window.__MASCOT_BRIDGE__.sendMessage('診断ログテスト', { minWaitMs: 0, pollStepMs: 10 });
+    expect(res.success).toBe(true);
+    expect(res.preSessionState).toBe('ready');
+    expect(res.preStateEnum).toBe('idle');
+  });
 });
