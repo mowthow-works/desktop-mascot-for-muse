@@ -513,6 +513,16 @@ pub struct HttpRejection {
     pub extra_headers: Vec<(&'static str, String)>,
 }
 
+pub fn is_allowed_internal_conversation_path(path_only: &str) -> bool {
+    matches!(
+        path_only,
+        "/internal/conversation/enter"
+            | "/internal/conversation/exit"
+            | "/internal/conversation/speak"
+            | "/internal/conversation/cancel_speech"
+    )
+}
+
 pub fn validate_http_request(
     method: &str,
     target: &str,
@@ -563,9 +573,10 @@ pub fn validate_http_request(
         });
     }
 
-    // 4. パス検証 (/mcp のみ許可)
+    // 4. パス検証 (/mcp および認証済み内部会話制御パスのみ許可)
     let path_only = target.split('?').next().unwrap_or(target);
-    if path_only != "/mcp" {
+    let is_internal_conv = is_allowed_internal_conversation_path(path_only);
+    if path_only != "/mcp" && !is_internal_conv {
         return Err(HttpRejection {
             status_code: 404,
             reason: "Not Found",
@@ -574,8 +585,17 @@ pub fn validate_http_request(
         });
     }
 
-    // 5. メソッド検証 (POST / DELETE のみ許可、GET 等は 405)
-    if method != "POST" && method != "DELETE" {
+    // 5. メソッド検証 (/mcp は POST / DELETE、内部会話制御パスは POST のみ許可)
+    if is_internal_conv {
+        if method != "POST" {
+            return Err(HttpRejection {
+                status_code: 405,
+                reason: "Method Not Allowed",
+                message: "Method Not Allowed: Use POST".to_string(),
+                extra_headers: vec![("Allow", "POST".to_string())],
+            });
+        }
+    } else if method != "POST" && method != "DELETE" {
         return Err(HttpRejection {
             status_code: 405,
             reason: "Method Not Allowed",
@@ -827,6 +847,105 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
             Some("application/json; charset=utf-8"),
             &rej.extra_headers,
             err_json.as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    let path_only = target.split('?').next().unwrap_or(&target);
+    if is_allowed_internal_conversation_path(path_only) {
+        let payload_val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let resp_val = match path_only {
+            "/internal/conversation/enter" => {
+                match crate::enter_conversation_mode_internal(&app).await {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            "/internal/conversation/exit" => {
+                let reason = payload_val
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("conversation_ended");
+                match crate::exit_conversation_mode_internal(&app, reason).await {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            "/internal/conversation/speak" => {
+                let speech_id = payload_val
+                    .get("speech_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let text = payload_val
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let override_enabled = payload_val
+                    .get("override_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let synth_start_secs = payload_val
+                    .get("synth_start_timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15);
+                let first_audio_secs = payload_val
+                    .get("first_audio_timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30);
+                let playback_stall_secs = payload_val
+                    .get("playback_stall_timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(12);
+                let overall_max_secs = payload_val
+                    .get("overall_max_secs")
+                    .or_else(|| payload_val.get("timeout_secs"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120);
+                if speech_id.is_empty() || text.trim().is_empty() {
+                    json!({ "ok": true, "status": "skipped", "detail": "empty_text" })
+                } else {
+                    match crate::speak_in_conversation_mode_internal(
+                        &app,
+                        speech_id,
+                        text,
+                        override_enabled,
+                        synth_start_secs,
+                        first_audio_secs,
+                        playback_stall_secs,
+                        overall_max_secs,
+                    )
+                    .await
+                    {
+                        Ok((status, detail)) => {
+                            json!({ "ok": true, "status": status, "detail": detail })
+                        }
+                        Err(e) => json!({ "ok": false, "status": "error", "error": e }),
+                    }
+                }
+            }
+            "/internal/conversation/cancel_speech" => {
+                crate::cancel_conversation_speech_internal(&app).await;
+                json!({ "ok": true })
+            }
+            _ => json!({ "ok": false, "error": "unknown internal path" }),
+        };
+        let status_code = if resp_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            200
+        } else {
+            500
+        };
+        let reason_str = if status_code == 200 { "OK" } else { "Internal Server Error" };
+        let resp_bytes = resp_val.to_string().into_bytes();
+        write_http_response(
+            &mut stream,
+            status_code,
+            reason_str,
+            Some("application/json; charset=utf-8"),
+            &[],
+            &resp_bytes,
         )
         .await;
         return;
@@ -2574,6 +2693,56 @@ mod tests {
         assert_eq!(
             evaluate_reply_completion_at(&mut job_stop_btn, &meta_stop_btn, "idle", 75),
             CompletionEval::Waiting
+        );
+    }
+
+    #[test]
+    fn test_internal_conversation_endpoints_enforce_auth_and_method() {
+        let tok = "conv-internal-secret";
+        let mut h = HashMap::new();
+        h.insert("host".to_string(), "127.0.0.1:18765".to_string());
+        h.insert("authorization".to_string(), format!("Bearer {}", tok));
+
+        for path in [
+            "/internal/conversation/enter",
+            "/internal/conversation/exit",
+            "/internal/conversation/speak",
+            "/internal/conversation/cancel_speech",
+        ] {
+            assert!(validate_http_request("POST", path, &h, 18765, tok).is_ok());
+            // GET / DELETE は拒否
+            assert_eq!(
+                validate_http_request("GET", path, &h, 18765, tok).unwrap_err().status_code,
+                405
+            );
+            assert_eq!(
+                validate_http_request("DELETE", path, &h, 18765, tok).unwrap_err().status_code,
+                405
+            );
+        }
+        // 未許可パスは 404
+        assert_eq!(
+            validate_http_request("POST", "/internal/conversation/unknown", &h, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            404
+        );
+        // Origin 付与・トークン不一致は拒否
+        let mut h_origin = h.clone();
+        h_origin.insert("origin".to_string(), "http://127.0.0.1:18765".to_string());
+        assert_eq!(
+            validate_http_request("POST", "/internal/conversation/enter", &h_origin, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            403
+        );
+        let mut h_bad_tok = h.clone();
+        h_bad_tok.insert("authorization".to_string(), "Bearer wrong".to_string());
+        assert_eq!(
+            validate_http_request("POST", "/internal/conversation/enter", &h_bad_tok, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            401
         );
     }
 }

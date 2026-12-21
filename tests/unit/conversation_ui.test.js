@@ -57,6 +57,8 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
       stopBanner: document.getElementById('stop-banner'),
       stopBannerText: document.getElementById('stop-banner-text'),
       stopBannerCode: document.getElementById('stop-banner-code'),
+      restoreWarningBanner: document.getElementById('restore-warning-banner'),
+      restoreWarningText: document.getElementById('restore-warning-text'),
       stageGrid: document.getElementById('stage-grid'),
       footerThreadId: document.getElementById('footer-thread-id'),
     };
@@ -110,6 +112,8 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
       stopBanner: document.getElementById('stop-banner'),
       stopBannerText: document.getElementById('stop-banner-text'),
       stopBannerCode: document.getElementById('stop-banner-code'),
+      restoreWarningBanner: document.getElementById('restore-warning-banner'),
+      restoreWarningText: document.getElementById('restore-warning-text'),
       stageGrid: document.getElementById('stage-grid'),
       footerThreadId: document.getElementById('footer-thread-id'),
     };
@@ -185,15 +189,117 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
       {
         ...threadData,
         stopped: {
-          reason: 'user_stopped_during_send',
+          reason: 'human_stop',
+          sub_reason: 'stopped_during_send',
+          possible_sent: true,
           detail: '送信処理中に停止しました（送信済みの可能性があります）',
         },
+        restore_warnings: [
+          {
+            provider: 'gemini',
+            detail: 'Gemini（メガネ秘書）の単体マスコット表示復元に失敗しました: <img src=x>',
+            created_at: '2026-12-21T12:02:00+09:00',
+          },
+        ],
       },
       { running: false }
     );
     expect(document.getElementById('stop-banner').classList.contains('is-error')).toBe(true);
     expect(document.getElementById('stop-banner-text').textContent).toContain('送信済みの可能性あり');
-    expect(ui.formatReasonLabel('storage_write_failed')).toContain('保存失敗');
+    expect(document.getElementById('stop-banner-code').textContent).toBe('human_stop / stopped_during_send');
+    expect(ui.formatReasonLabel('rate_limited')).toContain('レート上限');
+    expect(ui.formatReasonLabel('login_required')).toContain('ログイン');
+    expect(ui.formatReasonLabel('host_error')).toContain('ホストエラー');
+
+    // 単体マスコット復元失敗警告バナーが XSS 安全に表示されること
+    const restoreBanner = document.getElementById('restore-warning-banner');
+    expect(restoreBanner.classList.contains('hidden')).toBe(false);
+    expect(restoreBanner.querySelectorAll('img').length).toBe(0);
+    expect(document.getElementById('restore-warning-text').textContent).toContain('単体マスコット復元警告 [gemini]');
+  });
+
+  it('Phase 2a: クールダウン待機表示と読み上げ中ハイライトを描画できる', () => {
+    const els = {
+      boardScroll: document.getElementById('board-scroll'),
+      threadTitle: document.getElementById('thread-title'),
+      threadMetaLine: document.getElementById('thread-meta-line'),
+      resList: document.getElementById('res-list'),
+      stopBanner: document.getElementById('stop-banner'),
+      stopBannerText: document.getElementById('stop-banner-text'),
+      stopBannerCode: document.getElementById('stop-banner-code'),
+      restoreWarningBanner: document.getElementById('restore-warning-banner'),
+      restoreWarningText: document.getElementById('restore-warning-text'),
+      stageGrid: document.getElementById('stage-grid'),
+      footerThreadId: document.getElementById('footer-thread-id'),
+    };
+    const threadData = {
+      meta: {
+        thread_id: 't-p2a',
+        title: 'クールダウン＆読み上げテスト',
+        topic: 'テスト',
+        participants: ['muse', 'gemini'],
+        display_names: { muse: 'ラッキー', gemini: 'メガネ秘書' },
+        max_rounds: 5,
+        created_at: '2026-12-21T22:00:00+09:00',
+      },
+      posts: [
+        {
+          res_no: 1,
+          speaker: 'muse',
+          speaker_name: 'ラッキー',
+          target: 'gemini',
+          body: 'テスト発言1',
+          raw_text: 'Geminiに返信して\nテスト発言1',
+          prefix_decision: 'relay_to_gemini',
+          round: 1,
+          created_at: '2026-12-21T22:00:10+09:00',
+        },
+      ],
+      stopped: null,
+      restore_warnings: [],
+    };
+
+    ui.renderThreadDetail(document, els, threadData, {
+      running: true,
+      thread_id: 't-p2a',
+      active_speaker: 'gemini',
+      phase: 'cooldown',
+      cooldown_remaining_secs: 9,
+      speaking_res_no: 1,
+      speaking_speaker: 'muse',
+    });
+
+    const card = document.querySelector('#res-list .res');
+    expect(card.classList.contains('is-speaking')).toBe(true);
+    expect(card.querySelector('.res-speaking-badge')?.textContent).toBe('🔊 読み上げ中');
+
+    const museSlot = document.querySelector('[data-participant-id="muse"]');
+    const geminiSlot = document.querySelector('[data-participant-id="gemini"]');
+    expect(museSlot.classList.contains('is-speaking')).toBe(true);
+    expect(museSlot.querySelector('.m-pill').textContent).toBe('🔊 読み上げ中');
+    expect(geminiSlot.querySelector('.m-pill').textContent).toContain('次の送信まで待機中 (9秒)');
+
+    // 読み上げタイムアウト・省略理由が XSS 安全にレスカードへ表示されること
+    ui.renderThreadDetail(
+      document,
+      els,
+      {
+        ...threadData,
+        posts: [
+          {
+            ...threadData.posts[0],
+            speech_status: 'timeout_playback_stall',
+            speech_reason: '再生中の無進捗（12秒）を検知 <img src=x>',
+          },
+        ],
+      },
+      { running: false }
+    );
+    const speechNote = document.querySelector('#res-list .res-speech-note');
+    expect(speechNote).not.toBeNull();
+    expect(speechNote.classList.contains('is-warn')).toBe(true);
+    expect(speechNote.querySelectorAll('img').length).toBe(0);
+    expect(speechNote.textContent).toContain('再生中の無進捗（12秒）');
   });
 
   it('右ペインのステージが participants 配列の2体・4体を動的に描画できる', () => {
@@ -288,8 +394,8 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
             current_round: 0,
             max_rounds: 5,
             providers: {
-              muse: { ready: true, avatar_name: 'ラッキー' },
-              gemini: { ready: true, avatar_name: 'メガネ秘書' },
+              muse: { ready: true, avatar_name: 'ラッキー', default_tts_enabled: true },
+              gemini: { ready: true, avatar_name: 'メガネ秘書', default_tts_enabled: false },
             },
           }),
         };
@@ -332,7 +438,13 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(document.getElementById('thread-title').textContent).toBe('スレッド1');
 
-    // 開始フォーム送信で X-Conversation-Token が付与されること
+    // 初期値が単体設定（ラッキー ON / メガネ秘書 OFF）を引き継ぐこと
+    const museCb = document.querySelector('[data-speech-participant="muse"]');
+    const geminiCb = document.querySelector('[data-speech-participant="gemini"]');
+    expect(museCb?.checked).toBe(true);
+    expect(geminiCb?.checked).toBe(false);
+
+    // 開始フォーム送信で X-Conversation-Token と speech_config が付与されること
     document.getElementById('topic-input').value = 'テストお題';
     document.getElementById('start-form').dispatchEvent(new Event('submit', { cancelable: true }));
     await new Promise((r) => setTimeout(r, 20));
@@ -344,6 +456,10 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
       topic: 'テストお題',
       first_speaker: 'muse',
       max_rounds: 5,
+      speech_config: {
+        enabled: true,
+        participants: { muse: true, gemini: false },
+      },
     });
 
     // 停止ボタン押下で X-Conversation-Token が付与されること
@@ -357,5 +473,15 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
     expect(stopCall.opts.headers['X-Conversation-Token']).toBe('test-csrf-token-1234');
 
     app.destroy();
+  });
+
+  it('Phase 2a: 会話モード中は単体側の自動読み上げ・ピコン音・カタカタ音を抑止するガードが存在する', () => {
+    const mainJs = fs.readFileSync(
+      path.resolve(__dirname, '../../src/main.js'),
+      'utf-8'
+    );
+    expect(mainJs).toMatch(/function playTypingSound\(\)\s*\{[\s\S]{0,120}if \(conversationModeActive\) return;/);
+    expect(mainJs).toMatch(/function playNotificationSound\(\)\s*\{[\s\S]{0,120}if \(conversationModeActive\) return;/);
+    expect(mainJs).toMatch(/function speakBubbleText\([^)]*\)\s*\{[\s\S]{0,160}if \(conversationModeActive && !\(options && options\.fromConversationQueue\)\)/);
   });
 });

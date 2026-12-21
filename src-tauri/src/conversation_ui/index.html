@@ -46,6 +46,16 @@
           <span>往復</span>
         </label>
       </div>
+      <div class="speech-cfg-box" id="speech-cfg-box">
+        <div class="speech-cfg-head">
+          <label class="speech-check">
+            <input type="checkbox" id="speech-global-toggle" checked>
+            <span>🔊 会話全体の読み上げ</span>
+          </label>
+        </div>
+        <div class="speech-participant-list" id="speech-participant-toggles"></div>
+        <div class="speech-cfg-hint">※ 単体設定を引き継ぎます（終了後は単体設定へ戻ります）</div>
+      </div>
       <button type="submit" class="btn-start" id="btn-start">▶ スレッドを立てて会話スタート</button>
       <div class="form-error hidden" id="form-error" role="alert"></div>
     </form>
@@ -64,7 +74,10 @@
         <span class="round-pill" id="round-pill">往復 0 / 5</span>
         <span class="stream-pill" id="stream-pill">自動更新: 接続中…</span>
       </div>
-      <button type="button" class="btn-stop" id="btn-stop" disabled>■ 会話を停止</button>
+      <div class="top-actions">
+        <button type="button" class="btn-exit-mode" id="btn-exit-mode" disabled>↩ マスコットを戻す（会話モード終了）</button>
+        <button type="button" class="btn-stop" id="btn-stop" disabled>■ 会話を停止</button>
+      </div>
     </header>
 
     <div class="workspace">
@@ -75,6 +88,9 @@
         <div class="stop-banner hidden" id="stop-banner">
           <span id="stop-banner-text"></span>
           <span class="stop-code" id="stop-banner-code"></span>
+        </div>
+        <div class="restore-banner hidden" id="restore-warning-banner" role="alert">
+          <span id="restore-warning-text"></span>
         </div>
       </section>
 

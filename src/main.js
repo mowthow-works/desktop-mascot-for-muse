@@ -355,6 +355,8 @@ function initTypingBuffers() {
 // カタカタタイピング音の再生（心地よい打鍵リズムにスロットリング）
 let lastTypingSoundTime = 0;
 function playTypingSound() {
+  // 会話モード中は単体側のカタカタ音を抑止する（Issue #110 Phase 2a）
+  if (conversationModeActive) return;
   if (pluginSettings.sound_enabled === false) return;
   const ctx = getAudioContext();
   if (!ctx || typingAudioBuffers.length === 0) return;
@@ -383,6 +385,8 @@ function playTypingSound() {
 
 // 新着通知音「ピコン♪」（2音アルペジオチャイム）
 function playNotificationSound() {
+  // 会話モード中は単体側のピコン音を抑止する（Issue #110 Phase 2a）
+  if (conversationModeActive) return;
   if (pluginSettings.sound_enabled === false) return;
   const ctx = getAudioContext();
   if (!ctx) return;
@@ -476,6 +480,8 @@ let isSttModeSwitching = false;
 let currentTtsAudio = null;
 let currentTtsAudioCancel = null;
 let ttsRequestSeq = 0;
+let conversationModeActive = false; // 会話モード中フラグ（揮発・非永続：Phase 2a Issue #110）
+let activeConversationSpeech = null; // { speechId, mySeq, sentFirstAudio, lastAudioTime, heartbeatTimer }
 let ttsDebounceTimer = null;
 let isTtsPipelineActive = false;
 let isTtsSynthesizing = false;
@@ -2135,6 +2141,17 @@ function isTtsBusy() {
 }
 
 function setMascotTtsStatus(state, label = '', title = '') {
+  // 会話モード専用読み上げキューへの進捗通知（単体設定 OFF でも override_enabled 再生時に確実に通知）
+  if (activeConversationSpeech && state === 'playing') {
+    const stage = activeConversationSpeech.sentFirstAudio ? 'playback_progress' : 'first_audio';
+    activeConversationSpeech.sentFirstAudio = true;
+    Promise.resolve(
+      invoke('report_conversation_speech_progress', {
+        speechId: activeConversationSpeech.speechId,
+        stage,
+      })
+    ).catch(() => {});
+  }
   if (!mascotTtsStatusEl) return;
   const ttsEnabled = Boolean(pluginSettings && pluginSettings.tts && pluginSettings.tts.enabled === true);
   mascotTtsStatusEl.classList.remove('is-preparing', 'is-playing', 'is-skipped', 'is-error');
@@ -3327,6 +3344,10 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
 }
 
 function speakBubbleText(text, kind = 'message', options = {}) {
+  // 会話モード中は単体側の自動読み上げを抑止し、会話モード専用キューからの指示のみ再生する（Issue #110 Phase 2a）
+  if (conversationModeActive && !(options && options.fromConversationQueue)) {
+    return;
+  }
   const ttsCfg = pluginSettings && pluginSettings.tts;
   if (!ttsCfg || ttsCfg.enabled !== true) {
     setMascotTtsStatus('idle');
@@ -3409,6 +3430,90 @@ function speakBubbleText(text, kind = 'message', options = {}) {
     }, delayMs);
   };
   scheduleAttempt(initialDelayMs);
+}
+
+async function runConversationSpeechRequest(speechId, text, overrideEnabled = false) {
+  const reportDone = (status, detail = '') => {
+    Promise.resolve(
+      invoke('report_conversation_speech_done', { speechId, status, detail })
+    ).catch(() => {});
+  };
+  const reportProgress = (stage) => {
+    Promise.resolve(
+      invoke('report_conversation_speech_progress', { speechId, stage })
+    ).catch(() => {});
+  };
+  const ttsCfg = (pluginSettings && pluginSettings.tts) || {};
+  const effectiveEnabled = overrideEnabled === true ? true : ttsCfg.enabled === true;
+  if (!effectiveEnabled) {
+    reportDone('skipped', 'tts_disabled');
+    return;
+  }
+  const cleaned = cleanMascotMessageText(text);
+  const sanitizedRaw = sanitizeTextForTts(cleaned);
+  if (!sanitizedRaw) {
+    reportDone('skipped', 'empty_sanitized');
+    return;
+  }
+  const sanitized =
+    sanitizedRaw.length > TTS_MAX_CHARS
+      ? sanitizedRaw.slice(0, TTS_MAX_CHARS)
+      : sanitizedRaw;
+  const engine = resolveTtsEngine(ttsCfg);
+  const endpointUrl = typeof ttsCfg.endpoint_url === 'string' ? ttsCfg.endpoint_url.trim() : '';
+  if (engine !== 'speech_cpp' && !endpointUrl) {
+    reportDone('skipped', 'endpoint_missing');
+    return;
+  }
+  const timeoutSec = Math.max(2, Math.min(60, Number(ttsCfg.timeout_sec) || 30));
+  const volumeRatio = Math.max(0, Math.min(100, Number(ttsCfg.volume ?? 80))) / 100;
+  if (volumeRatio <= 0) {
+    reportDone('skipped', 'muted');
+    return;
+  }
+  stopTtsPlayback();
+  const mySeq = ttsRequestSeq;
+  const sessionObj = {
+    speechId,
+    mySeq,
+    sentFirstAudio: false,
+    lastAudioTime: -1,
+    heartbeatTimer: null,
+  };
+  activeConversationSpeech = sessionObj;
+  sessionObj.heartbeatTimer = setInterval(() => {
+    if (activeConversationSpeech !== sessionObj || mySeq !== ttsRequestSeq) return;
+    if (!sessionObj.sentFirstAudio) return;
+    let progressing = false;
+    if (currentTtsAudio && !currentTtsAudio.paused) {
+      const curTime = Number(currentTtsAudio.currentTime || 0);
+      if (curTime > sessionObj.lastAudioTime + 0.05) {
+        sessionObj.lastAudioTime = curTime;
+        progressing = true;
+      }
+    } else if (activeTtsStreamPlayer || isTtsPipelineActive) {
+      progressing = true;
+    }
+    if (progressing) {
+      reportProgress('playback_progress');
+    }
+  }, 3000);
+
+  reportProgress('synth_started');
+  try {
+    await executeTtsSynthesis(sanitized, endpointUrl, timeoutSec, volumeRatio, mySeq, 'message');
+    reportDone(mySeq === ttsRequestSeq ? 'completed' : 'cancelled', '');
+  } catch (err) {
+    reportDone('error', err && err.message ? String(err.message) : String(err || 'tts_error'));
+  } finally {
+    if (sessionObj.heartbeatTimer) {
+      clearInterval(sessionObj.heartbeatTimer);
+      sessionObj.heartbeatTimer = null;
+    }
+    if (activeConversationSpeech === sessionObj) {
+      activeConversationSpeech = null;
+    }
+  }
 }
 
 let currentTypingTargetText = '';
@@ -7517,6 +7622,28 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (payload && typeof payload === 'object') {
         startEmotionExpressionPreview(payload);
       }
+    });
+    // 会話モード Phase 2a: 非破壊フック（自動読み上げ＆単体効果音抑止・専用キュー 1 レス再生・即キャンセル） (Issue #110)
+    window.__TAURI__.event.listen('conversation-mode-changed', (event) => {
+      const active = Boolean(event?.payload?.active);
+      conversationModeActive = active;
+      if (active && typingTimer) {
+        clearInterval(typingTimer);
+        typingTimer = null;
+      }
+      stopTtsPlayback();
+    });
+    window.__TAURI__.event.listen('conversation-speak-request', (event) => {
+      const payload = event?.payload;
+      if (!payload || typeof payload !== 'object' || !payload.speech_id) return;
+      runConversationSpeechRequest(
+        String(payload.speech_id),
+        String(payload.text || ''),
+        Boolean(payload.override_enabled)
+      );
+    });
+    window.__TAURI__.event.listen('conversation-cancel-speech', () => {
+      stopTtsPlayback();
     });
   }
 

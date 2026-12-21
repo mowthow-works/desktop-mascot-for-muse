@@ -1487,9 +1487,11 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                         let is_minimized = s.is_minimized().unwrap_or(false);
                         let is_visible = s.is_visible().unwrap_or(false);
                         if !is_focused || is_minimized || !is_visible {
-                            if let Some(main_win) = h.get_webview_window("main") {
-                                if !main_win.is_visible().unwrap_or(false) {
-                                    restore_mascot_window(&h, false).await;
+                            if !CONVERSATION_MODE_ACTIVE.load(Ordering::Acquire) {
+                                if let Some(main_win) = h.get_webview_window("main") {
+                                    if !main_win.is_visible().unwrap_or(false) {
+                                        restore_mascot_window(&h, false).await;
+                                    }
                                 }
                             }
                         }
@@ -4246,11 +4248,251 @@ fn launch_other_provider(app: AppHandle) -> Result<(), String> {
     ipc_sync::spawn_other_provider_process(spec.other_provider_key)
 }
 
+struct ConversationSpeechChannels {
+    done_tx: tokio::sync::oneshot::Sender<(String, String)>,
+    progress_tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+static CONVERSATION_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONVERSATION_WATCHDOG_RUNNING: AtomicBool = AtomicBool::new(false);
+static CONVERSATION_SPEECH_WAITERS: OnceLock<
+    Mutex<std::collections::HashMap<String, ConversationSpeechChannels>>,
+> = OnceLock::new();
+
+fn conversation_speech_waiters()
+-> &'static Mutex<std::collections::HashMap<String, ConversationSpeechChannels>> {
+    CONVERSATION_SPEECH_WAITERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 会話モード開始（非破壊フック）：メモリ上の揮発状態のみ切替え、単体マスコットを非表示にして自動読み上げを抑止する。
+/// `gadget_config.json` には一切保存しないため、再起動時は必ず単体表示から開始する。
+pub(crate) async fn enter_conversation_mode_internal(app: &AppHandle) -> Result<(), String> {
+    CONVERSATION_MODE_ACTIVE.store(true, Ordering::SeqCst);
+    append_recovery_log(app, "conversation_mode_enter", "hide_single_mascot=true");
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit(
+            "conversation-mode-changed",
+            serde_json::json!({ "active": true }),
+        );
+        let _ = main_win.hide();
+    } else {
+        return Err("メインマスコットウィンドウが見つかりません".to_string());
+    }
+
+    // conversation-host が異常終了した際のフェイルセーフ復元ウォッチドッグ（多重起動防止）
+    if !CONVERSATION_WATCHDOG_RUNNING.swap(true, Ordering::SeqCst) {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut absent_ticks: u32 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if !CONVERSATION_MODE_ACTIVE.load(Ordering::Acquire) {
+                    break;
+                }
+                let host_alive = ipc_sync::is_conversation_host_running();
+                if host_alive {
+                    absent_ticks = 0;
+                } else {
+                    absent_ticks += 1;
+                    if absent_ticks >= 2 {
+                        append_recovery_log(
+                            &app_clone,
+                            "conversation_watchdog_restore",
+                            "conversation-host 停止を検知したため単体マスコット表示と自動読み上げを自動復元します",
+                        );
+                        let _ = exit_conversation_mode_internal(&app_clone, "watchdog_host_lost").await;
+                        break;
+                    }
+                }
+            }
+            CONVERSATION_WATCHDOG_RUNNING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    Ok(())
+}
+
+/// 会話モード終了（非破壊フック）：自動読み上げ抑止を解除し、単体マスコット表示を確実に復元する。
+pub(crate) async fn exit_conversation_mode_internal(
+    app: &AppHandle,
+    reason: &str,
+) -> Result<(), String> {
+    CONVERSATION_MODE_ACTIVE.store(false, Ordering::SeqCst);
+    cancel_conversation_speech_internal(app).await;
+    append_recovery_log(app, "conversation_mode_exit", &format!("reason={}", reason));
+
+    let Some(main_win) = app.get_webview_window("main") else {
+        return Err("単体マスコットウィンドウが存在しないため復元できませんでした".to_string());
+    };
+    let _ = main_win.emit(
+        "conversation-mode-changed",
+        serde_json::json!({ "active": false, "reason": reason }),
+    );
+    restore_mascot_window(app, false).await;
+
+    let visible = main_win.is_visible().unwrap_or(false);
+    if !visible {
+        let msg = "単体マスコットウィンドウの可視化確認に失敗しました".to_string();
+        append_recovery_log(app, "conversation_mode_restore_failed", &msg);
+        return Err(msg);
+    }
+    Ok(())
+}
+
+/// 会話モード専用読み上げキューからの 1 レス再生要求を WebView へ橋渡しし、
+/// 分割タイムアウト（合成開始待ち / 初音待ち / 再生無進捗 / レス全体上限）で監視する。
+/// 再生が進んでいる間は再生無進捗タイマーを延長するため、長文が途中で切られない。
+pub(crate) async fn speak_in_conversation_mode_internal(
+    app: &AppHandle,
+    speech_id: String,
+    text: String,
+    override_enabled: bool,
+    synth_start_secs: u64,
+    first_audio_secs: u64,
+    playback_stall_secs: u64,
+    overall_max_secs: u64,
+) -> Result<(String, String), String> {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return Err("メインウィンドウが存在しないため読み上げを実行できません".to_string());
+    };
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Ok(mut map) = conversation_speech_waiters().lock() {
+        map.insert(
+            speech_id.clone(),
+            ConversationSpeechChannels {
+                done_tx,
+                progress_tx,
+            },
+        );
+    }
+    if let Err(e) = main_win.emit(
+        "conversation-speak-request",
+        serde_json::json!({
+            "speech_id": speech_id,
+            "text": text,
+            "override_enabled": override_enabled,
+        }),
+    ) {
+        if let Ok(mut map) = conversation_speech_waiters().lock() {
+            map.remove(&speech_id);
+        }
+        return Err(format!("読み上げイベント送信失敗: {}", e));
+    }
+
+    let synth_dur = Duration::from_secs(synth_start_secs.clamp(5, 60));
+    let first_audio_dur = Duration::from_secs(first_audio_secs.clamp(5, 120));
+    let stall_dur = Duration::from_secs(playback_stall_secs.clamp(5, 60));
+    let overall_dur = Duration::from_secs(overall_max_secs.clamp(15, 600));
+
+    let overall_deadline = tokio::time::Instant::now() + overall_dur;
+    let mut stage = "waiting_synth_start";
+    let mut stage_deadline = tokio::time::Instant::now() + synth_dur;
+
+    loop {
+        let next_deadline = stage_deadline.min(overall_deadline);
+        tokio::select! {
+            res = &mut done_rx => {
+                if let Ok(mut map) = conversation_speech_waiters().lock() {
+                    map.remove(&speech_id);
+                }
+                return match res {
+                    Ok((status, detail)) => Ok((status, detail)),
+                    Err(_) => Ok(("cancelled".to_string(), "読み上げがキャンセルされました".to_string())),
+                };
+            }
+            maybe_stage = progress_rx.recv() => {
+                if let Some(st) = maybe_stage {
+                    match st.as_str() {
+                        "synth_started" => {
+                            if stage == "waiting_synth_start" {
+                                stage = "waiting_first_audio";
+                                stage_deadline = tokio::time::Instant::now() + first_audio_dur;
+                            }
+                        }
+                        "first_audio" | "playback_progress" => {
+                            stage = "playing";
+                            stage_deadline = tokio::time::Instant::now() + stall_dur;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_deadline) => {
+                if let Ok(mut map) = conversation_speech_waiters().lock() {
+                    map.remove(&speech_id);
+                }
+                cancel_conversation_speech_internal(app).await;
+                let now = tokio::time::Instant::now();
+                let (code, msg) = if now >= overall_deadline {
+                    (
+                        "timeout_overall",
+                        format!("レス全体の読み上げ上限（{}秒）を超過したため音声を省略しました", overall_dur.as_secs()),
+                    )
+                } else if stage == "waiting_synth_start" {
+                    (
+                        "timeout_synth_start",
+                        format!("音声合成開始待ち（{}秒）を超過したため音声を省略しました", synth_dur.as_secs()),
+                    )
+                } else if stage == "waiting_first_audio" {
+                    (
+                        "timeout_first_audio",
+                        format!("最初の音声出力待ち（{}秒）を超過したため音声を省略しました", first_audio_dur.as_secs()),
+                    )
+                } else {
+                    (
+                        "timeout_playback_stall",
+                        format!("再生中の無進捗（{}秒）を検知したため音声を省略しました", stall_dur.as_secs()),
+                    )
+                };
+                return Ok((code.to_string(), msg));
+            }
+        }
+    }
+}
+
+/// 会話モード中の TTS 再生を即座にキャンセルする（WebView 側＋speech-host `/v1/cancel` 両方へ通知）。
+pub(crate) async fn cancel_conversation_speech_internal(app: &AppHandle) {
+    if let Ok(mut map) = conversation_speech_waiters().lock() {
+        for (_, ch) in map.drain() {
+            let _ = ch.done_tx.send(("cancelled".to_string(), String::new()));
+        }
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("conversation-cancel-speech", serde_json::json!({}));
+    }
+    if ipc_sync::is_speech_host_running() {
+        let _ = cancel_speech_tts(None).await;
+    }
+}
+
+#[tauri::command]
+fn report_conversation_speech_progress(speech_id: String, stage: String) {
+    if let Ok(map) = conversation_speech_waiters().lock() {
+        if let Some(ch) = map.get(&speech_id) {
+            let _ = ch.progress_tx.send(stage);
+        }
+    }
+}
+
+#[tauri::command]
+fn report_conversation_speech_done(speech_id: String, status: String, detail: Option<String>) {
+    if let Ok(mut map) = conversation_speech_waiters().lock() {
+        if let Some(ch) = map.remove(&speech_id) {
+            let _ = ch.done_tx.send((status, detail.unwrap_or_default()));
+        }
+    }
+}
+
 #[tauri::command]
 async fn open_conversation_board(app: AppHandle) -> Result<String, String> {
     match conversation_host::ensure_conversation_host_running().await {
         Ok(url) => {
             append_recovery_log(&app, "open_conversation_board", &format!("url={}", url));
+            // 会話モード開始時点で両単体マスコットを掲示板へ格納（非表示）する（Issue #110 Phase 2a）
+            if let Err(err) = conversation_host::request_board_mode_enter().await {
+                append_recovery_log(&app, "open_conversation_board_enter_warn", &err);
+            }
             let _ = app.opener().open_url(&url, None::<&str>);
             Ok(url)
         }
@@ -4408,8 +4650,10 @@ async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
         let _ = session.eval("window.__MASCOT_SESSION_VISIBLE__ = false; window.__MUSE_SESSION_VISIBLE__ = false;");
         let _ = session.hide();
 
-        // セッション非表示時はマスコットモードを表示（位置をリセットせず既存位置で復元）
-        restore_mascot_window(&app, true).await;
+        // セッション非表示時はマスコットモードを表示（会話モード格納中は自動再表示しない）
+        if !CONVERSATION_MODE_ACTIVE.load(Ordering::Acquire) {
+            restore_mascot_window(&app, true).await;
+        }
 
         let title = session.title().ok();
         let url = session.url().ok().map(|u| u.to_string());
@@ -8089,7 +8333,11 @@ pub fn run() {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = hide_session(app_clone.clone()).await;
-                            restore_mascot_window(&app_clone, true).await;
+                            if CONVERSATION_MODE_ACTIVE.load(Ordering::Acquire) {
+                                let _ = exit_conversation_mode_internal(&app_clone, "tray_toggle_mascot").await;
+                            } else {
+                                restore_mascot_window(&app_clone, true).await;
+                            }
                         });
                     }
                     "reset_mascot_pos" => {
@@ -8390,6 +8638,8 @@ pub fn run() {
             set_default_session_url,
             launch_other_provider,
             open_conversation_board,
+            report_conversation_speech_progress,
+            report_conversation_speech_done,
             open_or_show_session,
             hide_session,
             reload_session,
