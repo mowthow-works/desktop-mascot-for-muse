@@ -1383,12 +1383,11 @@ pub async fn send_and_get_reply_via_mcp(
             McpReplyClass::Pending => continue,
             McpReplyClass::Completed(text) => return Ok(text),
             McpReplyClass::Error { reason, detail } => {
-                let possible_sent = reason != STOP_REASON_LOGIN_REQUIRED
-                    && reason != STOP_REASON_RATE_LIMITED;
+                // send_message 成功後の返信取得フェーズのため、エラー種別によらず送信済み（possible_sent: true）として記録する
                 return Err(McpSendFailure::Classified {
                     reason,
                     sub_reason: Some("reply_tool_error"),
-                    possible_sent,
+                    possible_sent: true,
                     detail,
                 });
             }
@@ -1821,26 +1820,99 @@ impl ConversationCoordinator {
 
     /// 会話モード終了（マスコットを戻すボタン等）：進行中リレーがあれば停止し、両マスコットを単体表示へ確実に復元する。
     pub async fn exit_board_mode(&self, reason: &str) {
+        self.exit_board_mode_with_timeout(reason, Duration::from_secs(3))
+            .await;
+    }
+
+    pub async fn exit_board_mode_with_timeout(&self, reason: &str, wait_timeout: Duration) {
         self.board_mode_active.store(false, Ordering::Release);
         if self.is_running() {
+            if let Ok(mut ov) = self.stop_reason_override.lock() {
+                *ov = Some((
+                    STOP_REASON_HUMAN_STOP.to_string(),
+                    Some("board_mode_exit".to_string()),
+                    "会話モード終了により会話を停止しました".to_string(),
+                ));
+            }
             self.request_stop("board_mode_exit");
             let handle_opt = self.active_task.lock().ok().and_then(|mut g| g.take());
             if let Some(handle) = handle_opt {
                 let abort_h = handle.abort_handle();
-                if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
+                if tokio::time::timeout(wait_timeout, handle).await.is_err() {
                     abort_h.abort();
+                    append_conversation_log(
+                        "board_mode_exit_flush_timeout",
+                        &format!("timeout_ms={}", wait_timeout.as_millis()),
+                    );
                 }
             }
         }
+
+        // リレータスクが最終イベントを書き切る前に abort された場合は同期的に stopped / thread_ended を補完する
+        let leftover = self.runtime.lock().ok().and_then(|mut rt| {
+            if rt.running {
+                let tid = rt.thread_id.clone();
+                let round = rt.current_round;
+                rt.running = false;
+                rt.active_speaker = None;
+                rt.phase = "idle".to_string();
+                rt.cooldown_remaining_secs = None;
+                rt.speaking_res_no = None;
+                rt.speaking_speaker = None;
+                rt.speech_queue_len = 0;
+                rt.last_stop_reason = Some(STOP_REASON_HUMAN_STOP.to_string());
+                tid.map(|t| (t, round))
+            } else {
+                None
+            }
+        });
+        if let Ok(mut stx) = self.stop_tx.lock() {
+            *stx = None;
+        }
+        if let Ok(mut ov) = self.stop_reason_override.lock() {
+            *ov = None;
+        }
+
         let (muse_prof, gemini_prof) = (self.profile_loader)();
-        let tid = self
-            .runtime
-            .lock()
-            .ok()
-            .and_then(|r| r.thread_id.clone())
+        let tid_for_exit = leftover
+            .as_ref()
+            .map(|(t, _)| t.clone())
+            .or_else(|| self.runtime.lock().ok().and_then(|r| r.thread_id.clone()))
             .unwrap_or_else(|| "board_mode".to_string());
-        self.exit_mascot_conversation_mode(&tid, reason, &muse_prof, &gemini_prof)
+        self.exit_mascot_conversation_mode(&tid_for_exit, reason, &muse_prof, &gemini_prof)
             .await;
+
+        if let Some((tid, round)) = leftover {
+            let detail = "会話モード終了により会話を強制停止しました（最終イベント補完）";
+            let stop_ev = json!({
+                "type": "stopped",
+                "seq": self.next_seq(),
+                "thread_id": tid,
+                "reason": STOP_REASON_HUMAN_STOP,
+                "sub_reason": "board_mode_exit",
+                "possible_sent": true,
+                "detail": detail,
+                "round": round,
+                "created_at": Local::now().to_rfc3339(),
+            });
+            let _ = self.append_event_logged(&tid, &stop_ev, "board_mode_exit_flush_stopped");
+            self.emit_sse(&stop_ev);
+
+            let end_ev = json!({
+                "type": "thread_ended",
+                "seq": self.next_seq(),
+                "thread_id": tid,
+                "final_reason": STOP_REASON_HUMAN_STOP,
+                "sub_reason": "board_mode_exit",
+                "possible_sent": true,
+                "total_posts": 0,
+                "completed_rounds": round,
+                "created_at": Local::now().to_rfc3339(),
+            });
+            let _ = self.append_event_logged(&tid, &end_ev, "board_mode_exit_flush_thread_ended");
+            self.emit_sse(&end_ev);
+        }
+
         if let Ok(mut profs) = self.active_profiles.lock() {
             *profs = None;
         }
@@ -4964,5 +5036,70 @@ mod tests {
         m_h.abort();
         g_h.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_phase2a_reply_phase_error_marks_possible_sent_and_exit_board_mode_flushes() {
+        // 1. send_message 成功後の get_reply で login_required / rate_limited が返っても possible_sent=true になること
+        let dir1 = temp_store_dir("reply_possible_sent");
+        let (m_port1, _, m_h1) = spawn_full_mock_mascot_server(
+            "muse",
+            vec![Err("確認画面（CAPTCHA）が表示されました".to_string())],
+            None,
+            false,
+            0,
+        )
+        .await;
+        let (g_port1, _, g_h1) = spawn_full_mock_mascot_server("gemini", vec![], None, false, 0).await;
+        let coord1 = ConversationCoordinator::with_profile_loader(
+            ConversationStore::new(dir1.clone()),
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port1),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port1),
+                )
+            }),
+        );
+        let tid1 = coord1.start_relay_conversation("返信フェーズpossible_sent確認", "muse", 5).unwrap();
+        wait_until_stopped(&coord1).await;
+        let d1 = coord1.store.load_thread(&tid1).unwrap();
+        let st1 = d1.stopped.unwrap();
+        assert_eq!(st1.reason, STOP_REASON_LOGIN_REQUIRED);
+        assert!(st1.possible_sent, "send_message 成功後の返信取得エラーは常に possible_sent=true であるべき");
+        m_h1.abort();
+        g_h1.abort();
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. exit_board_mode がタイムアウト abort しても stopped / thread_ended が JSONL へ補完書き出しされること
+        let dir2 = temp_store_dir("exit_mode_flush");
+        let (m_port2, m_h2) = spawn_stalling_mcp_server("initialize", 5000).await;
+        let (g_port2, g_c2, g_h2) = spawn_full_mock_mascot_server("gemini", vec![], None, false, 0).await;
+        let coord2 = ConversationCoordinator::with_options(
+            ConversationStore::new(dir2.clone()),
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port2),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port2),
+                )
+            }),
+            RatePacerConfig::disabled_for_test(),
+            true,
+            Duration::from_secs(5),
+        );
+        coord2.enter_board_mode().await;
+        let tid2 = coord2.start_relay_conversation("終了ボタン強制フラッシュ", "muse", 5).unwrap();
+        coord2.exit_board_mode_with_timeout("board_mode_exit", Duration::from_millis(0)).await;
+
+        assert!(!coord2.is_running());
+        assert!(g_c2.exit_count.load(Ordering::Acquire) >= 1);
+        let d2 = ConversationStore::new(dir2.clone()).load_thread(&tid2).unwrap();
+        let st2 = d2.stopped.unwrap();
+        assert_eq!(st2.reason, STOP_REASON_HUMAN_STOP);
+        assert_eq!(st2.sub_reason.as_deref(), Some("board_mode_exit"));
+        let raw2 = fs::read_to_string(dir2.join(format!("{}.jsonl", tid2))).unwrap();
+        assert!(raw2.contains("\"type\":\"thread_ended\""));
+        m_h2.abort();
+        g_h2.abort();
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
