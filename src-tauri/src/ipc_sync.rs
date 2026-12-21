@@ -8,6 +8,7 @@ pub const TTS_FALLBACK_MUTEX_NAME: &str = "Local\\DesktopMascot_TTS_Playback";
 pub const MONOLOGUE_BUBBLE_MUTEX_NAME: &str = "Local\\DesktopMascot_Monologue_Bubble";
 pub const UPDATE_CHECK_MUTEX_NAME: &str = "Local\\DesktopMascot_UpdateCheck";
 pub const SPEECH_HOST_MUTEX_NAME: &str = "Local\\DesktopMascot_SpeechHost";
+pub const CONVERSATION_HOST_MUTEX_NAME: &str = "Local\\DesktopMascot_ConversationHost";
 
 pub const STT_BLOCKED_MESSAGE: &str =
     "もう片方のマスコットが音声入力中です（終了後にもう一度お試しください）";
@@ -553,6 +554,17 @@ pub fn try_acquire_speech_host_mutex() -> Option<SpeechHostLockGuard> {
 
 pub fn is_speech_host_running() -> bool {
     win_mutex::is_named_mutex_held_by_other(SPEECH_HOST_MUTEX_NAME)
+}
+
+/// 共有会話オーケストレータ（`--conversation-host`）の単一インスタンス排他ガード (Issue #110)。
+pub struct ConversationHostLockGuard(#[allow(dead_code)] win_mutex::OwnedMutexHandle);
+
+pub fn try_acquire_conversation_host_mutex() -> Option<ConversationHostLockGuard> {
+    win_mutex::try_lock_named_mutex(CONVERSATION_HOST_MUTEX_NAME, 0).map(ConversationHostLockGuard)
+}
+
+pub fn is_conversation_host_running() -> bool {
+    win_mutex::is_named_mutex_held_by_other(CONVERSATION_HOST_MUTEX_NAME)
 }
 
 /// 同一実行ファイルを相手側プロバイダ（`--provider=<other>`）で起動する（トレイ相互起動導線）。
