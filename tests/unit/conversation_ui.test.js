@@ -177,6 +177,23 @@ describe('Conversation Mode Board UI (Issue #110 Phase 1)', () => {
     expect(document.getElementById('stop-banner').classList.contains('hidden')).toBe(false);
     expect(document.getElementById('stop-banner').classList.contains('is-error')).toBe(false);
     expect(document.getElementById('stop-banner-code').textContent).toBe('stop_no_prefix');
+
+    // 送信中停止・保存失敗はエラー警告表示になること
+    ui.renderThreadDetail(
+      document,
+      els,
+      {
+        ...threadData,
+        stopped: {
+          reason: 'user_stopped_during_send',
+          detail: '送信処理中に停止しました（送信済みの可能性があります）',
+        },
+      },
+      { running: false }
+    );
+    expect(document.getElementById('stop-banner').classList.contains('is-error')).toBe(true);
+    expect(document.getElementById('stop-banner-text').textContent).toContain('送信済みの可能性あり');
+    expect(ui.formatReasonLabel('storage_write_failed')).toContain('保存失敗');
   });
 
   it('右ペインのステージが participants 配列の2体・4体を動的に描画できる', () => {

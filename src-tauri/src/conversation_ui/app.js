@@ -8,10 +8,12 @@
     stop_empty_body: '本文が空のため停止',
     max_rounds_reached: '往復上限で完了',
     user_stopped: '手動停止',
+    user_stopped_during_send: '送信中に手動停止（送信済みの可能性あり）',
     send_uncertain: '送信結果不明で停止',
     reply_error: '返信取得エラーで停止',
     reply_timeout: '返信待ちタイムアウトで停止',
     challenge_blocked: '確認画面検知で停止',
+    storage_write_failed: '会話ログ保存失敗で停止',
     host_shutdown: 'ホスト終了で停止',
   };
 
@@ -43,9 +45,11 @@
   function isErrorReason(reason) {
     return (
       reason === 'send_uncertain' ||
+      reason === 'user_stopped_during_send' ||
       reason === 'reply_error' ||
       reason === 'reply_timeout' ||
-      reason === 'challenge_blocked'
+      reason === 'challenge_blocked' ||
+      reason === 'storage_write_failed'
     );
   }
 

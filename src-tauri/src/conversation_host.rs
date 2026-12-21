@@ -509,6 +509,15 @@ pub enum McpSendFailure {
     Uncertain(String),
     ReplyError { reason: &'static str, detail: String },
     UserStopped,
+    UserStoppedDuringSend { target_name: String },
+}
+
+async fn wait_for_stop_signal(stop_rx: &mut watch::Receiver<bool>) {
+    while !*stop_rx.borrow() {
+        if stop_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -813,7 +822,7 @@ pub async fn send_and_get_reply_via_mcp(
     let send_tool = format!("{}_send_message", profile.tool_prefix);
     let reply_tool = format!("{}_get_reply", profile.tool_prefix);
 
-    // 1. initialize（軽量・セッションID取得）
+    // 1. initialize（軽量・セッションID取得。待機中も停止信号を即座に反映）
     let init_payload = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -824,15 +833,22 @@ pub async fn send_and_get_reply_via_mcp(
             "clientInfo": { "name": "desktop-mascot-conversation-host", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let (init_code, init_headers, _) = post_mcp_jsonrpc(
+    let init_fut = post_mcp_jsonrpc(
         profile.mcp_port,
         &profile.mcp_auth_token,
         None,
         &init_payload,
         Duration::from_secs(10),
-    )
-    .await
-    .map_err(|e| McpSendFailure::Uncertain(format!("MCP 初期化失敗（未送信）: {}", e)))?;
+    );
+    let init_res = tokio::select! {
+        biased;
+        _ = wait_for_stop_signal(&mut stop_rx) => {
+            return Err(McpSendFailure::UserStopped);
+        }
+        res = init_fut => res,
+    };
+    let (init_code, init_headers, _) =
+        init_res.map_err(|e| McpSendFailure::Uncertain(format!("MCP 初期化失敗（未送信）: {}", e)))?;
     if init_code != 200 {
         return Err(McpSendFailure::Uncertain(format!(
             "MCP 初期化エラー HTTP {}",
@@ -845,7 +861,7 @@ pub async fn send_and_get_reply_via_mcp(
         return Err(McpSendFailure::UserStopped);
     }
 
-    // 2. 送信実行（1回のみ。タイムアウトや不明エラーでも絶対に再送しない）
+    // 2. 送信実行（1回のみ。タイムアウトや不明エラーでも絶対に再送しない。送信中の停止は「送信済みの可能性あり」と区別）
     let send_payload = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -855,15 +871,23 @@ pub async fn send_and_get_reply_via_mcp(
             "arguments": { "text": prompt_text }
         }
     });
-    let (send_code, _, send_rpc) = post_mcp_jsonrpc(
+    let send_fut = post_mcp_jsonrpc(
         profile.mcp_port,
         &profile.mcp_auth_token,
         session_id.as_deref(),
         &send_payload,
         Duration::from_secs(MCP_SEND_TIMEOUT_SECS),
-    )
-    .await
-    .map_err(|e| {
+    );
+    let send_res = tokio::select! {
+        biased;
+        _ = wait_for_stop_signal(&mut stop_rx) => {
+            return Err(McpSendFailure::UserStoppedDuringSend {
+                target_name: profile.display_name.clone(),
+            });
+        }
+        res = send_fut => res,
+    };
+    let (send_code, _, send_rpc) = send_res.map_err(|e| {
         McpSendFailure::Uncertain(format!(
             "送信結果不明のため自動再送せず停止しました: {}",
             e
@@ -940,11 +964,9 @@ pub async fn send_and_get_reply_via_mcp(
         );
 
         let reply_res = tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    return Err(McpSendFailure::UserStopped);
-                }
-                continue;
+            biased;
+            _ = wait_for_stop_signal(&mut stop_rx) => {
+                return Err(McpSendFailure::UserStopped);
             }
             res = req_fut => res,
         };
@@ -1005,13 +1027,17 @@ impl Default for RuntimeSnapshot {
     }
 }
 
+const HOST_HEALTH_SERVICE_ID: &str = "desktop-mascot-conversation-host";
+
 #[derive(Clone)]
 pub struct ConversationCoordinator {
     pub store: ConversationStore,
     runtime: Arc<Mutex<RuntimeSnapshot>>,
     stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    stop_reason_override: Arc<Mutex<Option<(String, String)>>>,
+    active_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     sse_tx: broadcast::Sender<String>,
-    seq_counter: Arc<AtomicU64>,
+    active_thread_seq: Arc<AtomicU64>,
     profile_loader: Arc<dyn Fn() -> (ProviderMcpProfile, ProviderMcpProfile) + Send + Sync>,
 }
 
@@ -1035,8 +1061,10 @@ impl ConversationCoordinator {
             store,
             runtime: Arc::new(Mutex::new(RuntimeSnapshot::default())),
             stop_tx: Arc::new(Mutex::new(None)),
+            stop_reason_override: Arc::new(Mutex::new(None)),
+            active_task: Arc::new(Mutex::new(None)),
             sse_tx,
-            seq_counter: Arc::new(AtomicU64::new(0)),
+            active_thread_seq: Arc::new(AtomicU64::new(0)),
             profile_loader,
         })
     }
@@ -1052,7 +1080,41 @@ impl ConversationCoordinator {
     }
 
     fn next_seq(&self) -> u64 {
-        self.seq_counter.fetch_add(1, Ordering::AcqRel) + 1
+        self.active_thread_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn append_event_logged(&self, thread_id: &str, ev: &Value, context: &str) -> Result<(), String> {
+        self.store.append_event(thread_id, ev).map_err(|e| {
+            append_conversation_log(
+                "jsonl_write_error",
+                &format!("thread_id={}, context={}, error={}", thread_id, context, e),
+            );
+            e
+        })
+    }
+
+    fn resolve_stop_reason(
+        &self,
+        default_reason: &str,
+        default_detail: &str,
+        during_send_note: Option<&str>,
+    ) -> (String, String) {
+        let override_pair = self
+            .stop_reason_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        match override_pair {
+            Some((r, mut d)) => {
+                if let Some(note) = during_send_note {
+                    d.push_str("（");
+                    d.push_str(note);
+                    d.push_str("）");
+                }
+                (r, d)
+            }
+            None => (default_reason.to_string(), default_detail.to_string()),
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -1094,6 +1156,14 @@ impl ConversationCoordinator {
 
     pub fn request_stop(&self, reason_tag: &str) -> bool {
         append_conversation_log("stop_requested", &format!("reason={}", reason_tag));
+        if reason_tag == "host_shutdown" {
+            if let Ok(mut ov) = self.stop_reason_override.lock() {
+                *ov = Some((
+                    "host_shutdown".to_string(),
+                    "両マスコット終了に伴い会話ホストを終了しました".to_string(),
+                ));
+            }
+        }
         if let Ok(guard) = self.stop_tx.lock() {
             if let Some(ref tx) = *guard {
                 let _ = tx.send(true);
@@ -1101,6 +1171,68 @@ impl ConversationCoordinator {
             }
         }
         false
+    }
+
+    /// ホスト終了時に進行中のリレーを停止させ、有界時間内に最終イベント（stopped / thread_ended）が
+    /// JSONL へ確実に記録されるまで待機する。タイムアウト時はホスト側で同期的に最終イベントを追記する。
+    pub async fn shutdown_and_flush(&self, wait_timeout: Duration) {
+        self.request_stop("host_shutdown");
+        let handle_opt = self.active_task.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle_opt {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(wait_timeout, handle).await.is_err() {
+                abort_handle.abort();
+                append_conversation_log(
+                    "host_shutdown_flush_timeout",
+                    &format!("timeout_ms={}", wait_timeout.as_millis()),
+                );
+            }
+        }
+
+        // リレータスクが最終イベントを書き切る前に中断された場合は同期的に補完する
+        let leftover = self.runtime.lock().ok().and_then(|mut rt| {
+            if rt.running {
+                let tid = rt.thread_id.clone();
+                let round = rt.current_round;
+                rt.running = false;
+                rt.active_speaker = None;
+                rt.phase = "idle".to_string();
+                rt.last_stop_reason = Some("host_shutdown".to_string());
+                tid.map(|t| (t, round))
+            } else {
+                None
+            }
+        });
+        if let Ok(mut stx) = self.stop_tx.lock() {
+            *stx = None;
+        }
+        if let Some((tid, round)) = leftover {
+            let reason = "host_shutdown";
+            let detail = "両マスコット終了に伴い会話ホストを終了しました（強制フラッシュ）";
+            let stop_ev = json!({
+                "type": "stopped",
+                "seq": self.next_seq(),
+                "thread_id": tid,
+                "reason": reason,
+                "detail": detail,
+                "round": round,
+                "created_at": Local::now().to_rfc3339(),
+            });
+            let _ = self.append_event_logged(&tid, &stop_ev, "shutdown_flush_stopped");
+            self.emit_sse(&stop_ev);
+
+            let end_ev = json!({
+                "type": "thread_ended",
+                "seq": self.next_seq(),
+                "thread_id": tid,
+                "final_reason": reason,
+                "total_posts": 0,
+                "completed_rounds": round,
+                "created_at": Local::now().to_rfc3339(),
+            });
+            let _ = self.append_event_logged(&tid, &end_ev, "shutdown_flush_thread_ended");
+            self.emit_sse(&end_ev);
+        }
     }
 
     /// 新規会話スレッドを開始（ホスト内で直列排他し、バックグラウンドタスクとしてリレー実行する）。
@@ -1158,7 +1290,7 @@ impl ConversationCoordinator {
 
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        // 排他チェック & 状態確定
+        // 排他チェック & 状態確定（開始直後の停止要求を取りこぼさないよう stop_tx を同一クリティカルセクションで登録）
         {
             let mut rt = self
                 .runtime
@@ -1171,6 +1303,13 @@ impl ConversationCoordinator {
                         .to_string(),
                 ));
             }
+            if let Ok(mut ov) = self.stop_reason_override.lock() {
+                *ov = None;
+            }
+            if let Ok(mut stx) = self.stop_tx.lock() {
+                *stx = Some(stop_tx);
+            }
+            self.active_thread_seq.store(0, Ordering::Release);
             rt.running = true;
             rt.thread_id = Some(thread_id.clone());
             rt.active_speaker = Some(first.to_string());
@@ -1178,9 +1317,6 @@ impl ConversationCoordinator {
             rt.current_round = 1;
             rt.max_rounds = clamped_rounds;
             rt.last_stop_reason = None;
-        }
-        if let Ok(mut stx) = self.stop_tx.lock() {
-            *stx = Some(stop_tx);
         }
 
         let started_ev = json!({
@@ -1196,9 +1332,14 @@ impl ConversationCoordinator {
             "display_names": display_names,
             "created_at": created_at,
         });
-        if let Err(e) = self.store.append_event(&thread_id, &started_ev) {
+        if let Err(e) = self.append_event_logged(&thread_id, &started_ev, "thread_started") {
             if let Ok(mut rt) = self.runtime.lock() {
                 rt.running = false;
+                rt.active_speaker = None;
+                rt.phase = "idle".to_string();
+            }
+            if let Ok(mut stx) = self.stop_tx.lock() {
+                *stx = None;
             }
             return Err((500, format!("JSONL 初期化に失敗しました: {}", e)));
         }
@@ -1215,7 +1356,7 @@ impl ConversationCoordinator {
         let tid_clone = thread_id.clone();
         let topic_owned = trimmed_topic.to_string();
         let first_owned = first.to_string();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             coord
                 .run_relay_loop(
                     tid_clone,
@@ -1228,6 +1369,9 @@ impl ConversationCoordinator {
                 )
                 .await;
         });
+        if let Ok(mut task_slot) = self.active_task.lock() {
+            *task_slot = Some(handle);
+        }
 
         Ok(thread_id)
     }
@@ -1263,8 +1407,13 @@ impl ConversationCoordinator {
 
         for turn_idx in 0..max_turns {
             if *stop_rx.borrow() {
-                final_reason = "user_stopped".to_string();
-                final_detail = "停止ボタンにより会話を停止しました".to_string();
+                let (r, d) = self.resolve_stop_reason(
+                    "user_stopped",
+                    "停止ボタンにより会話を停止しました",
+                    None,
+                );
+                final_reason = r;
+                final_detail = d;
                 break;
             }
 
@@ -1296,7 +1445,11 @@ impl ConversationCoordinator {
                 "max_rounds": max_rounds,
                 "created_at": Local::now().to_rfc3339(),
             });
-            let _ = self.store.append_event(&thread_id, &turn_ev);
+            if let Err(e) = self.append_event_logged(&thread_id, &turn_ev, "turn_changed") {
+                final_reason = "storage_write_failed".to_string();
+                final_detail = format!("会話ログ（JSONL）への保存に失敗したため停止しました: {}", e);
+                break;
+            }
             self.emit_sse(&turn_ev);
 
             let is_first = !introduced.get(&current_speaker).copied().unwrap_or(false);
@@ -1329,8 +1482,43 @@ impl ConversationCoordinator {
             let reply_text = match send_and_get_reply_via_mcp(recipient_prof, &prompt, stop_rx.clone()).await {
                 Ok(text) => text,
                 Err(McpSendFailure::UserStopped) => {
-                    final_reason = "user_stopped".to_string();
-                    final_detail = "停止ボタンにより会話を停止しました".to_string();
+                    let (r, d) = self.resolve_stop_reason(
+                        "user_stopped",
+                        "停止ボタンにより会話を停止しました",
+                        None,
+                    );
+                    final_reason = r;
+                    final_detail = d;
+                    break;
+                }
+                Err(McpSendFailure::UserStoppedDuringSend { target_name }) => {
+                    let default_detail = format!(
+                        "{} への送信処理中に停止しました（相手へ送信済みの可能性があります・自動再送しません）",
+                        target_name
+                    );
+                    let (r, d) = self.resolve_stop_reason(
+                        "user_stopped_during_send",
+                        &default_detail,
+                        Some("送信処理中に中断したため相手へ送信済みの可能性があります"),
+                    );
+                    let fail_ev = json!({
+                        "type": "send_failed",
+                        "seq": self.next_seq(),
+                        "thread_id": thread_id,
+                        "target": current_speaker,
+                        "reason": r,
+                        "detail": d,
+                        "round": round,
+                        "created_at": Local::now().to_rfc3339(),
+                    });
+                    let _ = self.append_event_logged(&thread_id, &fail_ev, "send_failed_during_stop");
+                    self.emit_sse(&fail_ev);
+                    append_conversation_log(
+                        "stopped_during_send",
+                        &format!("thread_id={}, target={}, reason={}", thread_id, current_speaker, r),
+                    );
+                    final_reason = r;
+                    final_detail = d;
                     break;
                 }
                 Err(McpSendFailure::Uncertain(detail)) => {
@@ -1344,7 +1532,7 @@ impl ConversationCoordinator {
                         "round": round,
                         "created_at": Local::now().to_rfc3339(),
                     });
-                    let _ = self.store.append_event(&thread_id, &fail_ev);
+                    let _ = self.append_event_logged(&thread_id, &fail_ev, "send_failed_uncertain");
                     self.emit_sse(&fail_ev);
                     append_conversation_log(
                         "send_failed",
@@ -1365,7 +1553,7 @@ impl ConversationCoordinator {
                         "round": round,
                         "created_at": Local::now().to_rfc3339(),
                     });
-                    let _ = self.store.append_event(&thread_id, &fail_ev);
+                    let _ = self.append_event_logged(&thread_id, &fail_ev, "send_failed_reply_error");
                     self.emit_sse(&fail_ev);
                     append_conversation_log(
                         "reply_failed",
@@ -1406,7 +1594,11 @@ impl ConversationCoordinator {
                         "round": round,
                         "created_at": now_str,
                     });
-                    let _ = self.store.append_event(&thread_id, &post_ev);
+                    if let Err(e) = self.append_event_logged(&thread_id, &post_ev, "post_relay") {
+                        final_reason = "storage_write_failed".to_string();
+                        final_detail = format!("発言の JSONL 保存に失敗したため停止しました: {}", e);
+                        break;
+                    }
                     self.emit_sse(&post_ev);
 
                     let dec_ev = json!({
@@ -1420,7 +1612,11 @@ impl ConversationCoordinator {
                         "round": round,
                         "created_at": Local::now().to_rfc3339(),
                     });
-                    let _ = self.store.append_event(&thread_id, &dec_ev);
+                    if let Err(e) = self.append_event_logged(&thread_id, &dec_ev, "relay_decision_relay") {
+                        final_reason = "storage_write_failed".to_string();
+                        final_detail = format!("リレー判定の JSONL 保存に失敗したため停止しました: {}", e);
+                        break;
+                    }
 
                     if current_speaker == second_speaker {
                         completed_rounds = round;
@@ -1428,8 +1624,13 @@ impl ConversationCoordinator {
 
                     // 停止要求が待機直後に来ていたら次ターンへ進まない
                     if *stop_rx.borrow() {
-                        final_reason = "user_stopped".to_string();
-                        final_detail = "停止ボタンにより会話を停止しました".to_string();
+                        let (r, d) = self.resolve_stop_reason(
+                            "user_stopped",
+                            "停止ボタンにより会話を停止しました",
+                            None,
+                        );
+                        final_reason = r;
+                        final_detail = d;
                         break;
                     }
 
@@ -1464,7 +1665,11 @@ impl ConversationCoordinator {
                         "round": round,
                         "created_at": now_str,
                     });
-                    let _ = self.store.append_event(&thread_id, &post_ev);
+                    if let Err(e) = self.append_event_logged(&thread_id, &post_ev, "post_stop") {
+                        final_reason = "storage_write_failed".to_string();
+                        final_detail = format!("発言の JSONL 保存に失敗したため停止しました: {}", e);
+                        break;
+                    }
                     self.emit_sse(&post_ev);
 
                     let dec_ev = json!({
@@ -1478,7 +1683,11 @@ impl ConversationCoordinator {
                         "round": round,
                         "created_at": Local::now().to_rfc3339(),
                     });
-                    let _ = self.store.append_event(&thread_id, &dec_ev);
+                    if let Err(e) = self.append_event_logged(&thread_id, &dec_ev, "relay_decision_stop") {
+                        final_reason = "storage_write_failed".to_string();
+                        final_detail = format!("停止判定の JSONL 保存に失敗したため停止しました: {}", e);
+                        break;
+                    }
 
                     if current_speaker == second_speaker {
                         completed_rounds = round;
@@ -1499,7 +1708,7 @@ impl ConversationCoordinator {
             "round": completed_rounds,
             "created_at": Local::now().to_rfc3339(),
         });
-        let _ = self.store.append_event(&thread_id, &stop_ev);
+        let _ = self.append_event_logged(&thread_id, &stop_ev, "stopped");
         self.emit_sse(&stop_ev);
 
         let end_ev = json!({
@@ -1511,7 +1720,7 @@ impl ConversationCoordinator {
             "completed_rounds": completed_rounds,
             "created_at": Local::now().to_rfc3339(),
         });
-        let _ = self.store.append_event(&thread_id, &end_ev);
+        let _ = self.append_event_logged(&thread_id, &end_ev, "thread_ended");
         self.emit_sse(&end_ev);
 
         append_conversation_log(
@@ -1530,6 +1739,9 @@ impl ConversationCoordinator {
         }
         if let Ok(mut stx) = self.stop_tx.lock() {
             *stx = None;
+        }
+        if let Ok(mut ov) = self.stop_reason_override.lock() {
+            *ov = None;
         }
     }
 
@@ -1601,11 +1813,16 @@ async fn read_http_request_raw(
 
     let mut headers = HashMap::new();
     let mut total_head = req_line.len();
+    let head_deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        let remaining = head_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err((408, "Header Timeout"));
+        }
         let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
+        let bytes = tokio::time::timeout(remaining, reader.read_line(&mut line))
             .await
+            .map_err(|_| (408, "Header Timeout"))?
             .map_err(|_| (400, "Bad Request"))?;
         if bytes == 0 {
             break;
@@ -1775,7 +1992,13 @@ async fn handle_board_connection(
             .await;
         }
         ("GET", "/api/health") => {
-            let payload = json!({ "ok": true, "app_version": env!("CARGO_PKG_VERSION") }).to_string();
+            let payload = json!({
+                "ok": true,
+                "service": HOST_HEALTH_SERVICE_ID,
+                "pid": std::process::id(),
+                "app_version": env!("CARGO_PKG_VERSION")
+            })
+            .to_string();
             write_http_response(
                 &mut stream,
                 200,
@@ -2038,13 +2261,14 @@ pub fn run_conversation_host_from_cli() {
             } else {
                 let since = both_absent_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= Duration::from_secs(HOST_IDLE_SHUTDOWN_GRACE_SEC) {
-                    coord.request_stop("host_shutdown");
+                    coord.shutdown_and_flush(Duration::from_secs(3)).await;
                     shutdown_flag.store(true, Ordering::Release);
                     break;
                 }
             }
         }
 
+        coord.shutdown_and_flush(Duration::from_secs(3)).await;
         server.shutdown();
         cleanup_host_info_if_mine(&info_path);
         append_conversation_log("host_stopped", &format!("pid={}", std::process::id()));
@@ -2056,7 +2280,17 @@ pub fn read_conversation_host_info() -> Option<ConversationHostInfo> {
     serde_json::from_str::<ConversationHostInfo>(&raw).ok()
 }
 
-async fn check_conversation_host_health(port: u16) -> bool {
+fn verify_health_response_json(body: &[u8], expected_pid: u32) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let service = val.get("service").and_then(|v| v.as_str()).unwrap_or("");
+    let pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    ok && service == HOST_HEALTH_SERVICE_ID && pid == expected_pid
+}
+
+async fn check_conversation_host_health(port: u16, expected_pid: u32) -> bool {
     let addr = format!("127.0.0.1:{}", port);
     let req = format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -2066,8 +2300,8 @@ async fn check_conversation_host_health(port: u16) -> bool {
         let mut stream = TcpStream::connect(&addr).await.ok()?;
         stream.write_all(req.as_bytes()).await.ok()?;
         stream.flush().await.ok()?;
-        let (code, _, _) = read_http_response_raw(&mut stream).await.ok()?;
-        Some(code == 200)
+        let (code, _, body) = read_http_response_raw(&mut stream).await.ok()?;
+        Some(code == 200 && verify_health_response_json(&body, expected_pid))
     };
     tokio::time::timeout(Duration::from_millis(800), fut)
         .await
@@ -2079,7 +2313,7 @@ async fn check_conversation_host_health(port: u16) -> bool {
 /// 共有会話ホストが起動中であればその 127.0.0.1 URL を返し、未起動ならヘッドレス起動して URL を返す。
 pub async fn ensure_conversation_host_running() -> Result<String, String> {
     if let Some(info) = read_conversation_host_info() {
-        if check_conversation_host_health(info.port).await {
+        if check_conversation_host_health(info.port, info.pid).await {
             return Ok(format!("http://127.0.0.1:{}/", info.port));
         }
     }
@@ -2102,7 +2336,7 @@ pub async fn ensure_conversation_host_running() -> Result<String, String> {
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(150)).await;
         if let Some(info) = read_conversation_host_info() {
-            if check_conversation_host_health(info.port).await {
+            if check_conversation_host_health(info.port, info.pid).await {
                 return Ok(format!("http://127.0.0.1:{}/", info.port));
             }
         }
@@ -2525,5 +2759,269 @@ mod tests {
         m_h2.abort();
         g_h2.abort();
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    async fn spawn_stalling_mcp_server(
+        stall_stage: &'static str,
+        stall_ms: u64,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok((_, _, _, body)) = read_http_request_raw(&mut stream).await else {
+                        return;
+                    };
+                    let rpc: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                    let id = rpc.get("id").cloned().unwrap_or(json!(1));
+                    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "initialize" {
+                        if stall_stage == "initialize" {
+                            tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                        }
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": "2025-03-26" } });
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            resp.to_string().as_bytes(),
+                        )
+                        .await;
+                    } else if method == "tools/call" {
+                        if stall_stage == "send_message" {
+                            tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                        }
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "isError": false, "content": [{ "type": "text", "text": "job_id: stall-job" }] }
+                        });
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            resp.to_string().as_bytes(),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn test_stop_interrupts_initialize_and_send_message_immediately() {
+        // 1. initialize が 5 秒詰まっていても停止ボタンで即停止（user_stopped）
+        let dir1 = temp_store_dir("stall_init");
+        let (m_port1, m_h1) = spawn_stalling_mcp_server("initialize", 5000).await;
+        let (g_port1, _, _, g_h1) = spawn_mock_mcp_server("gemini", vec![], None, 0).await;
+        let coord1 = ConversationCoordinator::with_profile_loader(
+            ConversationStore::new(dir1.clone()),
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port1),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port1),
+                )
+            }),
+        );
+        let tid1 = coord1.start_relay_conversation("init停止テスト", "muse", 5).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let stop_t0 = Instant::now();
+        assert!(coord1.request_stop("test_init_stop"));
+        wait_until_stopped(&coord1).await;
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(800),
+            "initialize 中も即停止すべき: {:?}",
+            stop_t0.elapsed()
+        );
+        let d1 = coord1.store.load_thread(&tid1).unwrap();
+        assert_eq!(
+            d1.stopped.as_ref().map(|s| s.reason.as_str()),
+            Some("user_stopped")
+        );
+        m_h1.abort();
+        g_h1.abort();
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. send_message が 5 秒詰まっていても即停止し、「送信済みの可能性あり」と区別して記録する
+        let dir2 = temp_store_dir("stall_send");
+        let (m_port2, m_h2) = spawn_stalling_mcp_server("send_message", 5000).await;
+        let (g_port2, _, _, g_h2) = spawn_mock_mcp_server("gemini", vec![], None, 0).await;
+        let coord2 = ConversationCoordinator::with_profile_loader(
+            ConversationStore::new(dir2.clone()),
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port2),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port2),
+                )
+            }),
+        );
+        let tid2 = coord2.start_relay_conversation("send停止テスト", "muse", 5).unwrap();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let stop_t1 = Instant::now();
+        assert!(coord2.request_stop("test_send_stop"));
+        wait_until_stopped(&coord2).await;
+        assert!(
+            stop_t1.elapsed() < Duration::from_millis(800),
+            "send_message 中も即停止すべき: {:?}",
+            stop_t1.elapsed()
+        );
+        let d2 = coord2.store.load_thread(&tid2).unwrap();
+        assert_eq!(
+            d2.stopped.as_ref().map(|s| s.reason.as_str()),
+            Some("user_stopped_during_send")
+        );
+        assert!(d2.stopped.as_ref().unwrap().detail.contains("送信済みの可能性"));
+        m_h2.abort();
+        g_h2.abort();
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn test_jsonl_write_failure_stops_fail_closed_without_relay() {
+        let dir = temp_store_dir("jsonl_ro");
+        let (m_port, _, _, m_h) = spawn_mock_mcp_server(
+            "muse",
+            vec![Ok("Geminiに返信して\n次のターンへ渡そう".to_string())],
+            None,
+            180,
+        )
+        .await;
+        let (g_port, g_cnt, _, g_h) = spawn_mock_mcp_server("gemini", vec![], None, 0).await;
+
+        let store = ConversationStore::new(dir.clone());
+        let coord = ConversationCoordinator::with_profile_loader(
+            store,
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port),
+                )
+            }),
+        );
+        let mut sse_rx = coord.subscribe_events();
+        let tid = coord.start_relay_conversation("書込失敗テスト", "muse", 5).unwrap();
+
+        // turn_changed が書かれた直後、返信到着前に JSONL を読み取り専用にして post 追記を失敗させる
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let jsonl_path = dir.join(format!("{}.jsonl", tid));
+        let mut perms = fs::metadata(&jsonl_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&jsonl_path, perms).unwrap();
+
+        wait_until_stopped(&coord).await;
+
+        assert_eq!(
+            g_cnt.load(Ordering::Acquire),
+            0,
+            "JSONL保存失敗時は次AIへリレーしてはならない"
+        );
+        let status = coord.status_json();
+        assert_eq!(
+            status.get("last_stop_reason").and_then(|v| v.as_str()),
+            Some("storage_write_failed")
+        );
+
+        // 未保存の post イベントが SSE へ流れていないことも検証
+        let mut saw_post_sse = false;
+        while let Ok(msg) = sse_rx.try_recv() {
+            if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                if v.get("type").and_then(|t| t.as_str()) == Some("post") {
+                    saw_post_sse = true;
+                }
+            }
+        }
+        assert!(!saw_post_sse, "JSONLに未保存のpostをSSE配信してはならない");
+
+        let mut perms_rw = fs::metadata(&jsonl_path).unwrap().permissions();
+        perms_rw.set_readonly(false);
+        let _ = fs::set_permissions(&jsonl_path, perms_rw);
+        m_h.abort();
+        g_h.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_and_flush_writes_final_events_for_active_thread() {
+        // A. 通常フラッシュ（有界待機内にリレータスクが host_shutdown を書き切る）
+        let dir1 = temp_store_dir("flush_graceful");
+        let (m_port1, m_h1) = spawn_stalling_mcp_server("send_message", 5000).await;
+        let (g_port1, _, _, g_h1) = spawn_mock_mcp_server("gemini", vec![], None, 0).await;
+        let coord1 = ConversationCoordinator::with_profile_loader(
+            ConversationStore::new(dir1.clone()),
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port1),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port1),
+                )
+            }),
+        );
+        let tid1 = coord1.start_relay_conversation("終了フラッシュ1", "muse", 5).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        coord1.shutdown_and_flush(Duration::from_secs(2)).await;
+
+        let reloaded1 = ConversationStore::new(dir1.clone()).load_thread(&tid1).unwrap();
+        assert_eq!(
+            reloaded1.stopped.as_ref().map(|s| s.reason.as_str()),
+            Some("host_shutdown")
+        );
+        let raw1 = fs::read_to_string(dir1.join(format!("{}.jsonl", tid1))).unwrap();
+        assert!(raw1.contains("\"type\":\"thread_ended\""));
+        m_h1.abort();
+        g_h1.abort();
+        let _ = fs::remove_dir_all(&dir1);
+
+        // B. 強制タイムアウト時（0ms）もホスト側で同期的に stopped + thread_ended を書き切る
+        let dir2 = temp_store_dir("flush_forced");
+        let (m_port2, m_h2) = spawn_stalling_mcp_server("initialize", 5000).await;
+        let (g_port2, _, _, g_h2) = spawn_mock_mcp_server("gemini", vec![], None, 0).await;
+        let coord2 = ConversationCoordinator::with_profile_loader(
+            ConversationStore::new(dir2.clone()),
+            Arc::new(move || {
+                (
+                    make_profile("muse", "Muse", "ラッキー", m_port2),
+                    make_profile("gemini", "Gemini", "メガネ秘書", g_port2),
+                )
+            }),
+        );
+        let tid2 = coord2.start_relay_conversation("終了フラッシュ2", "muse", 5).unwrap();
+        coord2.shutdown_and_flush(Duration::from_millis(0)).await;
+
+        let reloaded2 = ConversationStore::new(dir2.clone()).load_thread(&tid2).unwrap();
+        assert_eq!(
+            reloaded2.stopped.as_ref().map(|s| s.reason.as_str()),
+            Some("host_shutdown")
+        );
+        let raw2 = fs::read_to_string(dir2.join(format!("{}.jsonl", tid2))).unwrap();
+        assert!(raw2.contains("\"type\":\"thread_ended\""));
+        m_h2.abort();
+        g_h2.abort();
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_health_response_verification_rejects_arbitrary_200() {
+        let valid = json!({
+            "ok": true,
+            "service": HOST_HEALTH_SERVICE_ID,
+            "pid": 12345,
+            "app_version": "2.0.0"
+        })
+        .to_string();
+        assert!(verify_health_response_json(valid.as_bytes(), 12345));
+        assert!(!verify_health_response_json(valid.as_bytes(), 99999));
+        assert!(!verify_health_response_json(b"{\"ok\":true}", 12345));
+        assert!(!verify_health_response_json(
+            b"{\"ok\":true,\"service\":\"other-service\",\"pid\":12345}",
+            12345
+        ));
+        assert!(!verify_health_response_json(b"OK", 12345));
     }
 }
