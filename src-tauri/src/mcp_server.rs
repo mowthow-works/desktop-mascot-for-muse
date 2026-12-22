@@ -40,6 +40,8 @@ pub struct McpServerStatus {
     pub auth_token: String,
     pub last_error: Option<String>,
     pub active_job_id: Option<String>,
+    #[serde(default)]
+    pub stage_bridge_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -498,6 +500,7 @@ pub fn get_status(app: &AppHandle) -> McpServerStatus {
         auth_token,
         last_error,
         active_job_id,
+        stage_bridge_enabled: cfg.stage_bridge_enabled,
     }
 }
 
@@ -895,7 +898,10 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
             handle_initialize(id)
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-        "tools/list" => handle_tools_list(id),
+        "tools/list" => {
+            let stage_bridge_enabled = load_config_internal(&app).stage_bridge_enabled;
+            handle_tools_list_for(id, stage_bridge_enabled)
+        }
         "tools/call" => handle_tools_call(&app, id, &params).await,
         _ => jsonrpc_error(id, -32601, format!("Method not found: {}", rpc_method)),
     };
@@ -963,50 +969,95 @@ pub fn handle_initialize(id: Value) -> Value {
     })
 }
 
+#[cfg(test)]
 pub fn handle_tools_list(id: Value) -> Value {
+    handle_tools_list_for(id, false)
+}
+
+pub fn handle_tools_list_for(id: Value, stage_bridge_enabled: bool) -> Value {
     let spec = provider::current_provider();
     let send_tool = format!("{}_send_message", spec.mcp_tool_prefix);
     let reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
+    let mut tools = vec![
+        json!({
+            "name": send_tool,
+            "description": format!("今開いている {} チャットにメッセージを送信し、非同期返信待ちジョブを開始します。送信後は返却された job_id を使って {} を呼び出してください。", spec.display_name, reply_tool),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": format!("{} に送信するメッセージ本文", spec.display_name)
+                    }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": reply_tool,
+            "description": format!("{} で送信したメッセージに対する {} からの返信を取得します。サーバー側で最大 wait_seconds 秒（既定30秒）待機します。取得した返信は要約・言い換えをせず、そのまま発言としてユーザーに中継してください。", send_tool, spec.display_name),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "省略時は直近のジョブを対象とします"
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "default": 30,
+                        "description": "サーバー側ハイブリッド待機の上限秒数（1〜60、既定30）"
+                    }
+                }
+            }
+        }),
+    ];
+
+    if stage_bridge_enabled {
+        let profile_tool = format!("{}_get_stage_profile", spec.mcp_tool_prefix);
+        let render_tool = format!("{}_render_speech", spec.mcp_tool_prefix);
+        tools.push(json!({
+            "name": profile_tool,
+            "description": format!("AI on Stage 向けに {} の公開プロフィールと立ち絵・口パク画像セットを取得します（認証トークン・参照音声は含みません）。", spec.display_name),
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }));
+        tools.push(json!({
+            "name": render_tool,
+            "description": format!("AI on Stage 向けに {} の設定音声でテキストを WAV 合成して返却します（参照音声ファイル自体は返却しません）。", spec.display_name),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "読み上げテキスト（最大500文字）"
+                    },
+                    "emotion": {
+                        "type": "string",
+                        "description": "感情カテゴリ（neutral / happy / gentle / surprised / sad / serious）"
+                    },
+                    "max_duration_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "default": 30,
+                        "description": "最大再生時間上限（秒）"
+                    }
+                },
+                "required": ["text"]
+            }
+        }));
+    }
+
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": {
-            "tools": [
-                {
-                    "name": send_tool,
-                    "description": format!("今開いている {} チャットにメッセージを送信し、非同期返信待ちジョブを開始します。送信後は返却された job_id を使って {} を呼び出してください。", spec.display_name, reply_tool),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": {
-                                "type": "string",
-                                "description": format!("{} に送信するメッセージ本文", spec.display_name)
-                            }
-                        },
-                        "required": ["text"]
-                    }
-                },
-                {
-                    "name": reply_tool,
-                    "description": format!("{} で送信したメッセージに対する {} からの返信を取得します。サーバー側で最大 wait_seconds 秒（既定30秒）待機します。取得した返信は要約・言い換えをせず、そのまま発言としてユーザーに中継してください。", send_tool, spec.display_name),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "job_id": {
-                                "type": "string",
-                                "description": "省略時は直近のジョブを対象とします"
-                            },
-                            "wait_seconds": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": 60,
-                                "default": 30,
-                                "description": "サーバー側ハイブリッド待機の上限秒数（1〜60、既定30）"
-                            }
-                        }
-                    }
-                }
-            ]
+            "tools": tools
         }
     })
 }
@@ -1231,11 +1282,56 @@ async fn handle_tools_call(app: &AppHandle, id: Value, params: &Value) -> Value 
     let spec = provider::current_provider();
     let send_tool = format!("{}_send_message", spec.mcp_tool_prefix);
     let reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
+    let profile_tool = format!("{}_get_stage_profile", spec.mcp_tool_prefix);
+    let render_tool = format!("{}_render_speech", spec.mcp_tool_prefix);
 
     if tool_name == send_tool {
         handle_send_message_tool(app, id, &args).await
     } else if tool_name == reply_tool {
         handle_get_reply_tool(app, id, &args).await
+    } else if tool_name == profile_tool {
+        if !load_config_internal(app).stage_bridge_enabled {
+            return jsonrpc_tool_text(
+                id,
+                "AI on Stage 連携が無効です。設定画面の「MCP サーバー連携」で AI on Stage 連携を有効にしてください。".to_string(),
+                true,
+            );
+        }
+        let app_clone = app.clone();
+        let res = tokio::task::spawn_blocking(move || crate::stage_bridge::collect_stage_profile(&app_clone))
+            .await
+            .map_err(|e| format!("stage profile task failed: {}", e));
+        match res {
+            Ok(profile) => match serde_json::to_string(&profile) {
+                Ok(json_text) => jsonrpc_tool_text(id, json_text, false),
+                Err(e) => jsonrpc_tool_text(id, format!("profile serialize error: {}", e), true),
+            },
+            Err(e) => jsonrpc_tool_text(id, e, true),
+        }
+    } else if tool_name == render_tool {
+        if !load_config_internal(app).stage_bridge_enabled {
+            return jsonrpc_tool_text(
+                id,
+                "AI on Stage 連携が無効です。設定画面の「MCP サーバー連携」で AI on Stage 連携を有効にしてください。".to_string(),
+                true,
+            );
+        }
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let emotion = args
+            .get("emotion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("neutral");
+        let max_dur = args
+            .get("max_duration_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(crate::stage_bridge::MAX_STAGE_RENDER_DURATION_SECS);
+        match crate::stage_bridge::render_stage_speech(app, text, emotion, max_dur).await {
+            Ok(rendered) => match serde_json::to_string(&rendered) {
+                Ok(json_text) => jsonrpc_tool_text(id, json_text, false),
+                Err(e) => jsonrpc_tool_text(id, format!("render serialize error: {}", e), true),
+            },
+            Err(e) => jsonrpc_tool_text(id, e, true),
+        }
     } else {
         jsonrpc_error(id, -32602, format!("Unknown tool: {}", tool_name))
     }
@@ -2053,6 +2149,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("要約・言い換えをせず"));
+
+        let list_stage = handle_tools_list_for(json!(3), true);
+        let stage_tools = list_stage["result"]["tools"].as_array().unwrap();
+        assert_eq!(stage_tools.len(), 4);
+        assert_eq!(stage_tools[2]["name"], "muse_get_stage_profile");
+        assert_eq!(stage_tools[3]["name"], "muse_render_speech");
     }
 
     #[test]

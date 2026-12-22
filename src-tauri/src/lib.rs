@@ -19,6 +19,7 @@ mod provider;
 mod safety;
 pub mod speech_core;
 pub mod speech_host;
+mod stage_bridge;
 mod tray_icon;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
@@ -562,6 +563,9 @@ pub struct GadgetConfig {
     pub mcp_port: u16,
     #[serde(default)]
     pub mcp_auth_token: Option<String>,
+    /// AI on Stage 公開連携（立ち絵・合成音声公開）のオプトイン設定（既定 OFF・Issue #145）
+    #[serde(default)]
+    pub stage_bridge_enabled: bool,
     /// プロバイダ固有のデフォルト起動先 URL（Gemini の専用 Gem `/gem/...` 等）
     #[serde(default)]
     pub default_session_url: Option<String>,
@@ -593,6 +597,7 @@ impl Default for GadgetConfig {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_auth_token: None,
+            stage_bridge_enabled: false,
             default_session_url: None,
         }
     }
@@ -1643,7 +1648,7 @@ pub(crate) async fn run_bridge_action(
 
 // ポータブル判定は provider::resolve_portable_data_dir へ統合済み
 
-fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
+pub(crate) fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
     // プロバイダ統一データディレクトリ配下の avatars（通常モードは %LOCALAPPDATA%\<legacy_data_dir_name>\avatars、
     // ポータブルモードは provider::resolve_provider_data_dir の優先ルールに従う）
     if let Ok(data_dir) = provider::resolve_provider_data_dir(app) {
@@ -1787,7 +1792,7 @@ fn ensure_avatar_seeds(app: &AppHandle) {
     ensure_avatar_seeds_in_dir(&base_dir);
 }
 
-fn collect_avatar_dirs(app: &AppHandle) -> Vec<PathBuf> {
+pub(crate) fn collect_avatar_dirs(app: &AppHandle) -> Vec<PathBuf> {
     let spec = provider::current_provider();
     let writable = get_writable_avatar_dir(app);
     let exe_dir = std::env::current_exe()
@@ -5448,7 +5453,7 @@ const TTS_DEFAULT_TIMEOUT_SEC: u64 = 30;
 const TTS_MIN_TIMEOUT_SEC: u64 = 2;
 const TTS_MAX_TIMEOUT_SEC: u64 = 60;
 
-fn validate_tts_endpoint_url(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_tts_endpoint_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("TTS endpoint URL is empty".to_string());
@@ -5534,7 +5539,7 @@ pub fn build_tts_request_json(
     serde_json::Value::Object(map)
 }
 
-fn fetch_tts_audio_bytes_with_options(
+pub(crate) fn fetch_tts_audio_bytes_with_options(
     endpoint_url: &str,
     text: &str,
     timeout_sec: u64,
@@ -6875,7 +6880,7 @@ async fn import_speech_voice_file(
 
 /// 設定上の参照音声名を、speech worker へ渡す voice ID とファイルパスへ解決する (Issue #122)。
 /// プロファイル専用フォルダを優先し、無ければ旧共有フォルダを参照する。解決できない名前はそのまま返す（ホスト側が none へ縮退）。
-fn resolve_request_voice(voice: Option<String>) -> (Option<String>, Option<String>) {
+pub(crate) fn resolve_request_voice(voice: Option<String>) -> (Option<String>, Option<String>) {
     let Some(name) = voice
         .as_deref()
         .map(|s| s.trim().to_string())
@@ -7673,6 +7678,7 @@ async fn update_mcp_config(
     app: AppHandle,
     enabled: bool,
     port: u16,
+    stage_bridge_enabled: Option<bool>,
 ) -> Result<mcp_server::McpServerStatus, String> {
     if port < 1024 {
         return Err("ポート番号は 1024〜65535 の範囲で指定してください。".to_string());
@@ -7693,6 +7699,9 @@ async fn update_mcp_config(
     let updated = update_config_internal(&app, |cfg| {
         cfg.mcp_enabled = enabled;
         cfg.mcp_port = port;
+        if let Some(sb) = stage_bridge_enabled {
+            cfg.stage_bridge_enabled = sb;
+        }
         if !token.is_empty() {
             cfg.mcp_auth_token = Some(token.clone());
         }
@@ -7705,6 +7714,11 @@ async fn update_mcp_config(
         updated.mcp_auth_token,
     )
     .await)
+}
+
+#[tauri::command]
+fn export_stage_manifest(app: AppHandle) -> Result<String, String> {
+    stage_bridge::export_stage_manifest_to_downloads(&app)
 }
 
 #[tauri::command]
@@ -8392,6 +8406,7 @@ pub fn run() {
             get_mcp_status,
             update_mcp_config,
             regenerate_mcp_token,
+            export_stage_manifest,
             check_stt_bridge_health,
             transcribe_stt_audio,
             open_stt_bridge_download_page,
