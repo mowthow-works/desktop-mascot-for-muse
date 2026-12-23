@@ -38,6 +38,347 @@ const STAGE_RENDER_MIN_INTERVAL_MS: u64 = 500;
 const STAGE_RENDER_WINDOW_SECS: u64 = 60;
 const STAGE_RENDER_MAX_PER_WINDOW: usize = 20;
 
+pub const DEFAULT_STAGE_LEASE_TTL_SECS: u64 = 45;
+pub const MIN_STAGE_LEASE_TTL_SECS: u64 = 15;
+pub const MAX_STAGE_LEASE_TTL_SECS: u64 = 120;
+
+// ==========================================
+// 舞台参加リース管理（単体マスコット非表示・吹き出し/TTS抑止・TTL自動復帰）
+// ==========================================
+
+#[derive(Debug, Clone)]
+struct ActiveStageLease {
+    lease_id: String,
+    stage_name: String,
+    expires_at: Instant,
+    was_main_visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageParticipationResponse {
+    pub active: bool,
+    pub lease_id: Option<String>,
+    pub expires_in_secs: u64,
+    pub mascot_hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Default)]
+pub struct StageParticipationManager {
+    active: Option<ActiveStageLease>,
+}
+
+impl StageParticipationManager {
+    pub fn is_active(&self, now: Instant) -> bool {
+        self.active
+            .as_ref()
+            .map(|l| now < l.expires_at)
+            .unwrap_or(false)
+    }
+
+    pub fn active_stage_name(&self) -> Option<&str> {
+        self.active.as_ref().map(|l| l.stage_name.as_str())
+    }
+
+    pub fn enter(
+        &mut self,
+        now: Instant,
+        stage_name: &str,
+        ttl_secs: u64,
+        current_main_visible: bool,
+    ) -> (StageParticipationResponse, bool) {
+        let clamped_ttl = ttl_secs.clamp(MIN_STAGE_LEASE_TTL_SECS, MAX_STAGE_LEASE_TTL_SECS);
+        let safe_stage: String = stage_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let stage_label = if safe_stage.is_empty() {
+            "AI on Stage".to_string()
+        } else {
+            safe_stage
+        };
+
+        // 既に参加中の場合は元の可視状態を保持して上書き事故を防ぐ
+        let was_main_visible = self
+            .active
+            .as_ref()
+            .map(|l| l.was_main_visible)
+            .unwrap_or(current_main_visible);
+        let newly_entered = self.active.is_none();
+        let lease_id = format!("lease_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+
+        self.active = Some(ActiveStageLease {
+            lease_id: lease_id.clone(),
+            stage_name: stage_label,
+            expires_at: now + Duration::from_secs(clamped_ttl),
+            was_main_visible,
+        });
+
+        (
+            StageParticipationResponse {
+                active: true,
+                lease_id: Some(lease_id),
+                expires_in_secs: clamped_ttl,
+                mascot_hidden: true,
+                reason: None,
+            },
+            newly_entered,
+        )
+    }
+
+    pub fn renew(
+        &mut self,
+        now: Instant,
+        lease_id: &str,
+        ttl_secs: u64,
+    ) -> Result<StageParticipationResponse, String> {
+        let clamped_ttl = ttl_secs.clamp(MIN_STAGE_LEASE_TTL_SECS, MAX_STAGE_LEASE_TTL_SECS);
+        let Some(ref mut lease) = self.active else {
+            return Err("アクティブな舞台参加リースがありません（再 enter が必要です）".to_string());
+        };
+        if lease.lease_id != lease_id {
+            return Err("lease_id が一致しません（別セッションまたは失効済みです）".to_string());
+        }
+        if now >= lease.expires_at {
+            self.active = None;
+            return Err("舞台参加リースは期限切れです（再 enter が必要です）".to_string());
+        }
+        lease.expires_at = now + Duration::from_secs(clamped_ttl);
+        Ok(StageParticipationResponse {
+            active: true,
+            lease_id: Some(lease.lease_id.clone()),
+            expires_in_secs: clamped_ttl,
+            mascot_hidden: true,
+            reason: None,
+        })
+    }
+
+    /// リース解除。`lease_id_opt == Some(id)` の場合は一致するリースのみ解放する（旧リースの遅延 leave による誤復帰防止）。
+    /// 戻り値: `(response, exited, should_restore_window)`
+    pub fn leave(
+        &mut self,
+        lease_id_opt: Option<&str>,
+        reason: &str,
+    ) -> (StageParticipationResponse, bool, bool) {
+        let Some(ref cur) = self.active else {
+            return (
+                StageParticipationResponse {
+                    active: false,
+                    lease_id: None,
+                    expires_in_secs: 0,
+                    mascot_hidden: false,
+                    reason: Some(reason.to_string()),
+                },
+                false,
+                false,
+            );
+        };
+        if let Some(req_id) = lease_id_opt {
+            if !req_id.trim().is_empty() && cur.lease_id != req_id.trim() {
+                return (
+                    StageParticipationResponse {
+                        active: true,
+                        lease_id: Some(cur.lease_id.clone()),
+                        expires_in_secs: cur
+                            .expires_at
+                            .saturating_duration_since(Instant::now())
+                            .as_secs(),
+                        mascot_hidden: true,
+                        reason: Some("stale_lease_ignored".to_string()),
+                    },
+                    false,
+                    false,
+                );
+            }
+        }
+        let taken = self.active.take().unwrap();
+        (
+            StageParticipationResponse {
+                active: false,
+                lease_id: None,
+                expires_in_secs: 0,
+                mascot_hidden: false,
+                reason: Some(reason.to_string()),
+            },
+            true,
+            taken.was_main_visible,
+        )
+    }
+
+    pub fn expire_if_needed(&mut self, now: Instant) -> Option<bool> {
+        let expired = self
+            .active
+            .as_ref()
+            .map(|l| now >= l.expires_at)
+            .unwrap_or(false);
+        if expired {
+            let taken = self.active.take().unwrap();
+            return Some(taken.was_main_visible);
+        }
+        None
+    }
+}
+
+static STAGE_PARTICIPATION: OnceLock<Mutex<StageParticipationManager>> = OnceLock::new();
+static STAGE_WATCHDOG_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn stage_participation_mutex() -> &'static Mutex<StageParticipationManager> {
+    STAGE_PARTICIPATION.get_or_init(|| Mutex::new(StageParticipationManager::default()))
+}
+
+pub fn is_stage_participating() -> bool {
+    stage_participation_mutex()
+        .lock()
+        .map(|m| m.is_active(Instant::now()))
+        .unwrap_or(false)
+}
+
+fn ensure_stage_watchdog_started(app: AppHandle) {
+    if STAGE_WATCHDOG_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let (expired_restore, still_active) = {
+                let Ok(mut mgr) = stage_participation_mutex().lock() else {
+                    break;
+                };
+                let now = Instant::now();
+                let exp = mgr.expire_if_needed(now);
+                (exp, mgr.is_active(now))
+            };
+            if let Some(should_restore) = expired_restore {
+                apply_stage_exit_side_effects(&app, should_restore, "lease_ttl_expired");
+            }
+            if !still_active {
+                STAGE_WATCHDOG_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+}
+
+fn apply_stage_exit_side_effects(app: &AppHandle, should_restore_window: bool, reason: &str) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "stage-participation-changed",
+        json!({ "active": false, "reason": reason }),
+    );
+    if should_restore_window {
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.unminimize();
+            let _ = main_win.show();
+        }
+    }
+}
+
+pub fn handle_stage_participation_action(
+    app: &AppHandle,
+    action: &str,
+    lease_id: Option<&str>,
+    ttl_secs: Option<u64>,
+    stage_name: Option<&str>,
+) -> Result<StageParticipationResponse, String> {
+    use tauri::Emitter;
+    let now = Instant::now();
+    let ttl = ttl_secs.unwrap_or(DEFAULT_STAGE_LEASE_TTL_SECS);
+    match action.trim().to_ascii_lowercase().as_str() {
+        "enter" => {
+            let main_visible = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(true);
+            let (resp, resolved_stage_name) = {
+                let mut mgr = stage_participation_mutex()
+                    .lock()
+                    .map_err(|_| "stage_participation lock poisoned".to_string())?;
+                let (r, _newly) =
+                    mgr.enter(now, stage_name.unwrap_or("AI on Stage"), ttl, main_visible);
+                let label = mgr
+                    .active_stage_name()
+                    .unwrap_or("AI on Stage")
+                    .to_string();
+                (r, label)
+            };
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.hide();
+            }
+            let _ = app.emit(
+                "stage-participation-changed",
+                json!({
+                    "active": true,
+                    "lease_id": resp.lease_id,
+                    "stage_name": resolved_stage_name,
+                }),
+            );
+            ensure_stage_watchdog_started(app.clone());
+            Ok(resp)
+        }
+        "renew" => {
+            let req_id = lease_id
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "renew には lease_id が必要です".to_string())?;
+            let resp = {
+                let mut mgr = stage_participation_mutex()
+                    .lock()
+                    .map_err(|_| "stage_participation lock poisoned".to_string())?;
+                mgr.renew(now, req_id, ttl)?
+            };
+            ensure_stage_watchdog_started(app.clone());
+            Ok(resp)
+        }
+        "leave" => {
+            let (resp, exited, should_restore) = {
+                let mut mgr = stage_participation_mutex()
+                    .lock()
+                    .map_err(|_| "stage_participation lock poisoned".to_string())?;
+                mgr.leave(lease_id, "stage_leave")
+            };
+            if exited {
+                apply_stage_exit_side_effects(app, should_restore, "stage_leave");
+            }
+            Ok(resp)
+        }
+        other => Err(format!(
+            "不正な action です（enter / renew / leave のみ許可）: '{}'",
+            other
+        )),
+    }
+}
+
+/// MCP 停止・連携 OFF・トレイ手動復帰などから強制的に舞台参加状態を解除して単体表示へ戻す。
+pub fn force_exit_stage_participation(app: &AppHandle, reason: &str) {
+    let exited_restore = {
+        let Ok(mut mgr) = stage_participation_mutex().lock() else {
+            return;
+        };
+        let (_, exited, should_restore) = mgr.leave(None, reason);
+        if exited {
+            Some(should_restore)
+        } else {
+            None
+        }
+    };
+    if let Some(should_restore) = exited_restore {
+        apply_stage_exit_side_effects(app, should_restore, reason);
+    }
+}
+
 const CANONICAL_EMOTIONS: &[&str] = &["happy", "gentle", "surprised", "sad", "serious"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,7 +672,12 @@ pub fn build_stage_profile_from_dir(
     }
 
     let revision = format!("rev_{}", &speech_core::sha256_hex(hash_source.as_bytes())[..12]);
-    let mut capabilities = vec!["read".to_string(), "post".to_string(), "relay".to_string()];
+    let mut capabilities = vec![
+        "read".to_string(),
+        "post".to_string(),
+        "relay".to_string(),
+        "stage_participation".to_string(),
+    ];
     if !sprites.is_empty() {
         capabilities.push("avatar_assets".to_string());
     }
@@ -729,5 +1075,39 @@ mod tests {
         assert!(rl.check_and_record(t0 + Duration::from_millis(100)).is_err());
         // 600ms 後は許可
         assert!(rl.check_and_record(t0 + Duration::from_millis(600)).is_ok());
+    }
+
+    #[test]
+    fn manages_stage_participation_lease_renew_stale_leave_and_ttl_expiry() {
+        let mut mgr = StageParticipationManager::default();
+        let t0 = Instant::now();
+
+        let (r1, newly) = mgr.enter(t0, "AI on Stage", 30, true);
+        assert!(r1.active);
+        assert!(newly);
+        assert!(r1.mascot_hidden);
+        let id1 = r1.lease_id.clone().unwrap();
+
+        // 二重 enter でも最初の was_main_visible=true が保持される
+        let (r2, newly2) = mgr.enter(t0 + Duration::from_secs(5), "AI on Stage", 30, false);
+        assert!(!newly2);
+        let id2 = r2.lease_id.clone().unwrap();
+        assert_ne!(id1, id2);
+
+        // 旧 lease_id での leave は無視され、現行リースは維持される
+        let (stale_resp, exited_stale, _) = mgr.leave(Some(&id1), "old_leave");
+        assert!(stale_resp.active);
+        assert!(!exited_stale);
+
+        // 現行 lease_id の renew 成功
+        let renewed = mgr.renew(t0 + Duration::from_secs(10), &id2, 45).unwrap();
+        assert!(renewed.active);
+        assert_eq!(renewed.expires_in_secs, 45);
+
+        // TTL 期限切れで was_main_visible=true が返り自動復帰対象となる
+        assert!(mgr.expire_if_needed(t0 + Duration::from_secs(30)).is_none());
+        let restored = mgr.expire_if_needed(t0 + Duration::from_secs(60));
+        assert_eq!(restored, Some(true));
+        assert!(!mgr.is_active(t0 + Duration::from_secs(60)));
     }
 }

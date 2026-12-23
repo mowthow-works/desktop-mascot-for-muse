@@ -4431,6 +4431,7 @@ async fn toggle_minimize_restore(app: AppHandle) -> Result<String, String> {
     let is_minimized = session.is_minimized().unwrap_or(false);
 
     if is_visible && is_focused && !is_minimized {
+        stage_bridge::force_exit_stage_participation(&app, "user_manual_restore");
         let _ = hide_session(app).await;
         Ok("mascot".to_string())
     } else if !is_visible {
@@ -4439,6 +4440,7 @@ async fn toggle_minimize_restore(app: AppHandle) -> Result<String, String> {
             let main_visible = main_win.is_visible().unwrap_or(false);
             let main_minimized = main_win.is_minimized().unwrap_or(false);
             if !main_visible || main_minimized {
+                stage_bridge::force_exit_stage_participation(&app, "user_manual_restore");
                 restore_mascot_window(&app, true).await;
                 return Ok("mascot".to_string());
             }
@@ -7707,6 +7709,10 @@ async fn update_mcp_config(
         }
     });
 
+    if !updated.mcp_enabled || !updated.stage_bridge_enabled {
+        stage_bridge::force_exit_stage_participation(&app, "stage_bridge_disabled");
+    }
+
     Ok(mcp_server::apply_config(
         &app,
         updated.mcp_enabled,
@@ -7714,6 +7720,11 @@ async fn update_mcp_config(
         updated.mcp_auth_token,
     )
     .await)
+}
+
+#[tauri::command]
+fn get_stage_participation_status() -> bool {
+    stage_bridge::is_stage_participating()
 }
 
 #[tauri::command]
@@ -8027,6 +8038,7 @@ pub fn run() {
                     "toggle_app" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            stage_bridge::force_exit_stage_participation(&app_clone, "user_manual_restore");
                             let _ = toggle_minimize_restore(app_clone).await;
                         });
                     }
@@ -8072,6 +8084,7 @@ pub fn run() {
                     "toggle_mascot" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            stage_bridge::force_exit_stage_participation(&app_clone, "user_manual_restore");
                             let _ = hide_session(app_clone.clone()).await;
                             restore_mascot_window(&app_clone, true).await;
                         });
@@ -8406,6 +8419,7 @@ pub fn run() {
             get_mcp_status,
             update_mcp_config,
             regenerate_mcp_token,
+            get_stage_participation_status,
             export_stage_manifest,
             check_stt_bridge_health,
             transcribe_stt_audio,

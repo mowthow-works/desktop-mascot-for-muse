@@ -4926,4 +4926,53 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(mascotBubble.classList.contains('hidden')).toBe(true);
     expect(unreadBadge.classList.contains('hidden')).toBe(true);
   });
+
+  it('Issue #145: 舞台参加中（stage-participation-changed）は単体吹き出し・未読バッジを抑止し、解除後も参加中の発言を再再生せず以降の新規発言のみ通常表示すること', async () => {
+    const { eventListeners, state } = bootMascotForChatTitle({ initialChatTitle: 'テスト会話' });
+    const mascotBubble = document.getElementById('mascot-bubble');
+    const mascotBubbleText = document.getElementById('mascot-bubble-text');
+    const unreadBadge = document.getElementById('unread-badge');
+
+    // 初期ベースライン同期
+    state.messages = [{ role: 'assistant', text: '初期メッセージ' }];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(150);
+    mascotBubble.classList.add('hidden');
+
+    // 1. 舞台参加イベント（active: true）受信
+    expect(typeof eventListeners['stage-participation-changed']).toBe('function');
+    eventListeners['stage-participation-changed']({
+      payload: { active: true, lease_id: 'lease_test01', stage_name: 'AI on Stage' },
+    });
+
+    // 2. 舞台参加中に新しい応答が届いても単体吹き出し・未読バッジは一切出ないこと
+    state.messages = [
+      { role: 'assistant', text: '初期メッセージ' },
+      { role: 'user', text: '舞台からのプロンプト' },
+      { role: 'assistant', text: '舞台上での返答（単体では非表示にしたい）' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
+
+    // 3. 舞台退出イベント（active: false）受信後も、参加中の返答は再再生されないこと
+    eventListeners['stage-participation-changed']({
+      payload: { active: false, reason: 'stage_leave' },
+    });
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+    // 4. 退出後の通常会話での新規応答は正常に吹き出し表示されること
+    state.messages = [
+      ...state.messages,
+      { role: 'user', text: 'おかえり' },
+      { role: 'assistant', text: 'ただいま、デスクトップに戻ったよ！' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(false);
+    expect(mascotBubbleText.textContent).toContain('ただいま、デスクトップに戻ったよ！');
+  });
 });

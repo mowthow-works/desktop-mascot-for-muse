@@ -384,6 +384,7 @@ pub async fn apply_config(
     }
 
     if !enabled {
+        crate::stage_bridge::force_exit_stage_participation(app, "mcp_stopped");
         if let Ok(mut rt) = runtime_mutex().lock() {
             rt.running = false;
             rt.port = port;
@@ -1018,6 +1019,7 @@ pub fn handle_tools_list_for(id: Value, stage_bridge_enabled: bool) -> Value {
     if stage_bridge_enabled {
         let profile_tool = format!("{}_get_stage_profile", spec.mcp_tool_prefix);
         let render_tool = format!("{}_render_speech", spec.mcp_tool_prefix);
+        let participation_tool = format!("{}_stage_participation", spec.mcp_tool_prefix);
         tools.push(json!({
             "name": profile_tool,
             "description": format!("AI on Stage 向けに {} の公開プロフィールと立ち絵・口パク画像セットを取得します（認証トークン・参照音声は含みません）。", spec.display_name),
@@ -1049,6 +1051,36 @@ pub fn handle_tools_list_for(id: Value, stage_bridge_enabled: bool) -> Value {
                     }
                 },
                 "required": ["text"]
+            }
+        }));
+        tools.push(json!({
+            "name": participation_tool,
+            "description": format!("AI on Stage への舞台参加リース（enter / renew / leave）を通知します。参加中は {} 単体マスコットを自律的に非表示にし、吹き出し・読み上げを抑止します（TTL 超過時は自動復帰）。", spec.display_name),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["enter", "renew", "leave"],
+                        "description": "enter: 舞台参加開始 / renew: リース延長 / leave: 舞台退席"
+                    },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "renew / leave 時に指定するリース ID"
+                    },
+                    "ttl_secs": {
+                        "type": "integer",
+                        "minimum": 15,
+                        "maximum": 120,
+                        "default": 45,
+                        "description": "リース有効秒数（未更新時は自動復帰）"
+                    },
+                    "stage_name": {
+                        "type": "string",
+                        "description": "参加先舞台名（例: AI on Stage）"
+                    }
+                },
+                "required": ["action"]
             }
         }));
     }
@@ -1284,6 +1316,7 @@ async fn handle_tools_call(app: &AppHandle, id: Value, params: &Value) -> Value 
     let reply_tool = format!("{}_get_reply", spec.mcp_tool_prefix);
     let profile_tool = format!("{}_get_stage_profile", spec.mcp_tool_prefix);
     let render_tool = format!("{}_render_speech", spec.mcp_tool_prefix);
+    let participation_tool = format!("{}_stage_participation", spec.mcp_tool_prefix);
 
     if tool_name == send_tool {
         handle_send_message_tool(app, id, &args).await
@@ -1329,6 +1362,27 @@ async fn handle_tools_call(app: &AppHandle, id: Value, params: &Value) -> Value 
             Ok(rendered) => match serde_json::to_string(&rendered) {
                 Ok(json_text) => jsonrpc_tool_text(id, json_text, false),
                 Err(e) => jsonrpc_tool_text(id, format!("render serialize error: {}", e), true),
+            },
+            Err(e) => jsonrpc_tool_text(id, e, true),
+        }
+    } else if tool_name == participation_tool {
+        if !load_config_internal(app).stage_bridge_enabled {
+            return jsonrpc_tool_text(
+                id,
+                "AI on Stage 連携が無効です。設定画面の「MCP サーバー連携」で AI on Stage 連携を有効にしてください。".to_string(),
+                true,
+            );
+        }
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let lease_id = args.get("lease_id").and_then(|v| v.as_str());
+        let ttl_secs = args.get("ttl_secs").and_then(|v| v.as_u64());
+        let stage_name = args.get("stage_name").and_then(|v| v.as_str());
+        match crate::stage_bridge::handle_stage_participation_action(
+            app, action, lease_id, ttl_secs, stage_name,
+        ) {
+            Ok(resp) => match serde_json::to_string(&resp) {
+                Ok(json_text) => jsonrpc_tool_text(id, json_text, false),
+                Err(e) => jsonrpc_tool_text(id, format!("participation serialize error: {}", e), true),
             },
             Err(e) => jsonrpc_tool_text(id, e, true),
         }
@@ -2152,9 +2206,10 @@ mod tests {
 
         let list_stage = handle_tools_list_for(json!(3), true);
         let stage_tools = list_stage["result"]["tools"].as_array().unwrap();
-        assert_eq!(stage_tools.len(), 4);
+        assert_eq!(stage_tools.len(), 5);
         assert_eq!(stage_tools[2]["name"], "muse_get_stage_profile");
         assert_eq!(stage_tools[3]["name"], "muse_render_speech");
+        assert_eq!(stage_tools[4]["name"], "muse_stage_participation");
     }
 
     #[test]
