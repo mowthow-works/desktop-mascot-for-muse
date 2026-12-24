@@ -301,13 +301,23 @@ pub fn handle_stage_participation_action(
             let main_visible = app
                 .get_webview_window("main")
                 .and_then(|w| w.is_visible().ok())
-                .unwrap_or(true);
+                .unwrap_or(false);
+            let session_visible = app
+                .get_webview_window("session")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            // セッション画面表示中に舞台へ参加した場合も、離脱時に単体マスコットへ戻れるよう true として記録
+            let was_visible_for_restore = main_visible || session_visible;
             let (resp, resolved_stage_name) = {
                 let mut mgr = stage_participation_mutex()
                     .lock()
                     .map_err(|_| "stage_participation lock poisoned".to_string())?;
-                let (r, _newly) =
-                    mgr.enter(now, stage_name.unwrap_or("AI on Stage"), ttl, main_visible);
+                let (r, _newly) = mgr.enter(
+                    now,
+                    stage_name.unwrap_or("AI on Stage"),
+                    ttl,
+                    was_visible_for_restore,
+                );
                 let label = mgr
                     .active_stage_name()
                     .unwrap_or("AI on Stage")

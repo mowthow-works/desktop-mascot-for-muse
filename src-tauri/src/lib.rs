@@ -1491,9 +1491,11 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                         let is_minimized = s.is_minimized().unwrap_or(false);
                         let is_visible = s.is_visible().unwrap_or(false);
                         if !is_focused || is_minimized || !is_visible {
-                            if let Some(main_win) = h.get_webview_window("main") {
-                                if !main_win.is_visible().unwrap_or(false) {
-                                    restore_mascot_window(&h, false).await;
+                            if !stage_bridge::is_stage_participating() {
+                                if let Some(main_win) = h.get_webview_window("main") {
+                                    if !main_win.is_visible().unwrap_or(false) {
+                                        restore_mascot_window(&h, false).await;
+                                    }
                                 }
                             }
                         }
@@ -4251,6 +4253,11 @@ fn launch_other_provider(app: AppHandle) -> Result<(), String> {
 }
 
 async fn restore_mascot_window(app: &AppHandle, focus: bool) {
+    // 舞台参加リース中はバックグラウンドイベント等から勝手に単体マスコットを再表示しない
+    // （トレイ操作・ホットキー等の明示的な手動復帰は事前に force_exit_stage_participation を呼ぶ）
+    if stage_bridge::is_stage_participating() {
+        return;
+    }
     if let Some(main_win) = app.get_webview_window("main") {
         let mut cfg = load_config_internal(app);
         if cfg.size_mode != "mascot" {
@@ -4398,7 +4405,10 @@ async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
         let _ = session.hide();
 
         // セッション非表示時はマスコットモードを表示（位置をリセットせず既存位置で復元）
-        restore_mascot_window(&app, true).await;
+        // ただし舞台参加リース中は単体マスコットを再表示しない
+        if !stage_bridge::is_stage_participating() {
+            restore_mascot_window(&app, true).await;
+        }
 
         let title = session.title().ok();
         let url = session.url().ok().map(|u| u.to_string());
