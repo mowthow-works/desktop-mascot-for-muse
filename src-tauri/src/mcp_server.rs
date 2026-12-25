@@ -63,6 +63,8 @@ pub struct McpJob {
     pub sent_text_chars: usize,
     pub early_stall_warned: bool,
     pub observed_generating: bool,
+    /// 送信登録から最初に生成中（working / stopボタン等）を検知した経過秒（Issue #146）
+    pub first_working_elapsed_secs: Option<u64>,
     pub pre_send_gap_secs: u64,
     pub noactivate_wake_attempted: bool,
     pub status: JobStatus,
@@ -1049,6 +1051,14 @@ pub enum CompletionEval {
     Completed(String),
 }
 
+/// 初回 `working` 検知時刻と完了経過秒から、ログ出力用の `(first_working_secs, gen_secs)` を整形する（Issue #146）。
+fn format_job_working_metrics(first_working_secs: Option<u64>, total_elapsed_secs: u64) -> (String, String) {
+    match first_working_secs {
+        Some(fw) => (fw.to_string(), total_elapsed_secs.saturating_sub(fw).to_string()),
+        None => ("none".to_string(), "none".to_string()),
+    }
+}
+
 pub fn format_delivery_unconfirmed_error(
     provider_name: &str,
     delivery_status: &str,
@@ -1111,6 +1121,9 @@ pub fn evaluate_reply_completion_at(
     let is_busy = is_busy_avatar_state(avatar_state) || meta.is_generating.unwrap_or(false);
     if is_busy {
         job.observed_generating = true;
+        if job.first_working_elapsed_secs.is_none() {
+            job.first_working_elapsed_secs = Some(elapsed_secs);
+        }
     }
 
     let delivery_status = meta
@@ -1473,6 +1486,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         sent_text_chars,
         early_stall_warned: false,
         observed_generating: false,
+        first_working_elapsed_secs: None,
         pre_send_gap_secs,
         noactivate_wake_attempted: pre_send_wake_attempted,
         status: JobStatus::Pending,
@@ -1657,14 +1671,23 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         {
             if let Ok(meta) = serde_json::from_value::<BridgeMessagesMeta>(meta_val) {
                 let meta_is_gen = meta.is_generating.unwrap_or(false);
-                let eval_outcome: Option<(CompletionEval, usize, u64, bool, u64)> =
+                let eval_outcome: Option<(CompletionEval, usize, u64, bool, u64, Option<u64>, Option<u64>)> =
                     if let Ok(mut store) = job_store_mutex().lock() {
                         if let Some(job) = store.jobs.get_mut(&target_job_id) {
                             let elapsed = job.sent_at.elapsed().as_secs();
                             let sent_chars = job.sent_text_chars;
                             let wake_attempted = job.noactivate_wake_attempted;
                             let gap_secs = job.pre_send_gap_secs;
+                            let prev_first_working = job.first_working_elapsed_secs;
                             let ev = evaluate_reply_completion_at(job, &meta, &last_state, elapsed);
+                            let new_first_working = job.first_working_elapsed_secs;
+                            let working_just_detected =
+                                prev_first_working.is_none() && new_first_working.is_some();
+                            let working_log_secs = if working_just_detected {
+                                new_first_working
+                            } else {
+                                None
+                            };
                             match &ev {
                                 CompletionEval::Completed(reply_text) => {
                                     job.status = JobStatus::Completed;
@@ -1699,7 +1722,15 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 CompletionEval::EarlyStallWarning { .. }
                                 | CompletionEval::Waiting => {}
                             }
-                            Some((ev, sent_chars, elapsed, wake_attempted, gap_secs))
+                            Some((
+                                ev,
+                                sent_chars,
+                                elapsed,
+                                wake_attempted,
+                                gap_secs,
+                                working_log_secs,
+                                new_first_working,
+                            ))
                         } else {
                             None
                         }
@@ -1707,19 +1738,50 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                         None
                     };
 
-                if let Some((ev, sent_chars, elapsed, wake_attempted, gap_secs)) = eval_outcome {
+                if let Some((
+                    ev,
+                    sent_chars,
+                    elapsed,
+                    wake_attempted,
+                    gap_secs,
+                    working_just_secs,
+                    first_working_secs,
+                )) = eval_outcome
+                {
                     let is_focused = session.is_focused().unwrap_or(false);
+                    let provider_key = provider::current_provider().key;
+                    if let Some(fw_secs) = working_just_secs {
+                        crate::append_recovery_log(
+                            app,
+                            "mcp_job_working",
+                            &format!(
+                                "provider={}, job_id={}, chars={}, first_working_secs={}, last_state={}, is_gen={}, focused={}",
+                                provider_key,
+                                target_job_id,
+                                sent_chars,
+                                fw_secs,
+                                last_state,
+                                meta_is_gen,
+                                is_focused
+                            ),
+                        );
+                    }
                     match ev {
                         CompletionEval::Completed(reply_text) => {
+                            let (fw_str, gen_str) =
+                                format_job_working_metrics(first_working_secs, elapsed);
                             crate::append_recovery_log(
                                 app,
                                 "mcp_job_completed",
                                 &format!(
-                                    "job_id={}, chars={}, reply_chars={}, elapsed_secs={}, focused={}",
+                                    "provider={}, job_id={}, chars={}, reply_chars={}, elapsed_secs={}, first_working_secs={}, gen_secs={}, focused={}",
+                                    provider_key,
                                     target_job_id,
                                     sent_chars,
                                     reply_text.chars().count(),
                                     elapsed,
+                                    fw_str,
+                                    gen_str,
                                     is_focused
                                 ),
                             );
@@ -1844,6 +1906,32 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                         "stall_warning",
                                     );
                                 }
+                            } else {
+                                let skip_reason = crate::classify_wake_skip_reason(
+                                    wake_attempted,
+                                    gap_secs,
+                                    crate::NO_ACTIVATE_WAKE_STALL_GAP_SECS,
+                                    is_visible,
+                                    is_minimized,
+                                    fullscreen_busy,
+                                )
+                                .unwrap_or("unknown");
+                                crate::append_recovery_log(
+                                    app,
+                                    "noactivate_wake_skipped",
+                                    &format!(
+                                        "phase=stall_warning, provider={}, job_id={}, reason={}, gap_secs={}, threshold_secs={}, visible={}, minimized={}, focused={}, fullscreen={}",
+                                        provider_key,
+                                        target_job_id,
+                                        skip_reason,
+                                        gap_secs,
+                                        crate::NO_ACTIVATE_WAKE_STALL_GAP_SECS,
+                                        is_visible,
+                                        is_minimized,
+                                        is_focused,
+                                        fullscreen_busy
+                                    ),
+                                );
                             }
                             crate::append_recovery_log(
                                 app,
@@ -1937,6 +2025,7 @@ mod tests {
             sent_text_chars: 120,
             early_stall_warned: false,
             observed_generating: false,
+            first_working_elapsed_secs: None,
             pre_send_gap_secs: 0,
             noactivate_wake_attempted: false,
             status: JobStatus::Pending,
@@ -2575,5 +2664,9 @@ mod tests {
             evaluate_reply_completion_at(&mut job_stop_btn, &meta_stop_btn, "idle", 75),
             CompletionEval::Waiting
         );
+        // Issue #146: 初回 working 検知秒は最初に検知した値で固定され、以降の再評価で上書きされないこと
+        assert_eq!(job_stop_btn.first_working_elapsed_secs, Some(25));
+        assert_eq!(format_job_working_metrics(Some(25), 75), ("25".to_string(), "50".to_string()));
+        assert_eq!(format_job_working_metrics(None, 12), ("none".to_string(), "none".to_string()));
     }
 }

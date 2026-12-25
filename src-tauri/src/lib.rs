@@ -2897,6 +2897,29 @@ pub(crate) fn should_wake_on_stall_warning(
         && gap_secs >= NO_ACTIVATE_WAKE_STALL_GAP_SECS
 }
 
+/// 一時可視化ウェイク（SW_SHOWNOACTIVATE）をスキップした理由を返す純粋判定（Issue #146）。
+/// `None` のときはウェイク対象。
+pub(crate) fn classify_wake_skip_reason(
+    already_attempted: bool,
+    gap_secs: u64,
+    min_gap_secs: u64,
+    is_visible: bool,
+    is_minimized: bool,
+    is_user_busy_fullscreen: bool,
+) -> Option<&'static str> {
+    if already_attempted {
+        Some("already_attempted")
+    } else if is_user_busy_fullscreen {
+        Some("user_busy_fullscreen")
+    } else if is_visible && !is_minimized {
+        Some("already_visible")
+    } else if gap_secs < min_gap_secs {
+        Some("gap_below_threshold")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn should_restore_window_after_wake(
     was_visible: bool,
     was_minimized: bool,
@@ -3262,6 +3285,32 @@ pub(crate) async fn send_message_via_bridge_with_diag(
         if wake_restore.is_some() {
             tokio::time::sleep(Duration::from_millis(NO_ACTIVATE_WAKE_SETTLE_DELAY_MS)).await;
         }
+    } else {
+        let skip_reason = classify_wake_skip_reason(
+            false,
+            gap_secs,
+            NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS,
+            is_visible,
+            is_minimized,
+            fullscreen_busy,
+        )
+        .unwrap_or("unknown");
+        append_recovery_log(
+            app,
+            "noactivate_wake_skipped",
+            &format!(
+                "phase=pre_send, provider={}, trigger={}, reason={}, gap_secs={}, threshold_secs={}, visible={}, minimized={}, focused={}, fullscreen={}",
+                provider_key,
+                trigger,
+                skip_reason,
+                gap_secs,
+                NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS,
+                is_visible,
+                is_minimized,
+                is_focused,
+                fullscreen_busy
+            ),
+        );
     }
 
     let bridge_started = Instant::now();
@@ -10100,6 +10149,13 @@ mod tests {
         assert_eq!(should_restore_window_after_wake(true, false, false, false, false), None);
         assert_eq!(should_restore_window_after_wake(false, true, false, true, false), None);
         assert_eq!(should_restore_window_after_wake(false, true, true, true, true), None);
+
+        // Issue #146: ウェイクスキップ理由の分類（既存条件と完全一致）
+        assert_eq!(classify_wake_skip_reason(true, 900, 600, false, true, false), Some("already_attempted"));
+        assert_eq!(classify_wake_skip_reason(false, 900, 600, false, true, true), Some("user_busy_fullscreen"));
+        assert_eq!(classify_wake_skip_reason(false, 900, 600, true, false, false), Some("already_visible"));
+        assert_eq!(classify_wake_skip_reason(false, 120, 600, false, true, false), Some("gap_below_threshold"));
+        assert_eq!(classify_wake_skip_reason(false, 900, 600, false, true, false), None);
     }
 
     #[test]
