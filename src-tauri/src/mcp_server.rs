@@ -1842,6 +1842,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
             if let Ok(meta) = serde_json::from_value::<BridgeMessagesMeta>(meta_val) {
                 let meta_is_gen = meta.is_generating.unwrap_or(false);
                 let stop_diag_str = meta.stop_button_diag.as_deref().unwrap_or("none");
+                let delivery_str = meta.delivery_status.as_deref().unwrap_or("ok");
                 let eval_outcome: Option<(CompletionEval, usize, u64, bool, u64, Option<u64>, Option<u64>, bool)> =
                     if let Ok(mut store) = job_store_mutex().lock() {
                         if let Some(job) = store.jobs.get_mut(&target_job_id) {
@@ -1956,12 +1957,13 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                             app,
                             "mcp_job_idle_gen_suspect",
                             &format!(
-                                "provider={}, job_id={}, elapsed_secs={}, last_state={}, is_gen={}, stop_diag={}, focused={}",
+                                "provider={}, job_id={}, elapsed_secs={}, last_state={}, is_gen={}, delivery={}, stop_diag={}, focused={}",
                                 provider_key,
                                 target_job_id,
                                 elapsed,
                                 last_state,
                                 meta_is_gen,
+                                delivery_str,
                                 stop_diag_str,
                                 is_focused
                             ),

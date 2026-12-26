@@ -1351,8 +1351,12 @@ const museAdapter = {
         if (!isVisibleEl(node)) continue;
         if (node.classList && node.classList.contains('sr-only')) continue;
         if (bubbleEl && (node === bubbleEl || bubbleEl.contains(node) || node.contains(bubbleEl))) continue;
-        // 葉に近い短いステータス要素を優先抽出
-        if (node.children && node.children.length > 0) continue;
+        // 葉要素、またはテキスト系子要素を持たない（アイコン<svg>のみ等）短いステータス要素を抽出（Issue #147）
+        const hasTextChildren =
+          node.children && node.children.length > 0 &&
+          typeof node.querySelector === 'function' &&
+          !!node.querySelector('span, div, p, small, footer, button');
+        if (hasTextChildren) continue;
         const txt = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
         if (txt && txt.length <= 80) {
           statusSnippets.push(txt);
@@ -1371,9 +1375,15 @@ const museAdapter = {
         }
       }
 
-      // 3) 直後の兄弟要素が別メッセージでない場合（吹き出し直下フッターが兄弟に置かれる構造）
-      const nextSib = lastUserEl.nextElementSibling;
-      if (nextSib && !els.includes(nextSib) && isVisibleEl(nextSib)) {
+      // 3) 直後の兄弟要素（および親要素直後の兄弟要素）が別メッセージでない場合（吹き出し直下フッターが外側に置かれる構造・Issue #147）
+      const siblingCandidates = [
+        lastUserEl.nextElementSibling,
+        lastUserEl.parentElement ? lastUserEl.parentElement.nextElementSibling : null
+      ];
+      for (const nextSib of siblingCandidates) {
+        if (!nextSib || !isVisibleEl(nextSib)) continue;
+        if (els.includes(nextSib)) continue;
+        if (els.some(m => m && nextSib.contains && nextSib.contains(m))) continue;
         const sibText = (nextSib.innerText || nextSib.textContent || '').replace(/\s+/g, ' ').trim();
         if (sibText && sibText.length <= 80) {
           statusSnippets.push(sibText);

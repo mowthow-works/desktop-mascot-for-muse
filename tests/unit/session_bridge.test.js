@@ -1249,4 +1249,58 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(metaActive.stop_button_diag).toContain('same_form=true');
     expect(metaActive.stop_button_diag).toContain('has_send=true');
   });
+
+  it('Issue #147 A: 配信が確認されていません がアイコン付き要素や親兄弟フッターにある場合も即 unconfirmed を返すこと（本文内は除外）', async () => {
+    const defineInnerText = (el, text) => {
+      Object.defineProperty(el, 'innerText', { value: text, configurable: true });
+    };
+
+    // 1. 親要素の直後兄弟にフッターがある構造（停止ボタンが同時に残っていても検知）
+    document.body.innerHTML = `
+      <main>
+        <div class="msg-row">
+          <div class="group/msg">
+            <span class="sr-only">自分:</span>
+            <div class="prose">テスト送信本文</div>
+          </div>
+        </div>
+        <div class="delivery-footer">配信が確認されていません</div>
+        <form>
+          <textarea placeholder="メッセージを入力"></textarea>
+          <button aria-label="停止">停止</button>
+        </form>
+      </main>
+    `;
+    defineInnerText(document.querySelector('.prose'), 'テスト送信本文');
+    const metaSib = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaSib.delivery_status).toBe('unconfirmed');
+    expect(metaSib.delivery_detail).toContain('配信が確認されていません');
+
+    // 2. アイコン(<svg>)付きの要素内にある構造
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg">
+          <span class="sr-only">自分:</span>
+          <div class="prose">テスト送信本文</div>
+          <div class="status-with-icon"><svg></svg>配信が確認されていません</div>
+        </div>
+      </main>
+    `;
+    defineInnerText(document.querySelector('.prose'), 'テスト送信本文');
+    const metaIcon = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaIcon.delivery_status).toBe('unconfirmed');
+
+    // 3. 吹き出し本文（.prose）内に書かれた場合は誤爆しないこと
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg">
+          <span class="sr-only">自分:</span>
+          <div class="prose">配信が確認されていませんという文字をテスト中</div>
+        </div>
+      </main>
+    `;
+    defineInnerText(document.querySelector('.prose'), '配信が確認されていませんという文字をテスト中');
+    const metaBody = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaBody.delivery_status).toBe('ok');
+  });
 });
