@@ -108,15 +108,48 @@ function queryAllFirst(candidates, root = document) {
 }
 
 /**
- * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63)
- * "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ * 要素自身および全祖先が可視状態かを確認する（Issue #147）
+ */
+function isElementAncestorVisible(el) {
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(cur) : null;
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (style.opacity !== '' && parseFloat(style.opacity) === 0) return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+/**
+ * 入力欄（composer）と無関係なナビ/サイドバー/ヘッダー/ダイアログ内のボタンか判定する（Issue #147）
+ */
+function isUnrelatedStopButtonContainer(btn, chatInput) {
+  const container = typeof btn.closest === 'function'
+    ? btn.closest('nav, aside, header, [role="menu"], [role="listbox"], [role="dialog"]')
+    : null;
+  if (!container) return false;
+  if (chatInput && typeof container.contains === 'function' && container.contains(chatInput)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63, #147)
+ * - "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ * - 不可視の祖先要素や入力欄外のナビ/サイドバー/ヘッダー/ダイアログ内ボタンを除外する。
  */
 function findActiveStopButton() {
+  const { el: chatInput } = queryFirst(SELECTORS.chatInput);
   const buttons = document.querySelectorAll('button[aria-label], button[title]');
   for (const btn of buttons) {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.hidden) continue;
-    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(btn) : null;
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+    if (!isElementAncestorVisible(btn)) continue;
+    if (isUnrelatedStopButtonContainer(btn, chatInput)) continue;
     const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`.trim();
     if (!label) continue;
     if (/停止/.test(label) || /(?:^|[\s_-])stop(?:$|[\s_-])/i.test(label)) {
@@ -791,13 +824,12 @@ const museAdapter = {
   },
 
   /**
-   * アバター状態（State）のリアルタイム判定 (Issue #10)
-   * Muse本体のアバターコンポーネントのステータスおよび再生中の動画Blobサイズから直接一致させる
+   * アバター状態（State）のリアルタイム判定 (Issue #10, #148)
+   * Muse本体のアバターコンポーネント（React Fiber）およびアバター直下の正規ステータステキストから判定する。
+   * カスタムアバター環境で誤判定を引き起こす動画Blobバイトサイズ帯推定は廃止済み (Issue #148)。
    */
   async getAvatarState() {
     try {
-      window.__MUSE_BLOB_STATE_MAP__ = window.__MUSE_BLOB_STATE_MAP__ || {};
-
       const v =
         document.querySelector('video[data-hatch-media-owner="avatar-layer"][data-hatch-avatar-slot="current"]') ||
         document.querySelector('video[data-hatch-media-owner="avatar-layer"]') ||
@@ -979,59 +1011,8 @@ const museAdapter = {
 
       const textMappedState = mapStatusTextToState(statusText);
 
-      // 4. 再生中の <video src="blob:..."> のバイトサイズから 5 種類の MP4 を 100% 特定
-      //    - waking.mp4:             262,753 bytes
-      //    - working.mp4:            369,723 bytes
-      //    - making_something.mp4:   406,030 bytes
-      //    - idle.mp4:               564,061 bytes
-      //    - milestone_level_up.mp4: 595,491 bytes
-      const currentBlob = v ? (v.currentSrc || v.src || '') : '';
-      if (currentBlob && currentBlob.startsWith('blob:')) {
-        if (!window.__MUSE_BLOB_STATE_MAP__[currentBlob]) {
-          try {
-            const resp = await fetch(currentBlob);
-            if (resp.ok) {
-              const blob = await resp.blob();
-              const size = blob.size;
-              let detected = 'idle';
-              if (size > 0 && size < 310000) {
-                detected = 'waking';
-              } else if (size >= 310000 && size < 390000) {
-                detected = 'working';
-              } else if (size >= 390000 && size < 480000) {
-                detected = 'making_something';
-              } else if (size >= 480000 && size < 580000) {
-                detected = 'idle';
-              } else if (size >= 580000) {
-                detected = 'milestone_level_up';
-              }
-              window.__MUSE_BLOB_STATE_MAP__[currentBlob] = { state: detected, size };
-            }
-          } catch (_) {}
-        }
-
-        const cached = window.__MUSE_BLOB_STATE_MAP__[currentBlob];
-        if (cached && cached.state) {
-          // 動画Blobが idle でも、アバター直下の正規ステータス要素(statusEl)が明確に稼働中を示している場合のみ優先 (Issue #77)
-          if (cached.state === 'idle' && statusEl && textMappedState && textMappedState !== 'idle') {
-            return {
-              state: textMappedState,
-              blobSize: cached.size,
-              statusText,
-              chat_title: chatTitle,
-              source: 'xpath_status_override'
-            };
-          }
-          return {
-            state: cached.state,
-            blobSize: cached.size,
-            statusText,
-            chat_title: chatTitle,
-            source: 'blob_size'
-          };
-        }
-      }
-
+      // カスタムアバター環境では動画Blobバイトサイズが利用者ごとに異なり誤判定（making_something 張り付き等）
+      // を引き起こすため、Blobサイズ帯による状態推定は廃止し、Fiber → 正規ステータステキスト → idle で判定する (Issue #148)。
       if (textMappedState) {
         return { state: textMappedState, statusText, chat_title: chatTitle, source: 'xpath_status' };
       }
@@ -1291,8 +1272,12 @@ const museAdapter = {
         if (!isVisibleEl(node)) continue;
         if (node.classList && node.classList.contains('sr-only')) continue;
         if (bubbleEl && (node === bubbleEl || bubbleEl.contains(node) || node.contains(bubbleEl))) continue;
-        // 葉に近い短いステータス要素を優先抽出
-        if (node.children && node.children.length > 0) continue;
+        // 葉要素、またはテキスト系子要素を持たない（アイコン<svg>のみ等）短いステータス要素を抽出（Issue #147）
+        const hasTextChildren =
+          node.children && node.children.length > 0 &&
+          typeof node.querySelector === 'function' &&
+          !!node.querySelector('span, div, p, small, footer, button');
+        if (hasTextChildren) continue;
         const txt = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
         if (txt && txt.length <= 80) {
           statusSnippets.push(txt);
@@ -1311,9 +1296,15 @@ const museAdapter = {
         }
       }
 
-      // 3) 直後の兄弟要素が別メッセージでない場合（吹き出し直下フッターが兄弟に置かれる構造）
-      const nextSib = lastUserEl.nextElementSibling;
-      if (nextSib && !els.includes(nextSib) && isVisibleEl(nextSib)) {
+      // 3) 直後の兄弟要素（および親要素直後の兄弟要素）が別メッセージでない場合（吹き出し直下フッターが外側に置かれる構造・Issue #147）
+      const siblingCandidates = [
+        lastUserEl.nextElementSibling,
+        lastUserEl.parentElement ? lastUserEl.parentElement.nextElementSibling : null
+      ];
+      for (const nextSib of siblingCandidates) {
+        if (!nextSib || !isVisibleEl(nextSib)) continue;
+        if (els.includes(nextSib)) continue;
+        if (els.some(m => m && nextSib.contains && nextSib.contains(m))) continue;
         const sibText = (nextSib.innerText || nextSib.textContent || '').replace(/\s+/g, ' ').trim();
         if (sibText && sibText.length <= 80) {
           statusSnippets.push(sibText);
