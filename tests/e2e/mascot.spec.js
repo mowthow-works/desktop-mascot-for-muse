@@ -2250,4 +2250,93 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     });
     expect(transitionDur).toBe('0s');
   });
+
+  test('Issue #136 Phase 1: 待機状態スレッド名バッジが通常サイズ・小サイズで省略表示＆アバター位置ブレゼロで表示されること', async ({ page }) => {
+    const longTitle = 'Issue #136 長いスレッド名でも1行省略されてレイアウトが崩れないことの確認用タイトル';
+    await page.addInitScript((initialTitle) => {
+      window.__MOCK_AVATAR_STATE__ = {
+        state: 'idle',
+        statusText: '待機中',
+        chat_title: initialTitle,
+      };
+    }, longTitle);
+
+    await page.goto('/index.html');
+    await expect(page.locator('body')).toHaveClass(/mode-mascot/);
+
+    const badge = page.locator('#avatar-thread-badge');
+    const avatarContainer = page.locator('#avatar-container');
+    const beforeBox = await avatarContainer.boundingBox();
+    expect(beforeBox).not.toBeNull();
+
+    await page.evaluate(async () => {
+      await syncAvatarStateWithMuse();
+    });
+
+    await expect(badge).toBeVisible();
+    await expect(badge).toHaveAttribute('title', longTitle);
+
+    const metrics = await badge.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        whiteSpace: cs.whiteSpace,
+        overflow: cs.overflow,
+        textOverflow: cs.textOverflow,
+        clientWidth: el.clientWidth,
+        scrollWidth: el.scrollWidth,
+      };
+    });
+    expect(metrics.whiteSpace).toBe('nowrap');
+    expect(metrics.overflow).toBe('hidden');
+    expect(metrics.textOverflow).toBe('ellipsis');
+    expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth);
+
+    const afterBox = await avatarContainer.boundingBox();
+    expect(afterBox.x).toBe(beforeBox.x);
+    expect(afterBox.y).toBe(beforeBox.y);
+
+    await page.screenshot({
+      path: 'test-results/issue136_standard.png',
+    });
+
+    // 小サイズ（scale: small）でも崩れず表示されること
+    await page.evaluate(() => {
+      document.body.classList.remove('scale-standard', 'scale-large');
+      document.body.classList.add('scale-small');
+    });
+    await expect(badge).toBeVisible();
+    await page.screenshot({
+      path: 'test-results/issue136_small.png',
+    });
+
+    // Issue #139 回帰: 長いアバター名＋長いモデル名（メガネ秘書 + Hydrogen）でも折り返し・省略されず上下同幅で収まること
+    await page.evaluate(() => {
+      document.body.classList.remove('scale-small', 'scale-large');
+      document.body.classList.add('scale-standard');
+      const nameEl = document.getElementById('avatar-name-text');
+      const limitEl = document.getElementById('avatar-limit-badge');
+      if (nameEl) nameEl.textContent = 'メガネ秘書サブ担当です';
+      if (limitEl) limitEl.textContent = 'Hydrogen';
+    });
+    const hydrogenMetrics = await page.evaluate(() => {
+      const nameWrap = document.getElementById('avatar-name');
+      const nameText = document.getElementById('avatar-name-text');
+      const threadBadge = document.getElementById('avatar-thread-badge');
+      const nwRect = nameWrap.getBoundingClientRect();
+      const ntRect = nameText.getBoundingClientRect();
+      const tbRect = threadBadge.getBoundingClientRect();
+      return {
+        nameWrapWidth: Math.round(nwRect.width),
+        threadBadgeWidth: Math.round(tbRect.width),
+        nameTextHeight: Math.round(ntRect.height),
+        nameTextOverflowing: nameText.scrollWidth > nameText.clientWidth + 1,
+      };
+    });
+    expect(hydrogenMetrics.nameTextOverflowing).toBe(false);
+    expect(hydrogenMetrics.nameTextHeight).toBeLessThanOrEqual(22);
+    expect(Math.abs(hydrogenMetrics.nameWrapWidth - hydrogenMetrics.threadBadgeWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({
+      path: 'test-results/issue139_hydrogen.png',
+    });
+  });
 });

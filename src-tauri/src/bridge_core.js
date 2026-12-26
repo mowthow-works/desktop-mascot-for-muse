@@ -289,6 +289,22 @@
       return adapter.inspectReloadSafety();
     },
 
+    async listThreads(options = {}) {
+      const adapter = getAdapter();
+      if (!adapter || typeof adapter.listThreads !== 'function') {
+        return { status: 'unsupported', threads: [], currentTitle: null };
+      }
+      return adapter.listThreads(options);
+    },
+
+    async switchThread(id, options = {}) {
+      const adapter = getAdapter();
+      if (!adapter || typeof adapter.switchThread !== 'function') {
+        return { success: false, reason: 'unsupported' };
+      }
+      return adapter.switchThread(id, options);
+    },
+
     /**
      * Title Bridge アクション実行ディスパッチャー（Fail-Closed）
      */
@@ -336,6 +352,20 @@
               break;
             case 'fetch_limit':
               result = await this.fetchUsageLimit(!!args?.passiveOnly, args?.options);
+              break;
+            case 'list_threads':
+              if (typeof this.listThreads !== 'function') {
+                result = { status: 'unsupported', threads: [], currentTitle: null };
+              } else {
+                result = await this.listThreads(args?.options);
+              }
+              break;
+            case 'switch_thread':
+              if (typeof this.switchThread !== 'function') {
+                result = { success: false, reason: 'unsupported' };
+              } else {
+                result = await this.switchThread(args?.id, args?.options);
+              }
               break;
             default:
               handled = false;

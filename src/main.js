@@ -98,6 +98,11 @@ const mascotBubbleOptions = document.getElementById('mascot-bubble-options');
 const mascotInputBar = document.getElementById('mascot-input-bar');
 const mascotInputChatHeaderEl = document.getElementById('mascot-input-chat-header');
 const mascotInputChatNameEl = document.getElementById('mascot-input-chat-name');
+const avatarThreadBadgeEl = document.getElementById('avatar-thread-badge');
+const mascotThreadPopoverEl = document.getElementById('mascot-thread-popover');
+const mascotThreadPopoverListEl = document.getElementById('mascot-thread-popover-list');
+const mascotThreadPopoverStatusEl = document.getElementById('mascot-thread-popover-status');
+const btnThreadPopoverClose = document.getElementById('btn-thread-popover-close');
 const mascotInputField = document.getElementById('mascot-input-field');
 const btnMascotInputSend = document.getElementById('btn-mascot-input-send');
 const btnMascotInputMic = document.getElementById('btn-mascot-input-mic');
@@ -199,6 +204,14 @@ let currentUpdateBubbleVersion = null;
 let currentUpdateInfo = null;
 let currentChatTitle = null; // セッション WebView から同期された現在のチャット名 (Issue #94)
 let bubbleSnapshotChatTitle = null; // 表示中の吹き出し本文に紐付くスナップショットチャット名 (Issue #94)
+let threadBadgeHighlightTimer = null;
+const THREAD_BADGE_HIGHLIGHT_MS = 1200;
+let isThreadPopoverOpen = false;
+let isSwitchingThread = false;
+let threadPopoverLoadSeq = 0;
+let threadBadgePointerDownPos = null;
+let threadSwitchIgnorePrevText = null;
+let threadSwitchIgnoreUntil = 0;
 let pendingUpdateBubbleVersion = null;
 let isCheckingAppUpdate = false;
 
@@ -230,7 +243,7 @@ let mascotHitSyncPending = false;
 
 function collectMascotHitRects() {
   if (!document.body.classList.contains('mode-mascot')) return [];
-  const ids = ['avatar-column', 'mascot-bubble', 'mascot-input-bar'];
+  const ids = ['avatar-column', 'avatar-thread-badge', 'mascot-thread-popover', 'mascot-bubble', 'mascot-input-bar'];
   const rects = [];
   for (const id of ids) {
     const el = document.getElementById(id);
@@ -3627,17 +3640,281 @@ function syncMascotChatNameDisplays() {
       scheduleSyncMascotHitRects();
     }
   }
+
+  if (avatarThreadBadgeEl) {
+    const wasHidden = avatarThreadBadgeEl.classList.contains('hidden');
+    const showThreadBadge = !isSessionForeground && Boolean(currentChatTitle);
+    const avatarColumnEl = document.getElementById('avatar-column');
+    if (showThreadBadge) {
+      avatarThreadBadgeEl.textContent = currentChatTitle;
+      avatarThreadBadgeEl.title = currentChatTitle;
+      avatarThreadBadgeEl.classList.remove('hidden');
+      if (avatarColumnEl) avatarColumnEl.classList.add('has-thread-badge');
+    } else {
+      avatarThreadBadgeEl.textContent = '';
+      avatarThreadBadgeEl.removeAttribute('title');
+      avatarThreadBadgeEl.classList.add('hidden');
+      if (avatarColumnEl) avatarColumnEl.classList.remove('has-thread-badge');
+      clearAvatarThreadBadgeHighlight();
+      closeThreadPopover();
+    }
+    const nowHidden = avatarThreadBadgeEl.classList.contains('hidden');
+    if (wasHidden !== nowHidden) {
+      scheduleSyncMascotHitRects();
+    }
+  }
+}
+
+function setThreadPopoverStatus(message, isError = false) {
+  if (!mascotThreadPopoverStatusEl) return;
+  if (!message) {
+    mascotThreadPopoverStatusEl.textContent = '';
+    mascotThreadPopoverStatusEl.classList.add('hidden');
+    mascotThreadPopoverStatusEl.classList.remove('is-error');
+    return;
+  }
+  mascotThreadPopoverStatusEl.textContent = message;
+  mascotThreadPopoverStatusEl.classList.toggle('is-error', Boolean(isError));
+  mascotThreadPopoverStatusEl.classList.remove('hidden');
+}
+
+function closeThreadPopover() {
+  if (!mascotThreadPopoverEl) return;
+  const wasOpen = isThreadPopoverOpen || !mascotThreadPopoverEl.classList.contains('hidden');
+  isThreadPopoverOpen = false;
+  threadPopoverLoadSeq += 1;
+  mascotThreadPopoverEl.classList.add('hidden');
+  if (avatarThreadBadgeEl) {
+    avatarThreadBadgeEl.setAttribute('aria-expanded', 'false');
+  }
+  if (wasOpen) {
+    scheduleSyncMascotHitRects();
+  }
+}
+
+function renderThreadPopoverItems(threads) {
+  if (!mascotThreadPopoverListEl) return;
+  mascotThreadPopoverListEl.textContent = '';
+  for (const item of threads) {
+    if (!item || typeof item.id !== 'string' || typeof item.title !== 'string') continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mascot-thread-item' + (item.isCurrent ? ' is-current' : '');
+    btn.title = item.title;
+    btn.disabled = isSwitchingThread;
+
+    const mark = document.createElement('span');
+    mark.className = 'mascot-thread-item-mark';
+    mark.textContent = item.isCurrent ? '✓' : '';
+
+    const label = document.createElement('span');
+    label.className = 'mascot-thread-item-label';
+    label.textContent = item.title;
+
+    btn.appendChild(mark);
+    btn.appendChild(label);
+
+    btn.addEventListener('click', async () => {
+      if (item.isCurrent) {
+        closeThreadPopover();
+        return;
+      }
+      if (isSwitchingThread) return;
+      isSwitchingThread = true;
+      setThreadPopoverStatus('スレッドを切り替え中…', false);
+      Array.from(mascotThreadPopoverListEl.querySelectorAll('button')).forEach((b) => {
+        b.disabled = true;
+      });
+      try {
+        const prevBaselineText = lastSeenAssistantText;
+        const res = await invoke('switch_session_thread', { id: item.id });
+        if (res && res.success) {
+          // 切替先スレッドの過去最新メッセージを新着返信と誤認して読み上げ・未読化しないようベースライン＆タイマーをリセット (Issue #136, #139)
+          if (assistantCommitTimer) {
+            clearTimeout(assistantCommitTimer);
+            assistantCommitTimer = null;
+          }
+          lastSeenAssistantText = null;
+          lastCommittedAssistantText = null;
+          pendingAssistantText = null;
+          consecutiveEmptyChatPollCount = 0;
+          threadSwitchIgnorePrevText = prevBaselineText || null;
+          threadSwitchIgnoreUntil = Date.now() + 8000;
+          closeThreadPopover();
+          if (res.title) {
+            updateCurrentChatTitle(res.title);
+          }
+          setTimeout(() => {
+            if (typeof syncAvatarStateWithMuse === 'function') {
+              syncAvatarStateWithMuse().catch(() => {});
+            }
+          }, 300);
+        } else {
+          const reason = res && res.reason ? res.reason : 'error';
+          const reasonMap = {
+            has_draft: 'セッション入力欄に未送信の下書きがあるため切替を中止しました。',
+            generating: '応答生成中のため切替できません。完了後にお試しください。',
+            logged_out: '未ログイン状態です。セッション画面からログインしてください。',
+            invalid_id: '無効なスレッド指定のため切替できませんでした。',
+            not_found: '対象スレッドが見つかりませんでした。セッション画面から切り替えてください。',
+          };
+          setThreadPopoverStatus(reasonMap[reason] || 'スレッドの切り替えに失敗しました。', true);
+        }
+      } catch (_) {
+        setThreadPopoverStatus('スレッドの切り替えに失敗しました。', true);
+      } finally {
+        isSwitchingThread = false;
+        if (mascotThreadPopoverListEl) {
+          Array.from(mascotThreadPopoverListEl.querySelectorAll('button')).forEach((b) => {
+            b.disabled = false;
+          });
+        }
+      }
+    });
+
+    mascotThreadPopoverListEl.appendChild(btn);
+  }
+}
+
+async function openThreadPopover() {
+  if (!mascotThreadPopoverEl || !mascotThreadPopoverListEl) return;
+  if (isThreadPopoverOpen) {
+    closeThreadPopover();
+    return;
+  }
+  isThreadPopoverOpen = true;
+  const loadSeq = ++threadPopoverLoadSeq;
+  mascotThreadPopoverListEl.textContent = '';
+  setThreadPopoverStatus('スレッド一覧を読み込み中…', false);
+  mascotThreadPopoverEl.classList.remove('hidden');
+  if (avatarThreadBadgeEl) {
+    avatarThreadBadgeEl.setAttribute('aria-expanded', 'true');
+  }
+  scheduleSyncMascotHitRects();
+
+  try {
+    const res = await invoke('list_session_threads');
+    if (!isThreadPopoverOpen || loadSeq !== threadPopoverLoadSeq) return;
+    const status = res && typeof res.status === 'string' ? res.status : 'error';
+    const threads = res && Array.isArray(res.threads) ? res.threads : [];
+    const sidebarEmpty = Boolean(res && res.sidebarEmpty);
+    if (status === 'logged_out') {
+      setThreadPopoverStatus('未ログイン状態です。セッション画面からログインしてください。', true);
+      return;
+    }
+    if (status === 'unsupported') {
+      setThreadPopoverStatus('現在のセッションではスレッド一覧取得に対応していません。', true);
+      return;
+    }
+    if (status === 'empty' || threads.length === 0) {
+      setThreadPopoverStatus('スレッド一覧を取得できませんでした（サイドバーを開くと表示される場合があります）。', false);
+      return;
+    }
+    if (sidebarEmpty) {
+      setThreadPopoverStatus('他のスレッドはサイドバーを開くと表示される場合があります。', false);
+    } else {
+      setThreadPopoverStatus('', false);
+    }
+    renderThreadPopoverItems(threads);
+    scheduleSyncMascotHitRects();
+  } catch (_) {
+    if (!isThreadPopoverOpen || loadSeq !== threadPopoverLoadSeq) return;
+    setThreadPopoverStatus('スレッド一覧の取得に失敗しました。', true);
+  }
+}
+
+if (avatarThreadBadgeEl) {
+  avatarThreadBadgeEl.addEventListener('pointerdown', (e) => {
+    threadBadgePointerDownPos = { x: e.clientX, y: e.clientY };
+  });
+  avatarThreadBadgeEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (threadBadgePointerDownPos) {
+      const dx = Math.abs(e.clientX - threadBadgePointerDownPos.x);
+      const dy = Math.abs(e.clientY - threadBadgePointerDownPos.y);
+      threadBadgePointerDownPos = null;
+      if (dx > 5 || dy > 5) return;
+    }
+    openThreadPopover();
+  });
+  avatarThreadBadgeEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      openThreadPopover();
+    }
+  });
+}
+
+if (btnThreadPopoverClose) {
+  btnThreadPopoverClose.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeThreadPopover();
+  });
+}
+
+document.addEventListener('click', (e) => {
+  if (!isThreadPopoverOpen || !mascotThreadPopoverEl) return;
+  if (mascotThreadPopoverEl.contains(e.target)) return;
+  if (avatarThreadBadgeEl && avatarThreadBadgeEl.contains(e.target)) return;
+  closeThreadPopover();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (!isThreadPopoverOpen) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeThreadPopover();
+  }
+});
+
+window.addEventListener('blur', () => {
+  if (isThreadPopoverOpen) {
+    closeThreadPopover();
+  }
+});
+
+function clearAvatarThreadBadgeHighlight() {
+  if (threadBadgeHighlightTimer) {
+    clearTimeout(threadBadgeHighlightTimer);
+    threadBadgeHighlightTimer = null;
+  }
+  if (avatarThreadBadgeEl) {
+    avatarThreadBadgeEl.classList.remove('is-highlighted');
+  }
+}
+
+function triggerAvatarThreadBadgeHighlight() {
+  if (!avatarThreadBadgeEl) return;
+  clearAvatarThreadBadgeHighlight();
+  void avatarThreadBadgeEl.offsetWidth;
+  avatarThreadBadgeEl.classList.add('is-highlighted');
+  threadBadgeHighlightTimer = setTimeout(() => {
+    threadBadgeHighlightTimer = null;
+    if (avatarThreadBadgeEl) {
+      avatarThreadBadgeEl.classList.remove('is-highlighted');
+    }
+  }, THREAD_BADGE_HIGHLIGHT_MS);
 }
 
 function updateCurrentChatTitle(rawTitle) {
+  const prevTitle = currentChatTitle;
   const nextTitle = normalizeChatTitleText(rawTitle);
-  if (nextTitle === currentChatTitle) {
+  if (nextTitle === prevTitle) {
     syncMascotChatNameDisplays();
     return;
   }
   currentChatTitle = nextTitle;
   // 吹き出し側のスナップショット (bubbleSnapshotChatTitle) は上書きせず、入力バー側のみリアルタイム追随させる
   syncMascotChatNameDisplays();
+
+  // 初回同期および null からの復帰、セッション前面時は光らせず、待機中に別の名前に変わった瞬間だけ約 1.2 秒ハイライト (Issue #136)
+  const isSessionForeground = isSessionVisible && isSessionFocused;
+  if (!isSessionForeground && prevTitle !== null && nextTitle !== null && prevTitle !== nextTitle) {
+    triggerAvatarThreadBadgeHighlight();
+  }
 }
 
 function applyMascotBubbleAppearance(kind) {
@@ -5959,19 +6236,20 @@ async function syncAvatarStateWithMuse() {
 // 2. チャットスレッド (R2)
 // ==========================================
 async function loadChatMessages() {
-  if (isNavigatingForWake) return;
+  if (isNavigatingForWake || isSwitchingThread) return;
   chatSyncIndicator.classList.add('syncing');
   try {
     const messages = await invoke('get_chat_messages', { limit: currentLimit });
-    if (isNavigatingForWake) return;
+    if (isNavigatingForWake || isSwitchingThread) return;
     if (!isWakingForLiveQuotes) {
       renderMessages(messages);
     }
 
     // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期 (Issue #106)
     if (Array.isArray(messages)) {
+      const inThreadSwitchWindow = Date.now() < threadSwitchIgnoreUntil;
       if (messages.length === 0) {
-        if (lastSeenAssistantText === null) {
+        if (lastSeenAssistantText === null && !inThreadSwitchWindow) {
           // SPA ロード直後の一瞬の空配列（Muse 起動時）で過去ログを誤爆させないため、
           // 連続2回エラーなく空チャットを観測した時点で「初期履歴0件」と確定する（高速返信レース対策）
           consecutiveEmptyChatPollCount += 1;
@@ -5988,19 +6266,43 @@ async function loadChatMessages() {
         const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
 
         // Issue #106 シグナル2: user 発話あり・assistant 0 件なら新規チャット1発目の応答待ちと確定
-        // （MCP 送信やセッション画面直接送信の1発目も取りこぼさない）
-        if (assistantMsgs.length === 0 && userMsgs.length > 0 && lastSeenAssistantText === null) {
+        // （ただしスレッド切替直後の遷移ウィンドウ中は過去回答 DOM の遅延描画待ちのため確定しない）
+        if (assistantMsgs.length === 0 && userMsgs.length > 0 && lastSeenAssistantText === null && !inThreadSwitchWindow) {
           markEmptyChatBaselineIfUnset();
         }
 
         if (latestAssistant) {
           if (lastSeenAssistantText === null) {
-            // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
-            lastSeenAssistantText = latestAssistant;
+            // スレッド切替直後に旧スレッドの最新文が一瞬残っている場合はスキップし、新スレッド側をベースライン化 (Issue #136)
+            if (
+              threadSwitchIgnorePrevText &&
+              inThreadSwitchWindow &&
+              latestAssistant === threadSwitchIgnorePrevText
+            ) {
+              // 切替完了待ち
+            } else {
+              // 初回起動時 / スレッド切替直後: 過去の最新メッセージを記録するのみ（過去ログをタイピング・読み上げ・未読化しない）
+              lastSeenAssistantText = latestAssistant;
+              lastCommittedAssistantText = latestAssistant;
+            }
           } else if (latestAssistant !== lastSeenAssistantText) {
-            const textActuallyChanged = latestAssistant !== pendingAssistantText;
-            // 新着、またはストリーミング途中のメッセージを受信！
-            stopManualDeliveryMonitor();
+            const isGeneratingNow =
+              latestMuseSyncedState === 'working' ||
+              latestMuseSyncedState === 'making_something' ||
+              latestMuseSyncedState === 'waking';
+            if (inThreadSwitchWindow && !isGeneratingNow) {
+              // スレッド切替直後の遅延レンダリング（コードブロック・装飾等の後から描画）による微変化も静かに吸収 (Issue #139)
+              if (assistantCommitTimer) {
+                clearTimeout(assistantCommitTimer);
+                assistantCommitTimer = null;
+              }
+              lastSeenAssistantText = latestAssistant;
+              lastCommittedAssistantText = latestAssistant;
+              pendingAssistantText = null;
+            } else {
+              const textActuallyChanged = latestAssistant !== pendingAssistantText;
+              // 新着、またはストリーミング途中のメッセージを受信！
+              stopManualDeliveryMonitor();
             if (textActuallyChanged) {
               cancelPendingTtsDebounce();
               lastAssistantTextChangedAt = Date.now();
@@ -6025,6 +6327,7 @@ async function loadChatMessages() {
               assistantCommitTimer = setTimeout(() => {
                 commitPendingAssistantMessage({ committedByTimer: true });
               }, 2000);
+            }
             }
           } else if (latestOptions.length > 0 && (!currentTypingOptions || currentTypingOptions.length === 0)) {
             // 本文表示後に選択肢ボタンが遅れて描画された場合の追加反映 (Issue #32)

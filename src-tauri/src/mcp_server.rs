@@ -1,7 +1,9 @@
 use crate::{
-    ensure_session_window, evaluate_challenge_from_bridge_value, load_config_internal,
+    ensure_session_window, evaluate_challenge_from_bridge_value,
+    is_user_in_fullscreen_or_presentation, load_config_internal,
     prepare_session_before_bridge_send, provider, run_bridge_action, safety,
-    send_message_via_bridge, update_config_internal,
+    send_message_via_bridge_with_diag, should_wake_on_stall_warning,
+    spawn_noactivate_wake_restore_task, try_show_session_noactivate, update_config_internal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,6 +63,8 @@ pub struct McpJob {
     pub sent_text_chars: usize,
     pub early_stall_warned: bool,
     pub observed_generating: bool,
+    pub pre_send_gap_secs: u64,
+    pub noactivate_wake_attempted: bool,
     pub status: JobStatus,
     pub reply_text: Option<String>,
     pub error_message: Option<String>,
@@ -90,6 +94,8 @@ pub struct BridgeMessagesMeta {
     pub delivery_status: Option<String>,
     #[serde(default)]
     pub delivery_detail: Option<String>,
+    #[serde(default)]
+    pub is_generating: Option<bool>,
 }
 
 #[derive(Default)]
@@ -1012,6 +1018,21 @@ pub fn is_busy_avatar_state(state: &str) -> bool {
     )
 }
 
+/// MCP 送信ゲート・完了判定で信頼できるアバター状態を返す（Issue #148）。
+/// 設計原則: 権威ある判定（Fiber・正規ステータステキスト・停止ボタン等）だけが MCP ゲートを閉じ、
+/// 表示アニメ用の推定ソース（`source == "blob_size"` 等）はカスタムアバターで誤判定するため
+/// MCP 制御判定ではビジー扱いしない（`"idle"` 扱い）。
+pub fn effective_mcp_avatar_state<'a>(state: &'a str, source: Option<&str>) -> &'a str {
+    if source
+        .map(|s| s.trim().eq_ignore_ascii_case("blob_size"))
+        .unwrap_or(false)
+    {
+        "idle"
+    } else {
+        state
+    }
+}
+
 pub fn format_reply_plain_text(msg: &BridgeMessageItem) -> String {
     let mut out = msg.text.trim().to_string();
     if !msg.options.is_empty() {
@@ -1102,7 +1123,7 @@ pub fn evaluate_reply_completion_at(
     avatar_state: &str,
     elapsed_secs: u64,
 ) -> CompletionEval {
-    let is_busy = is_busy_avatar_state(avatar_state);
+    let is_busy = is_busy_avatar_state(avatar_state) || meta.is_generating.unwrap_or(false);
     if is_busy {
         job.observed_generating = true;
     }
@@ -1334,28 +1355,21 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     }
 
-    // 1.5. 共通送信レート上限チェック（暴走防止: 最小10秒・3件/分・30件/時）
-    if let Err(rej) = safety::check_and_record_send(safety::SendChannel::Mcp) {
-        crate::append_recovery_log(
-            app,
-            "mcp_rate_limit_rejected",
-            &format!("retry_after_secs={}, reason={}", rej.retry_after_secs, rej.reason),
-        );
-        return jsonrpc_tool_text(id, rej.reason, true);
-    }
-
-    // 2. プロバイダ応答生成中ビジーチェック
+    // 2. プロバイダ応答生成中ビジーチェック（レート制限カウントより先に検証し、拒否送信で枠を消費しない・Issue #148）
     if let Ok(state_val) = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await {
-        let state = state_val
+        let raw_state = state_val
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("idle");
-        if is_busy_avatar_state(state) {
+        let source = state_val.get("source").and_then(|v| v.as_str());
+        let effective_state = effective_mcp_avatar_state(raw_state, source);
+        if is_busy_avatar_state(effective_state) {
+            let source_label = source.unwrap_or("unknown");
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "{} は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
-                    provider_name, state
+                    "{} は現在応答を生成中です（状態: {}, 判定: {}）。完了後に再度送信してください。",
+                    provider_name, effective_state, source_label
                 ),
                 true,
             );
@@ -1372,12 +1386,22 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "{} は現在回答を生成中です。完了後に再度送信してください。",
+                    "{} は現在回答を生成中です（判定: stop_button）。完了後に再度送信してください。",
                     provider_name
                 ),
                 true,
             );
         }
+    }
+
+    // 2.5. 共通送信レート上限チェック（暴走防止: 最小10秒・3件/分・30件/時。ビジー拒否時は消費しない・Issue #148）
+    if let Err(rej) = safety::check_and_record_send(safety::SendChannel::Mcp) {
+        crate::append_recovery_log(
+            app,
+            "mcp_rate_limit_rejected",
+            &format!("retry_after_secs={}, reason={}", rej.retry_after_secs, rej.reason),
+        );
+        return jsonrpc_tool_text(id, rej.reason, true);
     }
 
     // 3. 送信前ベースライン取得
@@ -1399,6 +1423,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             messages: vec![],
             delivery_status: None,
             delivery_detail: None,
+            is_generating: None,
         }),
         Err(e) => {
             return jsonrpc_tool_text(
@@ -1409,8 +1434,10 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     };
 
-    // 4. メッセージ送信（入力バー送信と共通のブリッジ送信ヘルパーを経由, Issue #93）
-    if let Err(e) = send_message_via_bridge(app, &session, text, "mcp_send_message").await {
+    // 4. メッセージ送信（入力バー送信と共通のブリッジ送信ヘルパーを経由, Issue #93, #134）
+    let (send_res, pre_send_wake_attempted, pre_send_gap_secs) =
+        send_message_via_bridge_with_diag(app, &session, text, "mcp_send_message").await;
+    if let Err(e) = send_res {
         return jsonrpc_tool_text(
             id,
             format!("{} へのメッセージ送信に失敗しました: {}", provider_name, e),
@@ -1464,6 +1491,8 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         sent_text_chars,
         early_stall_warned: false,
         observed_generating: false,
+        pre_send_gap_secs,
+        noactivate_wake_attempted: pre_send_wake_attempted,
         status: JobStatus::Pending,
         reply_text: None,
         error_message: None,
@@ -1632,7 +1661,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         let state_res = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await;
         if let Ok(sv) = state_res {
             if let Some(s) = sv.get("state").and_then(|v| v.as_str()) {
-                last_state = s.to_string();
+                let src = sv.get("source").and_then(|v| v.as_str());
+                last_state = effective_mcp_avatar_state(s, src).to_string();
             }
         }
 
@@ -1645,11 +1675,14 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         .await
         {
             if let Ok(meta) = serde_json::from_value::<BridgeMessagesMeta>(meta_val) {
-                let eval_outcome: Option<(CompletionEval, usize, u64)> =
+                let meta_is_gen = meta.is_generating.unwrap_or(false);
+                let eval_outcome: Option<(CompletionEval, usize, u64, bool, u64)> =
                     if let Ok(mut store) = job_store_mutex().lock() {
                         if let Some(job) = store.jobs.get_mut(&target_job_id) {
                             let elapsed = job.sent_at.elapsed().as_secs();
                             let sent_chars = job.sent_text_chars;
+                            let wake_attempted = job.noactivate_wake_attempted;
+                            let gap_secs = job.pre_send_gap_secs;
                             let ev = evaluate_reply_completion_at(job, &meta, &last_state, elapsed);
                             match &ev {
                                 CompletionEval::Completed(reply_text) => {
@@ -1685,7 +1718,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 CompletionEval::EarlyStallWarning { .. }
                                 | CompletionEval::Waiting => {}
                             }
-                            Some((ev, sent_chars, elapsed))
+                            Some((ev, sent_chars, elapsed, wake_attempted, gap_secs))
                         } else {
                             None
                         }
@@ -1693,7 +1726,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                         None
                     };
 
-                if let Some((ev, sent_chars, elapsed)) = eval_outcome {
+                if let Some((ev, sent_chars, elapsed, wake_attempted, gap_secs)) = eval_outcome {
                     let is_focused = session.is_focused().unwrap_or(false);
                     match ev {
                         CompletionEval::Completed(reply_text) => {
@@ -1756,13 +1789,14 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 app,
                                 "mcp_send_stalled_idle",
                                 &format!(
-                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, last_state={}, focused={}",
+                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, last_state={}, is_gen={}, focused={}",
                                     target_job_id,
                                     sent_chars,
                                     elapsed_secs,
                                     delivery_status,
                                     detail,
                                     last_state,
+                                    meta_is_gen,
                                     is_focused
                                 ),
                             );
@@ -1782,18 +1816,69 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                             delivery_status,
                             detail,
                         } => {
+                            let is_visible = session.is_visible().unwrap_or(false);
+                            let is_minimized = session.is_minimized().unwrap_or(false);
+                            let fullscreen_busy = is_user_in_fullscreen_or_presentation();
+                            let should_wake = should_wake_on_stall_warning(
+                                wake_attempted,
+                                gap_secs,
+                                is_visible,
+                                is_minimized,
+                                is_focused,
+                                fullscreen_busy,
+                            );
+                            let mut wake_actually_applied = false;
+                            if should_wake {
+                                let restore = try_show_session_noactivate(&session);
+                                wake_actually_applied = restore.is_some();
+                                let show_ret = restore.map(|r| r.show_ret).unwrap_or(-1);
+                                let wake_gen = restore.map(|r| r.generation).unwrap_or(0);
+                                if wake_actually_applied {
+                                    if let Ok(mut store) = job_store_mutex().lock() {
+                                        if let Some(job) = store.jobs.get_mut(&target_job_id) {
+                                            job.noactivate_wake_attempted = true;
+                                        }
+                                    }
+                                }
+                                crate::append_recovery_log(
+                                    app,
+                                    "noactivate_wake_start",
+                                    &format!(
+                                        "phase=stall_warning, job_id={}, gap_secs={}, was_visible={}, was_minimized={}, focused={}, applied={}, show_ret={}, gen={}",
+                                        target_job_id,
+                                        gap_secs,
+                                        is_visible,
+                                        is_minimized,
+                                        is_focused,
+                                        wake_actually_applied,
+                                        show_ret,
+                                        wake_gen
+                                    ),
+                                );
+                                if let Some(r) = restore {
+                                    spawn_noactivate_wake_restore_task(
+                                        app.clone(),
+                                        session.clone(),
+                                        r,
+                                        "stall_warning",
+                                    );
+                                }
+                            }
                             crate::append_recovery_log(
                                 app,
                                 "mcp_delivery_stall_warning",
                                 &format!(
-                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, last_state={}, focused={}",
+                                    "job_id={}, chars={}, elapsed_secs={}, status={}, detail={:?}, last_state={}, is_gen={}, focused={}, wake_attempted={}, gap_secs={}",
                                     target_job_id,
                                     sent_chars,
                                     elapsed_secs,
                                     delivery_status,
                                     detail,
                                     last_state,
-                                    is_focused
+                                    meta_is_gen,
+                                    is_focused,
+                                    wake_actually_applied || wake_attempted,
+                                    gap_secs
                                 ),
                             );
                             emit_delivery_stall_notice(
@@ -1871,6 +1956,8 @@ mod tests {
             sent_text_chars: 120,
             early_stall_warned: false,
             observed_generating: false,
+            pre_send_gap_secs: 0,
+            noactivate_wake_attempted: false,
             status: JobStatus::Pending,
             reply_text: None,
             error_message: None,
@@ -2008,6 +2095,7 @@ mod tests {
             messages: vec![],
             delivery_status: None,
             delivery_detail: None,
+            is_generating: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_before_reply, "idle"),
@@ -2029,6 +2117,7 @@ mod tests {
             messages: vec![],
             delivery_status: None,
             delivery_detail: None,
+            is_generating: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_streaming, "thinking"),
@@ -2065,6 +2154,7 @@ mod tests {
             messages: vec![],
             delivery_status: None,
             delivery_detail: None,
+            is_generating: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta1, "idle"),
@@ -2150,6 +2240,7 @@ mod tests {
             messages: vec![],
             delivery_status: None,
             delivery_detail: None,
+            is_generating: None,
         };
         // 送信直後の状態観測で seen_user_at_tail = true になる
         assert_eq!(
@@ -2174,6 +2265,7 @@ mod tests {
             messages: vec![],
             delivery_status: None,
             delivery_detail: None,
+            is_generating: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
@@ -2366,7 +2458,7 @@ mod tests {
 
         assert!(send_fn_body.contains("McpSendInFlightGuard::try_acquire(&MCP_SEND_IN_FLIGHT)"));
         assert!(send_fn_body.contains("prepare_session_before_bridge_send(app, &session, \"mcp_send_message\")"));
-        assert!(send_fn_body.contains("send_message_via_bridge(app, &session, text, \"mcp_send_message\")"));
+        assert!(send_fn_body.contains("send_message_via_bridge_with_diag(app, &session, text, \"mcp_send_message\")"));
         assert!(
             !send_fn_body.contains("run_bridge_action(&session, \"send_message\""),
             "handle_send_message_tool must not bypass send_message_via_bridge"
@@ -2377,11 +2469,68 @@ mod tests {
             .find("prepare_session_before_bridge_send(")
             .unwrap();
         let health_pos = send_fn_body.find("\"check_health\"").unwrap();
+        let busy_pos = send_fn_body.find("\"get_avatar_state\"").unwrap();
+        let safety_pos = send_fn_body.find("\"inspect_reload_safety\"").unwrap();
         let rate_pos = send_fn_body.find("check_and_record_send").unwrap();
         let meta_pos = send_fn_body.find("\"get_messages_meta\"").unwrap();
         assert!(prep_pos < health_pos, "pre-send recovery must run before check_health");
         assert!(prep_pos < rate_pos, "pre-send recovery must run before rate limit check");
         assert!(prep_pos < meta_pos, "pre-send recovery must run before pre_meta baseline");
+        // Issue #148: ビジーチェックで拒否された未送信でレート制限を消費しないこと
+        assert!(busy_pos < rate_pos, "avatar busy check must run before rate limit recording");
+        assert!(safety_pos < rate_pos, "stop-button busy check must run before rate limit recording");
+        assert!(rate_pos < meta_pos, "rate limit check must run before pre_meta baseline");
+    }
+
+    #[test]
+    fn test_issue148_blob_size_avatar_state_does_not_block_mcp_send_or_completion() {
+        // blob_size 推定はカスタムアバターで誤判定するため MCP では idle 扱い
+        assert_eq!(effective_mcp_avatar_state("making_something", Some("blob_size")), "idle");
+        assert_eq!(effective_mcp_avatar_state("working", Some("blob_size")), "idle");
+        assert!(!is_busy_avatar_state(effective_mcp_avatar_state(
+            "making_something",
+            Some("blob_size")
+        )));
+
+        // Fiber / xpath_status / xpath_status_override 等の正規判定ソースは引き続きビジー扱い
+        assert_eq!(effective_mcp_avatar_state("making_something", Some("fiber")), "making_something");
+        assert!(is_busy_avatar_state(effective_mcp_avatar_state(
+            "making_something",
+            Some("fiber")
+        )));
+        assert!(is_busy_avatar_state(effective_mcp_avatar_state(
+            "working",
+            Some("xpath_status_override")
+        )));
+        assert!(is_busy_avatar_state(effective_mcp_avatar_state("working", None)));
+
+        // 完了判定でも blob_size 由来の making_something でブロックされず 2 回安定で完了できること
+        let mut job = make_job(10, 10, 5);
+        let meta_replied = BridgeMessagesMeta {
+            total_count: 12,
+            assistant_count: 6,
+            user_count: 6,
+            last_user_index: 10,
+            last_assistant_index: 11,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "カスタムアバターでも完了するよ".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+            delivery_status: Some("ok".to_string()),
+            delivery_detail: None,
+            is_generating: Some(false),
+        };
+        let eff = effective_mcp_avatar_state("making_something", Some("blob_size"));
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_replied, eff, 5),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_replied, eff, 7),
+            CompletionEval::Completed("カスタムアバターでも完了するよ".to_string())
+        );
     }
 
     #[test]
@@ -2402,6 +2551,7 @@ mod tests {
             messages: vec![],
             delivery_status: Some("unconfirmed".to_string()),
             delivery_detail: Some("配信が確認されていません".to_string()),
+            is_generating: None,
         };
         assert_eq!(
             evaluate_reply_completion_at(&mut job_unconfirmed, &meta_unconfirmed, "idle", 3),
@@ -2482,6 +2632,23 @@ mod tests {
         job_stale_user.baseline_last_user_index = 10;
         assert_eq!(
             evaluate_reply_completion_at(&mut job_stale_user, &meta_ok_tail, "idle", 70),
+            CompletionEval::Waiting
+        );
+
+        // 5. 案1 (Issue #134): アバター状態が idle でも、停止ボタン検知 (is_generating=Some(true)) があれば
+        //    生成中とみなして EarlyStallWarning / SendStalledIdle を誤爆しないこと
+        let mut job_stop_btn = make_job(10, 10, 5);
+        let meta_stop_btn = BridgeMessagesMeta {
+            is_generating: Some(true),
+            ..meta_sending.clone()
+        };
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stop_btn, &meta_stop_btn, "idle", 25),
+            CompletionEval::Waiting
+        );
+        assert!(job_stop_btn.observed_generating);
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_stop_btn, &meta_stop_btn, "idle", 75),
             CompletionEval::Waiting
         );
     }

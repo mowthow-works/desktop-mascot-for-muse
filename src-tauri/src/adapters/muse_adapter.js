@@ -108,15 +108,48 @@ function queryAllFirst(candidates, root = document) {
 }
 
 /**
- * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63)
- * "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ * 要素自身および全祖先が可視状態かを確認する（Issue #147）
+ */
+function isElementAncestorVisible(el) {
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(cur) : null;
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (style.opacity !== '' && parseFloat(style.opacity) === 0) return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+/**
+ * 入力欄（composer）と無関係なナビ/サイドバー/ヘッダー/ダイアログ内のボタンか判定する（Issue #147）
+ */
+function isUnrelatedStopButtonContainer(btn, chatInput) {
+  const container = typeof btn.closest === 'function'
+    ? btn.closest('nav, aside, header, [role="menu"], [role="listbox"], [role="dialog"]')
+    : null;
+  if (!container) return false;
+  if (chatInput && typeof container.contains === 'function' && container.contains(chatInput)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63, #147)
+ * - "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ * - 不可視の祖先要素や入力欄外のナビ/サイドバー/ヘッダー/ダイアログ内ボタンを除外する。
  */
 function findActiveStopButton() {
+  const { el: chatInput } = queryFirst(SELECTORS.chatInput);
   const buttons = document.querySelectorAll('button[aria-label], button[title]');
   for (const btn of buttons) {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.hidden) continue;
-    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(btn) : null;
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+    if (!isElementAncestorVisible(btn)) continue;
+    if (isUnrelatedStopButtonContainer(btn, chatInput)) continue;
     const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`.trim();
     if (!label) continue;
     if (/停止/.test(label) || /(?:^|[\s_-])stop(?:$|[\s_-])/i.test(label)) {
@@ -791,13 +824,12 @@ const museAdapter = {
   },
 
   /**
-   * アバター状態（State）のリアルタイム判定 (Issue #10)
-   * Muse本体のアバターコンポーネントのステータスおよび再生中の動画Blobサイズから直接一致させる
+   * アバター状態（State）のリアルタイム判定 (Issue #10, #148)
+   * Muse本体のアバターコンポーネント（React Fiber）およびアバター直下の正規ステータステキストから判定する。
+   * カスタムアバター環境で誤判定を引き起こす動画Blobバイトサイズ帯推定は廃止済み (Issue #148)。
    */
   async getAvatarState() {
     try {
-      window.__MUSE_BLOB_STATE_MAP__ = window.__MUSE_BLOB_STATE_MAP__ || {};
-
       const v =
         document.querySelector('video[data-hatch-media-owner="avatar-layer"][data-hatch-avatar-slot="current"]') ||
         document.querySelector('video[data-hatch-media-owner="avatar-layer"]') ||
@@ -979,59 +1011,8 @@ const museAdapter = {
 
       const textMappedState = mapStatusTextToState(statusText);
 
-      // 4. 再生中の <video src="blob:..."> のバイトサイズから 5 種類の MP4 を 100% 特定
-      //    - waking.mp4:             262,753 bytes
-      //    - working.mp4:            369,723 bytes
-      //    - making_something.mp4:   406,030 bytes
-      //    - idle.mp4:               564,061 bytes
-      //    - milestone_level_up.mp4: 595,491 bytes
-      const currentBlob = v ? (v.currentSrc || v.src || '') : '';
-      if (currentBlob && currentBlob.startsWith('blob:')) {
-        if (!window.__MUSE_BLOB_STATE_MAP__[currentBlob]) {
-          try {
-            const resp = await fetch(currentBlob);
-            if (resp.ok) {
-              const blob = await resp.blob();
-              const size = blob.size;
-              let detected = 'idle';
-              if (size > 0 && size < 310000) {
-                detected = 'waking';
-              } else if (size >= 310000 && size < 390000) {
-                detected = 'working';
-              } else if (size >= 390000 && size < 480000) {
-                detected = 'making_something';
-              } else if (size >= 480000 && size < 580000) {
-                detected = 'idle';
-              } else if (size >= 580000) {
-                detected = 'milestone_level_up';
-              }
-              window.__MUSE_BLOB_STATE_MAP__[currentBlob] = { state: detected, size };
-            }
-          } catch (_) {}
-        }
-
-        const cached = window.__MUSE_BLOB_STATE_MAP__[currentBlob];
-        if (cached && cached.state) {
-          // 動画Blobが idle でも、アバター直下の正規ステータス要素(statusEl)が明確に稼働中を示している場合のみ優先 (Issue #77)
-          if (cached.state === 'idle' && statusEl && textMappedState && textMappedState !== 'idle') {
-            return {
-              state: textMappedState,
-              blobSize: cached.size,
-              statusText,
-              chat_title: chatTitle,
-              source: 'xpath_status_override'
-            };
-          }
-          return {
-            state: cached.state,
-            blobSize: cached.size,
-            statusText,
-            chat_title: chatTitle,
-            source: 'blob_size'
-          };
-        }
-      }
-
+      // カスタムアバター環境では動画Blobバイトサイズが利用者ごとに異なり誤判定（making_something 張り付き等）
+      // を引き起こすため、Blobサイズ帯による状態推定は廃止し、Fiber → 正規ステータステキスト → idle で判定する (Issue #148)。
       if (textMappedState) {
         return { state: textMappedState, statusText, chat_title: chatTitle, source: 'xpath_status' };
       }
@@ -1291,8 +1272,12 @@ const museAdapter = {
         if (!isVisibleEl(node)) continue;
         if (node.classList && node.classList.contains('sr-only')) continue;
         if (bubbleEl && (node === bubbleEl || bubbleEl.contains(node) || node.contains(bubbleEl))) continue;
-        // 葉に近い短いステータス要素を優先抽出
-        if (node.children && node.children.length > 0) continue;
+        // 葉要素、またはテキスト系子要素を持たない（アイコン<svg>のみ等）短いステータス要素を抽出（Issue #147）
+        const hasTextChildren =
+          node.children && node.children.length > 0 &&
+          typeof node.querySelector === 'function' &&
+          !!node.querySelector('span, div, p, small, footer, button');
+        if (hasTextChildren) continue;
         const txt = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
         if (txt && txt.length <= 80) {
           statusSnippets.push(txt);
@@ -1311,9 +1296,15 @@ const museAdapter = {
         }
       }
 
-      // 3) 直後の兄弟要素が別メッセージでない場合（吹き出し直下フッターが兄弟に置かれる構造）
-      const nextSib = lastUserEl.nextElementSibling;
-      if (nextSib && !els.includes(nextSib) && isVisibleEl(nextSib)) {
+      // 3) 直後の兄弟要素（および親要素直後の兄弟要素）が別メッセージでない場合（吹き出し直下フッターが外側に置かれる構造・Issue #147）
+      const siblingCandidates = [
+        lastUserEl.nextElementSibling,
+        lastUserEl.parentElement ? lastUserEl.parentElement.nextElementSibling : null
+      ];
+      for (const nextSib of siblingCandidates) {
+        if (!nextSib || !isVisibleEl(nextSib)) continue;
+        if (els.includes(nextSib)) continue;
+        if (els.some(m => m && nextSib.contains && nextSib.contains(m))) continue;
         const sibText = (nextSib.innerText || nextSib.textContent || '').replace(/\s+/g, ' ').trim();
         if (sibText && sibText.length <= 80) {
           statusSnippets.push(sibText);
@@ -1403,6 +1394,7 @@ const museAdapter = {
     }
 
     const delivery = this.detectDeliveryStatus(messageEls, allMessages);
+    const isGenerating = !!findActiveStopButton();
 
     return {
       total_count: allMessages.length,
@@ -1413,7 +1405,8 @@ const museAdapter = {
       latest_assistant: latestAssistant,
       messages: includeMessages ? allMessages.slice(-parsedLimit) : [],
       delivery_status: delivery.delivery_status,
-      delivery_detail: delivery.delivery_detail
+      delivery_detail: delivery.delivery_detail,
+      is_generating: isGenerating
     };
   },
 
@@ -1534,6 +1527,23 @@ const museAdapter = {
 
     const beforeCount = queryAllFirst(SELECTORS.messageItems).list.length;
 
+    // 送信直前の診断メタ情報（会話本文・自由文言は一切含めない・Issue #134）
+    const preVisibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
+    const preHasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
+    const preSessionState = findActiveStopButton() ? 'generating' : 'ready';
+    let preStateEnum = 'unknown';
+    try {
+      if (typeof this.getAvatarState === 'function') {
+        const st = await Promise.race([
+          Promise.resolve(this.getAvatarState()),
+          new Promise((resolve) => setTimeout(() => resolve(null), 250))
+        ]);
+        if (st && typeof st.state === 'string') {
+          preStateEnum = st.state;
+        }
+      }
+    } catch (_) {}
+
     // 補助的ウェイクアップ（OS ウィンドウフォーカスは奪わない範囲の DOM 合成イベント）(Issue #92, #113 段階1)
     const dispatchSoftWakeEvents = () => {
       try {
@@ -1576,11 +1586,15 @@ const museAdapter = {
     const pollStepMs = Math.max(10, Number(options?.pollStepMs ?? 50));
     const waitStarted = Date.now();
     let sendBtn = null;
+    let sendBtnDisabledAtCheck = null;
     if (minWaitMs > 0) {
       await new Promise(r => setTimeout(r, minWaitMs));
     }
     while (true) {
       const candidate = queryFirst(SELECTORS.sendButton).el;
+      if (sendBtnDisabledAtCheck === null && candidate && !isStopButton(candidate)) {
+        sendBtnDisabledAtCheck = !!candidate.disabled;
+      }
       if (candidate && !candidate.disabled && !isStopButton(candidate)) {
         sendBtn = candidate;
         break;
@@ -1617,12 +1631,20 @@ const museAdapter = {
           textSent: text,
           textLength: text.length,
           sendMethod,
-          waitedMs
+          clickedSend: sendMethod === 'button',
+          waitedMs,
+          preVisibilityState,
+          preHasFocus,
+          preStateEnum,
+          preSessionState,
+          sendBtnDisabledAtCheck
         };
       }
     }
 
-    throw new Error("SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした");
+    throw new Error(
+      `SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした (pre_vis=${preVisibilityState}, pre_focus=${preHasFocus}, pre_state=${preStateEnum}, pre_session=${preSessionState}, btn_disabled=${sendBtnDisabledAtCheck}, send_method=${sendMethod}, waited_ms=${waitedMs})`
+    );
   },
 
   /**
@@ -1891,6 +1913,276 @@ const museAdapter = {
       hasFocus,
       currentUrl: window.location.href
     };
+  },
+
+  /**
+   * サイドバー項目要素から経過時間ラベル・非表示要素を除いたクリーンなタイトルを抽出する (Issue #136 Phase 2)
+   */
+  _extractSidebarThreadTitle(rootEl) {
+    if (!rootEl) return '';
+    const timeOnlyRe = /^(?:\d+\s*[smhdwy]|たった今|今|just now|now|\d+\s*(?:秒|分|時間|日|週|か月|ヶ月|年)前?|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|[月火水木金土日](?:曜|曜日)?|(?:mon|tue|wed|thu|fri|sat|sun))$/i;
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (t && !timeOnlyRe.test(t)) {
+          parts.push(t);
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'TIME' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
+      if (node.classList && (node.classList.contains('sr-only') || node.getAttribute('aria-hidden') === 'true')) return;
+      try {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return;
+      } catch (_) {}
+      if (node.children && node.children.length === 0) {
+        const leaf = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!leaf || timeOnlyRe.test(leaf)) return;
+        parts.push(leaf);
+        return;
+      }
+      for (const child of Array.from(node.childNodes || [])) {
+        walk(child);
+      }
+    };
+    walk(rootEl);
+    return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  },
+
+  /**
+   * サイドバーから既存スレッド一覧をオンデマンド取得する (Issue #136 Phase 2)
+   * - 本文内リンクや非スレッドリンクを除外し、id 重複排除・最大 15 件＋現在スレッド保証
+   */
+  listThreads(options = {}) {
+    const maxItems = Math.max(1, Math.min(20, Number(options?.maxItems) || 15));
+    const currentOrigin = window.location.origin;
+    const currentPath = (window.location.pathname || '').replace(/\/+$/, '');
+    const isMainRootRoute = currentPath === '' || currentPath === '/' || /^\/chat$/i.test(currentPath);
+    const parseThreadLink = (rawHref) => {
+      if (!rawHref || typeof rawHref !== 'string') return null;
+      try {
+        const u = new URL(rawHref, currentOrigin);
+        if (u.origin !== currentOrigin) return null;
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
+        if (!m) return null;
+        return { prefix: m[1], id: m[2], pathname: `/${m[1]}/${m[2]}` };
+      } catch (_) {
+        return null;
+      }
+    };
+
+    // 1. 従来の a[href] 形式はサイドバー領域（nav / aside / [role="navigation"]）かつ本文外のみに限定
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
+    const seen = new Set();
+    const collected = [];
+    for (const a of links) {
+      if (a.closest && a.closest('main, .prose, [class*="group/msg"]')) continue;
+      const parsed = parseThreadLink(a.getAttribute('href') || a.href);
+      if (!parsed || seen.has(parsed.id)) continue;
+      const rawTitle = this._extractSidebarThreadTitle(a);
+      if (!rawTitle) continue;
+      const isCurrent =
+        a.getAttribute('aria-current') === 'page' ||
+        parsed.pathname === currentPath ||
+        currentPath.endsWith(`/${parsed.id}`);
+      seen.add(parsed.id);
+      collected.push({ id: parsed.id, title: rawTitle.slice(0, 200), isCurrent });
+    }
+
+    const currentTitle = typeof this.getChatTitle === 'function' ? this.getChatTitle() : null;
+
+    // 2. a[href] が 0 件の場合、React 製サイドバー（「サイドチャット」配下の button/div 項目）を走査
+    if (collected.length === 0) {
+      const ignoreLabels = new Set(['メインチャット', 'サイドチャット', '検索', 'search', 'main chat', 'side chats', '+', 'new chat', '新しいチャット']);
+      const isActiveSidebarItem = (el, title) => {
+        if (el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true' || el.getAttribute('data-active') === 'true') {
+          return true;
+        }
+        try {
+          const bg = window.getComputedStyle(el).backgroundColor || '';
+          if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+            if (m) {
+              const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]), a = m[4] !== undefined ? Number(m[4]) : 1;
+              if (a > 0.05 && !(r > 250 && g > 250 && b > 250)) {
+                return true;
+              }
+            }
+          }
+        } catch (_) {}
+        if (currentTitle && currentTitle !== 'メインチャット') {
+          const clean = title.replace(/^📌\s*/, '').replace(/\.\.\.$/, '').trim();
+          if (clean.length >= 2 && (currentTitle === clean || currentTitle.startsWith(clean) || clean.startsWith(currentTitle))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      // 「サイドチャット」見出し要素を探し、その親コンテナ配下のクリック可能項目を優先収集
+      let sidebarRoot = null;
+      let sideChatHeadingTop = 0;
+      const allEls = Array.from(document.querySelectorAll('div, span, p, h2, h3, button, section, aside, nav'));
+      for (const el of allEls) {
+        if (el.children && el.children.length > 2) continue;
+        const txt = (el.textContent || '').trim();
+        if (txt === 'サイドチャット' || txt.toLowerCase() === 'side chats') {
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (rect && rect.left < 380 && rect.width > 0) {
+            sideChatHeadingTop = rect.top;
+            let p = el.parentElement;
+            for (let depth = 0; depth < 4 && p; depth++) {
+              const pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+              if (pr && pr.height > 150 && pr.width < 420) {
+                sidebarRoot = p;
+                break;
+              }
+              p = p.parentElement;
+            }
+            break;
+          }
+        }
+      }
+
+      const scanRoot = sidebarRoot || document;
+      const candidates = Array.from(scanRoot.querySelectorAll('button, [role="button"], a, li, div[tabindex="0"]'));
+      const seenTitles = new Set();
+      let idx = 0;
+      for (const el of candidates) {
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!rect || rect.width < 40 || rect.width > 340 || rect.height < 18 || rect.height > 64) continue;
+        if (rect.left > 340) continue;
+        if (sideChatHeadingTop > 0 && rect.top <= sideChatHeadingTop + 4) continue;
+        const rawTitle = this._extractSidebarThreadTitle(el);
+        if (!rawTitle || rawTitle.length > 120) continue;
+        if (ignoreLabels.has(rawTitle.toLowerCase()) || ignoreLabels.has(rawTitle)) continue;
+        if (seenTitles.has(rawTitle)) continue;
+        // 入れ子になった子要素の重複を避けるため、すでに収集した要素の子孫はスキップ
+        if (el.closest && el.closest('[data-mascot-thread-id]') && !el.hasAttribute('data-mascot-thread-id')) continue;
+        const syntheticId = `muse-sb-${idx++}`;
+        el.setAttribute('data-mascot-thread-id', syntheticId);
+        seenTitles.add(rawTitle);
+        collected.push({
+          id: syntheticId,
+          title: rawTitle.slice(0, 200),
+          isCurrent: isActiveSidebarItem(el, rawTitle)
+        });
+        if (collected.length >= maxItems) break;
+      }
+    }
+
+    const anySideCurrent = collected.some((t) => t.isCurrent);
+    const mainItem = { id: '__main__', title: 'メインチャット', isCurrent: !anySideCurrent && isMainRootRoute };
+    let result = [mainItem, ...collected].slice(0, maxItems);
+    if (!result.some((t) => t.isCurrent)) {
+      const currentInAll = collected.find((t) => t.isCurrent);
+      if (currentInAll) {
+        result = [mainItem, currentInAll, ...collected.filter((t) => t.id !== currentInAll.id)].slice(0, maxItems);
+      } else {
+        const curParsed = parseThreadLink(window.location.href);
+        if (curParsed && currentTitle) {
+          result = [mainItem, { id: curParsed.id, title: currentTitle.slice(0, 200), isCurrent: true }, ...collected].slice(0, maxItems);
+        }
+      }
+    }
+
+    return {
+      status: result.length > 0 ? 'ok' : 'empty',
+      sidebarEmpty: collected.length === 0,
+      threads: result,
+      currentTitle
+    };
+  },
+
+  /**
+   * 指定されたスレッド ID へ切り替える (Issue #136 Phase 2)
+   * - URL ではなく id のみを受け取り、形式検証・下書き/生成中保護・DOM再検索クリックを行う
+   */
+  async switchThread(threadId) {
+    if (typeof threadId !== 'string' || !/^[A-Za-z0-9_-]{2,128}$/.test(threadId.trim())) {
+      return { success: false, reason: 'invalid_id' };
+    }
+    const id = threadId.trim();
+    const safety = this.inspectReloadSafety();
+    if (safety.hasDraft) {
+      return { success: false, reason: 'has_draft' };
+    }
+    if (safety.isGenerating) {
+      return { success: false, reason: 'generating' };
+    }
+
+    const isElementClickableVisible = (el) => {
+      if (!el || el.hidden) return false;
+      try {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch (_) {}
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (rect && rect.width === 0 && rect.height === 0) return false;
+      return true;
+    };
+
+    const currentOrigin = window.location.origin;
+    if (id === '__main__') {
+      // 左サイドバー内の「メインチャット」項目を最優先でクリック
+      const mainCandidates = Array.from(document.querySelectorAll('button, [role="button"], a, div[tabindex="0"], li'));
+      for (const el of mainCandidates) {
+        const txt = (el.textContent || '').trim();
+        if (txt === 'メインチャット' || txt.toLowerCase() === 'main chat') {
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (!rect || (rect.left < 340 && rect.width > 0)) {
+            triggerReactClick(el);
+            return { success: true, method: 'click', id, title: 'メインチャット' };
+          }
+        }
+      }
+      const { el: chatNav } = queryFirst(SELECTORS.chatNavButton);
+      if (chatNav) {
+        triggerReactClick(chatNav);
+        return { success: true, method: 'click', id, title: 'メインチャット' };
+      }
+      try {
+        const mainUrl = new URL('/?__pwa=1', currentOrigin);
+        if (mainUrl.origin === currentOrigin) {
+          window.location.assign(mainUrl.href);
+          return { success: true, method: 'navigate', id, title: 'メインチャット' };
+        }
+      } catch (_) {}
+      return { success: false, reason: 'not_found' };
+    }
+
+    // サイドバー合成 ID（muse-sb-*）の場合は listThreads() を再実行せず対象要素から直接タイトル抽出＆可視検証
+    if (id.startsWith('muse-sb-')) {
+      const targetEl = document.querySelector(`[data-mascot-thread-id="${id}"]`);
+      if (targetEl && isElementClickableVisible(targetEl)) {
+        const targetTitle = this._extractSidebarThreadTitle(targetEl) || null;
+        triggerReactClick(targetEl);
+        return { success: true, method: 'click', id, title: targetTitle };
+      }
+      return { success: false, reason: 'not_found' };
+    }
+
+    const links = Array.from(document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href]'));
+    for (const a of links) {
+      if (a.closest && a.closest('main, .prose, [class*="group/msg"]')) continue;
+      try {
+        const u = new URL(a.getAttribute('href') || a.href, currentOrigin);
+        if (u.origin !== currentOrigin) continue;
+        const m = u.pathname.match(/^\/(chat|c|conversation|conversations|thread|threads)\/([A-Za-z0-9_-]{2,128})\/?$/);
+        if (m && m[2] === id) {
+          const targetTitle = this._extractSidebarThreadTitle(a) || null;
+          triggerReactClick(a);
+          return { success: true, method: 'click', id, title: targetTitle };
+        }
+      } catch (_) {}
+    }
+
+    return { success: false, reason: 'not_found' };
   }
 };
 

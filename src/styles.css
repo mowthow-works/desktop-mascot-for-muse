@@ -1089,6 +1089,276 @@ body.mode-mascot .avatar-name.refreshing {
   display: none !important;
 }
 
+/* マスコット待機状態: ネームプレート一体型 2 行カードの下段スレッド名行 (Issue #136, #139 案B) */
+.avatar-thread-badge {
+  display: none;
+}
+
+body.mode-mascot #avatar-column {
+  min-width: 132px;
+}
+
+body.mode-mascot.scale-small #avatar-column {
+  min-width: 108px;
+}
+
+body.mode-mascot .avatar-name-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+body.mode-mascot .avatar-limit-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+body.mode-mascot #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
+  width: 100%;
+  min-width: 132px;
+  max-width: 252px;
+  padding: 2px 8px;
+  justify-content: center;
+  border-radius: 11px 11px 0 0;
+  border-bottom-color: rgba(148, 163, 184, 0.24);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+body.mode-mascot.scale-small #avatar-column.has-thread-badge:not(:has(.avatar-status-pill:not(.hidden))) .avatar-name {
+  min-width: 108px;
+  max-width: 204px;
+  padding: 2px 6px;
+}
+
+body.mode-mascot .avatar-thread-badge {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  display: block;
+  width: 100%;
+  min-width: 132px;
+  max-width: 252px;
+  padding: 2px 17px 3px 8px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+  color: rgba(203, 213, 225, 0.96);
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-top: none;
+  border-radius: 0 0 11px 11px;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 9;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease, background-color 0.2s ease;
+}
+
+body.mode-mascot .avatar-thread-badge::after {
+  content: '⌄';
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-56%);
+  font-size: 10px;
+  line-height: 1;
+  color: rgba(148, 163, 184, 0.9);
+  pointer-events: none;
+}
+
+body.mode-mascot .avatar-thread-badge:hover {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: rgba(56, 189, 248, 0.75);
+  color: #ffffff;
+}
+
+body.mode-mascot .avatar-thread-badge:hover::after {
+  color: #38bdf8;
+}
+
+body.mode-mascot .avatar-thread-badge.hidden {
+  display: none !important;
+}
+
+body.mode-mascot.scale-small .avatar-thread-badge {
+  width: 100%;
+  min-width: 108px;
+  max-width: 204px;
+  padding: 1.5px 15px 2.5px 6px;
+  font-size: 9px;
+}
+
+/* ステータス表示中は情報優先度のためスレッド名バッジを一時非表示にする
+   ※ DOM の並び順（.avatar-status-pill の直後に .avatar-thread-badge）に依存するため要素順を変更しないこと */
+body.mode-mascot .avatar-status-pill:not(.hidden) ~ .avatar-thread-badge {
+  display: none !important;
+}
+
+body.mode-mascot .avatar-thread-badge.is-highlighted {
+  color: #f8fafc;
+  background: rgba(14, 116, 144, 0.94);
+  border-color: rgba(56, 189, 248, 0.95);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.72), 0 2px 8px rgba(0, 0, 0, 0.6);
+  animation: thread-badge-highlight 1.2s ease-out;
+}
+
+@keyframes thread-badge-highlight {
+  0% {
+    filter: brightness(1.32);
+  }
+  40% {
+    filter: brightness(1.16);
+  }
+  100% {
+    filter: brightness(1);
+  }
+}
+
+/* マスコットモード専用: スレッド一覧切替ポップアップ (Issue #136 Phase 2) */
+.mascot-thread-popover {
+  display: none;
+}
+
+body.mode-mascot .mascot-thread-popover {
+  position: fixed;
+  right: 168px;
+  bottom: 18px;
+  width: 230px;
+  max-height: 240px;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+  color: #e2e8f0;
+  z-index: 30;
+  overflow: hidden;
+}
+
+body.mode-mascot .hero-card.bubble-on-right .mascot-thread-popover {
+  right: auto;
+  left: 168px;
+}
+
+body.mode-mascot .mascot-thread-popover.hidden {
+  display: none !important;
+}
+
+.mascot-thread-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 11px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.mascot-thread-popover-close {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.mascot-thread-popover-close:hover {
+  color: #ffffff;
+}
+
+.mascot-thread-popover-status {
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+.mascot-thread-popover-status.is-error {
+  color: #fca5a5;
+}
+
+.mascot-thread-popover-status.hidden {
+  display: none !important;
+}
+
+.mascot-thread-popover-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 4px;
+  gap: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+}
+
+.mascot-thread-popover-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.mascot-thread-popover-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mascot-thread-popover-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+}
+
+.mascot-thread-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.mascot-thread-item:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.mascot-thread-item.is-current {
+  background: rgba(56, 189, 248, 0.2);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.mascot-thread-item:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.mascot-thread-item-mark {
+  flex: 0 0 12px;
+  font-size: 11px;
+  color: #38bdf8;
+}
+
+.mascot-thread-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 @keyframes pulse-status {
   0%, 100% {
     border-color: rgba(56, 189, 248, 0.45);

@@ -1131,6 +1131,7 @@ const geminiAdapter = {
     const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
     const url = (typeof window !== 'undefined' && window.location && window.location.href) || '';
     const delivery = this.detectDeliveryStatus(allMessages);
+    const isGenerating = !!findActiveStopButton() || isThinkingActive() || isToolExecutionActive();
 
     return {
       total_count: allMessages.length,
@@ -1143,7 +1144,8 @@ const geminiAdapter = {
       pathname,
       url,
       delivery_status: delivery.delivery_status,
-      delivery_detail: delivery.delivery_detail
+      delivery_detail: delivery.delivery_detail,
+      is_generating: isGenerating
     };
   },
 
@@ -1207,6 +1209,23 @@ const geminiAdapter = {
     const beforeTotalCount = queryAllFirst(SELECTORS.messageItems).list.length;
     const beforePathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
 
+    // 送信直前の診断メタ情報（会話本文・自由文言は一切含めない・Issue #134）
+    const preVisibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
+    const preHasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
+    const preSessionState = detectSessionState();
+    let preStateEnum = 'unknown';
+    try {
+      if (typeof this.getAvatarState === 'function') {
+        const st = await Promise.race([
+          Promise.resolve(this.getAvatarState()),
+          new Promise((resolve) => setTimeout(() => resolve(null), 250))
+        ]);
+        if (st && typeof st.state === 'string') {
+          preStateEnum = st.state;
+        }
+      }
+    } catch (_) {}
+
     try {
       window.dispatchEvent(new Event('online'));
     } catch (_) {}
@@ -1225,6 +1244,7 @@ const geminiAdapter = {
     // 送信ボタン探索（停止ボタンは絶対に押さない）
     let clickedSend = false;
     const { el: sendBtn } = queryFirst(SELECTORS.sendButton);
+    const sendBtnDisabledAtCheck = sendBtn && !isStopButtonElement(sendBtn) ? !!sendBtn.disabled : null;
     if (sendBtn && !isStopButtonElement(sendBtn) && !sendBtn.disabled && isElementVisible(sendBtn)) {
       sendBtn.click();
       clickedSend = true;
@@ -1265,13 +1285,21 @@ const geminiAdapter = {
           injectMethod,
           clickedSend,
           sendMethod: clickedSend ? 'button' : 'enter',
+          waitedMs: postInjectWaitMs,
+          preVisibilityState,
+          preHasFocus,
+          preStateEnum,
+          preSessionState,
+          sendBtnDisabledAtCheck,
           textLength: text.length,
           textSent: text
         };
       }
     }
 
-    throw new Error('SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした（二重送信防止のため再送信しません）');
+    throw new Error(
+      `SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした（二重送信防止のため再送信しません） (pre_vis=${preVisibilityState}, pre_focus=${preHasFocus}, pre_state=${preStateEnum}, pre_session=${preSessionState}, btn_disabled=${sendBtnDisabledAtCheck}, send_method=${clickedSend ? 'button' : 'enter'}, waited_ms=${postInjectWaitMs})`
+    );
   },
 
   async fetchUsageLimit() {
@@ -1352,6 +1380,135 @@ const geminiAdapter = {
       hasFocus,
       currentUrl: window.location.href
     };
+  },
+
+  /**
+   * サイドバーから既存の Gemini 会話スレッド（/app/<id> のみ、/gem/ は除外）をオンデマンド取得する (Issue #136 Phase 2)
+   */
+  listThreads(options = {}) {
+    if (detectSessionState() === 'logged_out') {
+      return { status: 'logged_out', threads: [], currentTitle: null };
+    }
+    if (!isPrimaryGeminiHost()) {
+      return { status: 'error', threads: [], currentTitle: null };
+    }
+    const maxItems = Math.max(1, Math.min(20, Number(options?.maxItems) || 15));
+    const currentOrigin = window.location.origin;
+    const currentPath = (window.location.pathname || '').replace(/\/+$/, '');
+    const parseAppThreadId = (rawHref) => {
+      if (!rawHref || typeof rawHref !== 'string') return null;
+      try {
+        const u = new URL(rawHref, currentOrigin);
+        if (u.origin !== currentOrigin) return null;
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        // /gem/ は新規会話になり得るため除外し、既存スレッド /app/<id> のみに限定
+        const m = u.pathname.match(/^\/app\/([A-Za-z0-9_-]{4,128})\/?$/);
+        if (!m) return null;
+        return { id: m[1], pathname: `/app/${m[1]}` };
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const links = Array.from(
+      document.querySelectorAll(
+        'side-navigation-content a[href*="/app/"], [data-test-id="conversations-list"] a[href*="/app/"], nav a[href*="/app/"]'
+      )
+    );
+    const seen = new Set();
+    const collected = [];
+    for (const a of links) {
+      const parsed = parseAppThreadId(a.getAttribute('href') || a.href);
+      if (!parsed || seen.has(parsed.id)) continue;
+      const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
+      const rawTitle = ((titleEl ? titleEl.textContent : a.textContent) || '').replace(/\s+/g, ' ').trim();
+      if (!rawTitle) continue;
+      const isCurrent =
+        a.getAttribute('aria-current') === 'page' ||
+        a.classList.contains('selected') ||
+        parsed.pathname === currentPath;
+      seen.add(parsed.id);
+      collected.push({ id: parsed.id, title: rawTitle, isCurrent });
+    }
+
+    const currentTitle = typeof this.getChatTitle === 'function' ? this.getChatTitle() : null;
+    let result = collected.slice(0, maxItems);
+    if (!result.some((t) => t.isCurrent)) {
+      const currentInAll = collected.find((t) => t.isCurrent);
+      if (currentInAll) {
+        result = [currentInAll, ...result.slice(0, maxItems - 1)];
+      } else {
+        const curParsed = parseAppThreadId(window.location.href);
+        if (curParsed && currentTitle) {
+          result = [{ id: curParsed.id, title: currentTitle, isCurrent: true }, ...result.slice(0, maxItems - 1)];
+        }
+      }
+    }
+
+    return {
+      status: result.length > 0 ? 'ok' : 'empty',
+      sidebarEmpty: collected.length === 0,
+      threads: result,
+      currentTitle
+    };
+  },
+
+  /**
+   * 指定された Gemini スレッド ID（/app/<id>）へ切り替える (Issue #136 Phase 2)
+   */
+  async switchThread(threadId) {
+    if (detectSessionState() === 'logged_out') {
+      return { success: false, reason: 'logged_out' };
+    }
+    if (!isPrimaryGeminiHost()) {
+      return { success: false, reason: 'invalid_origin' };
+    }
+    if (typeof threadId !== 'string' || !/^[A-Za-z0-9_-]{4,128}$/.test(threadId.trim())) {
+      return { success: false, reason: 'invalid_id' };
+    }
+    const id = threadId.trim();
+    const safety = this.inspectReloadSafety();
+    if (safety.hasDraft) {
+      return { success: false, reason: 'has_draft' };
+    }
+    if (safety.isGenerating) {
+      return { success: false, reason: 'generating' };
+    }
+
+    const currentOrigin = window.location.origin;
+    const links = Array.from(
+      document.querySelectorAll(
+        'side-navigation-content a[href*="/app/"], [data-test-id="conversations-list"] a[href*="/app/"], nav a[href*="/app/"]'
+      )
+    );
+    for (const a of links) {
+      try {
+        const u = new URL(a.getAttribute('href') || a.href, currentOrigin);
+        if (u.origin !== currentOrigin) continue;
+        const m = u.pathname.match(/^\/app\/([A-Za-z0-9_-]{4,128})\/?$/);
+        if (m && m[1] === id) {
+          const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
+          const targetTitle = ((titleEl ? titleEl.textContent : a.textContent) || '').replace(/\s+/g, ' ').trim() || null;
+          a.click();
+          return { success: true, method: 'click', id, title: targetTitle };
+        }
+      } catch (_) {}
+    }
+
+    // DOM にリンクが無い場合のみ、id から厳密検証済みの同一オリジン /app/<id> URL を組み立てて遷移
+    try {
+      const targetUrl = new URL(`/app/${id}`, currentOrigin);
+      if (
+        (targetUrl.protocol === 'https:' || targetUrl.protocol === 'http:') &&
+        targetUrl.origin === currentOrigin &&
+        targetUrl.pathname === `/app/${id}`
+      ) {
+        window.location.assign(targetUrl.href);
+        return { success: true, method: 'navigate', id, title: null };
+      }
+    } catch (_) {}
+
+    return { success: false, reason: 'not_found' };
   }
 };
 

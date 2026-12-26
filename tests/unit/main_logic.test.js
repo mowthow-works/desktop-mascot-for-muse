@@ -4752,4 +4752,178 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
       delete window.MascotEmotionTags;
     }
   });
+
+  it('Issue #136 Phase 1: 待機状態でスレッド名が常時表示され、名前変更時のみ約1.2秒ハイライトし、null/前面時は非表示になること', async () => {
+    const { eventListeners, state } = bootMascotForChatTitle({ initialChatTitle: null });
+
+    await vi.advanceTimersByTimeAsync(150);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    const badge = document.getElementById('avatar-thread-badge');
+    const bubbleChat = document.getElementById('mascot-bubble-chat-name');
+    const inputChat = document.getElementById('mascot-input-chat-name');
+    expect(badge).toBeTruthy();
+
+    // 1. chat_title が null のときは非表示
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+
+    // 2. 初回同期（null -> スレッドA）では表示されるが光らない
+    state.chatTitle = 'スレッドA';
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.classList.contains('hidden')).toBe(false);
+    expect(badge.textContent).toBe('スレッドA');
+    expect(badge.title).toBe('スレッドA');
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+    // 既存の入力バー側チャット名表示も回帰しないこと
+    expect(inputChat.textContent).toBe('スレッドA');
+
+    // 3. 前の名前があり、別の名前に変わったときだけ約1.2秒ハイライトする
+    const longTitle = 'とても長いスレッドタイトルで省略表示とtitle属性全文確認をするテストケース';
+    state.chatTitle = longTitle;
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.textContent).toBe(longTitle);
+    expect(badge.title).toBe(longTitle);
+    expect(badge.classList.contains('is-highlighted')).toBe(true);
+
+    // 1200ms 経過後にハイライトが外れること
+    await vi.advanceTimersByTimeAsync(1250);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+
+    // 4. chat_title が null になったら非表示になり、null からの復帰では光らない
+    state.chatTitle = null;
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.textContent).toBe('');
+    expect(badge.hasAttribute('title')).toBe(false);
+
+    state.chatTitle = '復帰後スレッド';
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.classList.contains('hidden')).toBe(false);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+
+    // 5. セッション画面が前面のときは重複表示せず、ハイライトもクリアされること
+    eventListeners['session-visibility-changed']({ payload: true });
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.classList.contains('is-highlighted')).toBe(false);
+    expect(inputChat.textContent).toBe('');
+    expect(bubbleChat.classList.contains('hidden')).toBe(true);
+  });
+
+  it('Issue #136 Phase 2: バッジクリックで一覧ポップアップが開き、XSS安全な描画・isCurrent非通信クローズ・別スレッド切替・下書き保護・Escクローズが機能すること', async () => {
+    const { invokeMock, state } = bootMascotForChatTitle({ initialChatTitle: '現在スレッド' });
+    const switchCalls = [];
+    let switchResponse = { success: true, method: 'click', id: 'thread-2', title: '切替先スレッド' };
+    const xssTitle = '<img src=x onerror=alert(1)>悪意タイトル';
+    const origImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'list_session_threads') {
+        return {
+          status: 'ok',
+          threads: [
+            { id: 'thread-1', title: '現在スレッド', isCurrent: true },
+            { id: 'thread-2', title: xssTitle, isCurrent: false },
+          ],
+          currentTitle: '現在スレッド',
+        };
+      }
+      if (cmd === 'switch_session_thread') {
+        switchCalls.push(args);
+        return switchResponse;
+      }
+      return origImpl ? origImpl(cmd, args) : {};
+    });
+
+    await vi.advanceTimersByTimeAsync(150);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    const badge = document.getElementById('avatar-thread-badge');
+    const popover = document.getElementById('mascot-thread-popover');
+    const list = document.getElementById('mascot-thread-popover-list');
+    const statusEl = document.getElementById('mascot-thread-popover-status');
+
+    // 1. バッジクリックでポップアップが開き、XSS文字列がHTML解釈されずテキスト描画されること
+    badge.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(popover.classList.contains('hidden')).toBe(false);
+    expect(list.querySelectorAll('img').length).toBe(0);
+    const items = list.querySelectorAll('button.mascot-thread-item');
+    expect(items.length).toBe(2);
+    expect(items[1].title).toBe(xssTitle);
+    expect(items[1].textContent).toContain(xssTitle);
+
+    // 2. isCurrent クリック時は switch_session_thread を呼ばず閉じること
+    items[0].click();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(switchCalls.length).toBe(0);
+    expect(popover.classList.contains('hidden')).toBe(true);
+
+    // 3. 再度開いて Esc キーで閉じること
+    badge.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(popover.classList.contains('hidden')).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(popover.classList.contains('hidden')).toBe(true);
+
+    // 4. has_draft 失敗時はポップアップを閉じず案内を表示すること
+    switchResponse = { success: false, reason: 'has_draft' };
+    badge.click();
+    await vi.advanceTimersByTimeAsync(50);
+    list.querySelectorAll('button.mascot-thread-item')[1].click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(switchCalls.length).toBe(1);
+    expect(switchCalls[0]).toEqual({ id: 'thread-2' });
+    expect(popover.classList.contains('hidden')).toBe(false);
+    expect(statusEl.textContent).toContain('未送信の下書き');
+
+    // 5. 切替成功時はポップアップが閉じてタイトル更新＆ハイライトし、切替先過去ログを新着誤認しないこと
+    switchResponse = { success: true, method: 'click', id: 'thread-2', title: '切替先スレッド' };
+    list.querySelectorAll('button.mascot-thread-item')[1].click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(popover.classList.contains('hidden')).toBe(true);
+    expect(badge.textContent).toBe('切替先スレッド');
+    expect(badge.classList.contains('is-highlighted')).toBe(true);
+
+    // 切替先スレッドの遷移中に空配列×2・質問DOM先行描画を挟んだ後に過去最新メッセージが返っても、吹き出し表示されないこと
+    const mascotBubble = document.getElementById('mascot-bubble');
+    mascotBubble.classList.add('hidden');
+    state.messages = [];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    state.messages = [{ role: 'user', text: '過去の質問' }];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    state.messages = [
+      { role: 'user', text: '過去の質問' },
+      { role: 'assistant', text: '切替先スレッドの過去メッセージ' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+    // 切替後8秒以内にコードブロック等の遅延描画で過去メッセージ本文が変化しても、
+    // ReferenceError を起こさずベースラインへ静かに吸収され、8秒経過後も吹き出し・未読バッジが誤点灯しないこと (Issue #139)
+    const unreadBadge = document.getElementById('unread-badge');
+    state.messages = [
+      { role: 'user', text: '過去の質問' },
+      { role: 'assistant', text: '切替先スレッドの過去メッセージ\nコードブロック遅延描画分' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
+
+    // 8秒の保護ウィンドウ経過後に再ポーリングしても、吸収済みベースラインのため吹き出しも未読バッジも出ないこと
+    await vi.advanceTimersByTimeAsync(9000);
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+    expect(unreadBadge.classList.contains('hidden')).toBe(true);
+  });
 });

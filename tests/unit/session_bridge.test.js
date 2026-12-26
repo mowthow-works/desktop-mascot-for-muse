@@ -1135,4 +1135,176 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
       document.removeEventListener('visibilitychange', onVis);
     }
   });
+
+  it('Issue #136 Phase 2: bridge_core 転送と Muse React サイドバー抽出（本文リンク除外・経過時間除外・非表示not_found）が機能すること', async () => {
+    document.body.innerHTML = `
+      <div id="sidebar" style="width:260px;height:600px;">
+        <div id="heading">サイドチャット</div>
+        <button id="sb-main">メインチャット</button>
+        <button id="sb-1"><span>メイン2</span><span>1h</span></button>
+        <button id="sb-2"><span>Muse mascot 開発を確認</span><span>47m</span></button>
+      </div>
+      <main>
+        <div class="prose"><a href="/thread/in-body-link-999">本文内リンク</a></div>
+      </main>
+    `;
+    const mockRect = (el, r) => {
+      el.getBoundingClientRect = () => ({ left: r.left, top: r.top, width: r.width, height: r.height, right: r.left + r.width, bottom: r.top + r.height });
+    };
+    mockRect(document.getElementById('sidebar'), { left: 0, top: 0, width: 260, height: 600 });
+    mockRect(document.getElementById('heading'), { left: 20, top: 40, width: 120, height: 24 });
+    mockRect(document.getElementById('sb-main'), { left: 20, top: 10, width: 180, height: 32 });
+    mockRect(document.getElementById('sb-1'), { left: 20, top: 80, width: 180, height: 32 });
+    mockRect(document.getElementById('sb-2'), { left: 20, top: 120, width: 180, height: 32 });
+
+    // 1. bridge_core 経由で listThreads が転送され、本文内リンクを拾わず React サイドバーから経過時間を除いて抽出すること
+    const listed = await window.__MASCOT_BRIDGE__.listThreads();
+    expect(listed.status).toBe('ok');
+    expect(listed.sidebarEmpty).toBe(false);
+    const titles = listed.threads.map((t) => t.title);
+    expect(titles).toContain('メインチャット');
+    expect(titles).toContain('メイン2');
+    expect(titles).toContain('Muse mascot 開発を確認');
+    expect(titles).not.toContain('本文内リンク');
+    expect(titles.some((t) => t.includes('1h') || t.includes('47m'))).toBe(false);
+
+    // 2. bridge_core 経由で switchThread が転送され、対象要素をクリックしてクリーンなタイトルを返すこと
+    const targetItem = listed.threads.find((t) => t.title === 'Muse mascot 開発を確認');
+    expect(targetItem).toBeTruthy();
+    let sb2Clicked = false;
+    document.getElementById('sb-2').addEventListener('click', () => { sb2Clicked = true; });
+    const switched = await window.__MASCOT_BRIDGE__.switchThread(targetItem.id);
+    expect(switched.success).toBe(true);
+    expect(switched.title).toBe('Muse mascot 開発を確認');
+    expect(sb2Clicked).toBe(true);
+
+    // 3. 対象要素が非表示の場合はクリックせず not_found を返すこと
+    document.getElementById('sb-2').style.display = 'none';
+    sb2Clicked = false;
+    const hiddenSwitch = await window.__MASCOT_BRIDGE__.switchThread(targetItem.id);
+    expect(hiddenSwitch.success).toBe(false);
+    expect(hiddenSwitch.reason).toBe('not_found');
+    expect(sb2Clicked).toBe(false);
+  });
+
+  it('Issue #134 案1: getMessagesMeta が停止ボタン基準の is_generating を返し、sendMessage が preStateEnum / preSessionState を返すこと', async () => {
+    document.body.innerHTML = `
+      <main>
+        <textarea placeholder="メッセージを入力"></textarea>
+        <button aria-label="送信">送信</button>
+      </main>
+    `;
+    const metaIdle = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaIdle.is_generating).toBe(false);
+
+    const stopBtn = document.createElement('button');
+    stopBtn.setAttribute('aria-label', '停止');
+    stopBtn.textContent = '停止';
+    document.querySelector('main').appendChild(stopBtn);
+    const metaGen = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaGen.is_generating).toBe(true);
+
+    // 送信テスト: getAvatarState 経由で preStateEnum が unknown にならず idle として返ること
+    stopBtn.remove();
+    const ta = document.querySelector('textarea');
+    const sendBtn = document.querySelector('button[aria-label="送信"]');
+    sendBtn.addEventListener('click', () => {
+      ta.value = '';
+    });
+    const res = await window.__MASCOT_BRIDGE__.sendMessage('診断ログテスト', { minWaitMs: 0, pollStepMs: 10 });
+    expect(res.success).toBe(true);
+    expect(res.preSessionState).toBe('ready');
+    expect(res.preStateEnum).toBe('idle');
+  });
+
+  it('Issue #147 / #148: findActiveStopButton が不可視祖先・入力欄外ボタンを除外し、detectDeliveryStatus がアイコン付き・親兄弟フッターの配信未確認を検知すること', async () => {
+    const defineInnerText = (el, text) => {
+      Object.defineProperty(el, 'innerText', { value: text, configurable: true });
+    };
+
+    // 1. 不可視祖先・ナビ/サイドバー/ヘッダー内の停止ボタンは誤検知しない
+    document.body.innerHTML = `
+      <header><button aria-label="同期を停止">停止</button></header>
+      <aside><button aria-label="停止">停止</button></aside>
+      <nav><button aria-label="Stop">Stop</button></nav>
+      <main>
+        <div style="display: none"><button aria-label="回答を停止">停止</button></div>
+        <div aria-hidden="true"><button aria-label="生成を停止">停止</button></div>
+        <form>
+          <textarea placeholder="メッセージを入力"></textarea>
+          <button aria-label="送信">送信</button>
+        </form>
+      </main>
+    `;
+    const metaIgnored = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaIgnored.is_generating).toBe(false);
+
+    // 2. 親要素直後の兄弟フッターの「配信が確認されていません」を検知
+    document.body.innerHTML = `
+      <main>
+        <div class="msg-row">
+          <div class="group/msg">
+            <span class="sr-only">自分:</span>
+            <div class="prose">テスト送信本文</div>
+          </div>
+        </div>
+        <div class="delivery-footer">配信が確認されていません</div>
+      </main>
+    `;
+    defineInnerText(document.querySelector('.prose'), 'テスト送信本文');
+    const metaSib = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaSib.delivery_status).toBe('unconfirmed');
+    expect(metaSib.delivery_detail).toContain('配信が確認されていません');
+
+    // 3. アイコン(<svg>)付きのステータス要素でも検知し、.prose 本文内は除外
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg">
+          <span class="sr-only">自分:</span>
+          <div class="prose">テスト送信本文</div>
+          <div class="status-with-icon"><svg></svg>配信が確認されていません</div>
+        </div>
+      </main>
+    `;
+    defineInnerText(document.querySelector('.prose'), 'テスト送信本文');
+    const metaIcon = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaIcon.delivery_status).toBe('unconfirmed');
+
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg">
+          <span class="sr-only">自分:</span>
+          <div class="prose">配信が確認されていませんという本文テスト</div>
+        </div>
+      </main>
+    `;
+    defineInnerText(document.querySelector('.prose'), '配信が確認されていませんという本文テスト');
+    const metaBody = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaBody.delivery_status).toBe('ok');
+  });
+
+  it('Issue #148: カスタムアバターの blob 動画サイズが旧 making_something 帯域(406KB)でも blob_size 誤判定せず idle を返すこと', async () => {
+    document.body.innerHTML = `
+      <main>
+        <video data-hatch-media-owner="avatar-layer" src="blob:https://muse.ai/custom-avatar-idle"></video>
+      </main>
+    `;
+    const origFetch = globalThis.fetch;
+    let fetchCalled = false;
+    globalThis.fetch = async () => {
+      fetchCalled = true;
+      return {
+        ok: true,
+        blob: async () => ({ size: 406030 }),
+      };
+    };
+    try {
+      const res = await window.__MASCOT_BRIDGE__.getAvatarState();
+      expect(res.state).toBe('idle');
+      expect(res.source).not.toBe('blob_size');
+      expect(fetchCalled).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
