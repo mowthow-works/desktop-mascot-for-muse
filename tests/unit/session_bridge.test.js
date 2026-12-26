@@ -1216,4 +1216,37 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(res.preSessionState).toBe('ready');
     expect(res.preStateEnum).toBe('idle');
   });
+
+  it('Issue #147: findActiveStopButton が不可視祖先や入力欄外のナビ/サイドバー内ボタンを除外し、stop_button_diag を返すこと', async () => {
+    document.body.innerHTML = `
+      <header><button aria-label="同期を停止">停止</button></header>
+      <aside><button aria-label="停止">停止</button></aside>
+      <nav><button aria-label="Stop">Stop</button></nav>
+      <main>
+        <div style="display: none"><button aria-label="回答を停止">停止</button></div>
+        <div aria-hidden="true"><button aria-label="生成を停止">停止</button></div>
+        <form>
+          <textarea placeholder="メッセージを入力"></textarea>
+          <button aria-label="送信">送信</button>
+        </form>
+      </main>
+    `;
+
+    const metaIgnored = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaIgnored.is_generating).toBe(false);
+    expect(metaIgnored.stop_button_diag).toBeNull();
+
+    // 入力フォーム内に可視の停止ボタンが出たときのみ true になり、診断情報に has_send / label が含まれること
+    const form = document.querySelector('form');
+    const stopBtn = document.createElement('button');
+    stopBtn.setAttribute('aria-label', '回答を停止');
+    form.appendChild(stopBtn);
+
+    const metaActive = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaActive.is_generating).toBe(true);
+    expect(metaActive.stop_button_diag).toContain('label=回答を停止');
+    expect(metaActive.stop_button_diag).toContain('in_main=true');
+    expect(metaActive.stop_button_diag).toContain('same_form=true');
+    expect(metaActive.stop_button_diag).toContain('has_send=true');
+  });
 });

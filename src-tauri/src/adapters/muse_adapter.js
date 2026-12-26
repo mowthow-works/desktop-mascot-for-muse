@@ -108,15 +108,75 @@ function queryAllFirst(candidates, root = document) {
 }
 
 /**
- * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63)
- * "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ * 要素自身および全祖先が可視状態かを確認する（Issue #147）
+ */
+function isElementAncestorVisible(el) {
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(cur) : null;
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (style.opacity !== '' && parseFloat(style.opacity) === 0) return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+/**
+ * 入力欄（composer）と無関係なナビ/サイドバー/ヘッダー/ダイアログ内のボタンか判定する（Issue #147）
+ */
+function isUnrelatedStopButtonContainer(btn, chatInput) {
+  const container = typeof btn.closest === 'function'
+    ? btn.closest('nav, aside, header, [role="menu"], [role="listbox"], [role="dialog"]')
+    : null;
+  if (!container) return false;
+  if (chatInput && typeof container.contains === 'function' && container.contains(chatInput)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 停止ボタンの誤検知・残存切り分け用の安全な診断文字列を生成する（本文は含めない・Issue #147）
+ */
+function describeStopButton(btn, chatInput) {
+  if (!btn) return null;
+  const rawLabel = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+  const label = rawLabel.replace(/[,;]/g, ' ').slice(0, 24);
+  const inMain = typeof btn.closest === 'function' ? !!btn.closest('main') : false;
+  const inForm = typeof btn.closest === 'function' ? !!btn.closest('form') : false;
+  let rectStr = '0x0';
+  try {
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const r = btn.getBoundingClientRect();
+      rectStr = `${Math.round(r.width)}x${Math.round(r.height)}`;
+    }
+  } catch (_) {}
+  let hasEnabledSend = false;
+  try {
+    const { el: sendBtn } = queryFirst(SELECTORS.sendButton);
+    if (sendBtn && !sendBtn.disabled && isElementAncestorVisible(sendBtn)) {
+      hasEnabledSend = true;
+    }
+  } catch (_) {}
+  const sameComposer = !!(chatInput && typeof btn.closest === 'function' && chatInput.closest('form') && btn.closest('form') === chatInput.closest('form'));
+  return `label=${label || 'none'}|in_main=${inMain}|in_form=${inForm}|same_form=${sameComposer}|has_send=${hasEnabledSend}|rect=${rectStr}`;
+}
+
+/**
+ * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63, #147)
+ * - "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ * - 不可視の祖先要素や入力欄外のナビ/サイドバー/ヘッダー/ダイアログ内ボタンを除外する。
  */
 function findActiveStopButton() {
+  const { el: chatInput } = queryFirst(SELECTORS.chatInput);
   const buttons = document.querySelectorAll('button[aria-label], button[title]');
   for (const btn of buttons) {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.hidden) continue;
-    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(btn) : null;
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+    if (!isElementAncestorVisible(btn)) continue;
+    if (isUnrelatedStopButtonContainer(btn, chatInput)) continue;
     const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`.trim();
     if (!label) continue;
     if (/停止/.test(label) || /(?:^|[\s_-])stop(?:$|[\s_-])/i.test(label)) {
@@ -1403,7 +1463,10 @@ const museAdapter = {
     }
 
     const delivery = this.detectDeliveryStatus(messageEls, allMessages);
-    const isGenerating = !!findActiveStopButton();
+    const { el: chatInputForDiag } = queryFirst(SELECTORS.chatInput);
+    const stopBtn = findActiveStopButton();
+    const isGenerating = !!stopBtn;
+    const stopButtonDiag = stopBtn ? describeStopButton(stopBtn, chatInputForDiag) : null;
 
     return {
       total_count: allMessages.length,
@@ -1415,7 +1478,8 @@ const museAdapter = {
       messages: includeMessages ? allMessages.slice(-parsedLimit) : [],
       delivery_status: delivery.delivery_status,
       delivery_detail: delivery.delivery_detail,
-      is_generating: isGenerating
+      is_generating: isGenerating,
+      stop_button_diag: stopButtonDiag
     };
   },
 
