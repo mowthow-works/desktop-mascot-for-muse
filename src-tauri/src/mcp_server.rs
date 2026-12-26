@@ -71,6 +71,16 @@ pub struct McpJob {
     pub first_working_elapsed_secs: Option<u64>,
     /// 非 busy（idle 等）のまま is_generating=true が閾値秒継続した疑いログを出力済みか（Issue #147）
     pub idle_gen_suspect_logged: bool,
+    /// `delivery=sending` かつアバター非 busy が連続開始した経過秒（連続滞留計測用・Issue #147）
+    pub sending_idle_since_secs: Option<u64>,
+    /// 非 busy かつ `is_generating=true` が連続開始した経過秒（連続滞留計測用・Issue #147）
+    pub idle_gen_since_secs: Option<u64>,
+    /// 最終観測したアバター状態（終了ログ用・Issue #147）
+    pub last_observed_state: String,
+    /// 最終観測した配信ステータス（終了ログ用・Issue #147）
+    pub last_observed_delivery: String,
+    /// 終了ログ（完了・失敗・タイムアウト・スイープ失効）を1回だけ出力するためのガード（Issue #147）
+    pub terminal_logged: bool,
     pub pre_send_gap_secs: u64,
     pub noactivate_wake_attempted: bool,
     pub status: JobStatus,
@@ -114,6 +124,40 @@ struct JobStore {
     order: VecDeque<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ExpiredPendingJobLog {
+    job_id: String,
+    elapsed_secs: u64,
+    chars: usize,
+    last_state: String,
+    last_delivery: String,
+    observed_generating: bool,
+}
+
+static MCP_RECOVERY_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn log_expired_pending_jobs(app: Option<&AppHandle>, expired: &[ExpiredPendingJobLog], reason: &str) {
+    let provider_key = provider::current_provider().key;
+    for item in expired {
+        let detail = format!(
+            "provider={}, job_id={}, reason={}, chars={}, elapsed_secs={}, last_state={}, last_delivery={}, observed_generating={}",
+            provider_key,
+            item.job_id,
+            reason,
+            item.chars,
+            item.elapsed_secs,
+            item.last_state,
+            item.last_delivery,
+            item.observed_generating
+        );
+        if let Some(a) = app {
+            crate::append_recovery_log(a, "mcp_job_timeout", &detail);
+        } else if let Some(path) = MCP_RECOVERY_LOG_PATH.get() {
+            crate::append_recovery_log_to_path(path, "mcp_job_timeout", &detail);
+        }
+    }
+}
+
 impl JobStore {
     fn insert(&mut self, job: McpJob) {
         let id = job.job_id.clone();
@@ -132,16 +176,17 @@ impl JobStore {
         self.order.back().cloned()
     }
 
-    fn active_pending_job_id(&mut self) -> Option<String> {
-        let mut expired = Vec::new();
+    fn active_pending_job_id_with_expired(&mut self) -> (Option<String>, Vec<ExpiredPendingJobLog>) {
+        let mut expired_ids = Vec::new();
         for (id, job) in &self.jobs {
             if job.status == JobStatus::Pending
                 && job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS)
             {
-                expired.push(id.clone());
+                expired_ids.push(id.clone());
             }
         }
-        for id in expired {
+        let mut expired_logs = Vec::new();
+        for id in expired_ids {
             if let Some(job) = self.jobs.get_mut(&id) {
                 let provider_name = crate::provider::current_provider().display_name;
                 job.status = JobStatus::Failed;
@@ -149,9 +194,21 @@ impl JobStore {
                     "{} からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。",
                     provider_name
                 ));
+                if !job.terminal_logged {
+                    job.terminal_logged = true;
+                    expired_logs.push(ExpiredPendingJobLog {
+                        job_id: job.job_id.clone(),
+                        elapsed_secs: job.sent_at.elapsed().as_secs(),
+                        chars: job.sent_text_chars,
+                        last_state: job.last_observed_state.clone(),
+                        last_delivery: job.last_observed_delivery.clone(),
+                        observed_generating: job.observed_generating,
+                    });
+                }
             }
         }
-        self.order
+        let active = self
+            .order
             .iter()
             .rev()
             .find(|id| {
@@ -160,7 +217,8 @@ impl JobStore {
                     .map(|j| j.status == JobStatus::Pending)
                     .unwrap_or(false)
             })
-            .cloned()
+            .cloned();
+        (active, expired_logs)
     }
 }
 
@@ -271,22 +329,42 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// 現在 pending 中の MCP ジョブが存在するか（自動リロードやウェイク干渉抑止用）。
 pub fn has_pending_job() -> bool {
-    if let Ok(mut store) = job_store_mutex().lock() {
-        store.active_pending_job_id().is_some()
+    let (has_active, expired) = if let Ok(mut store) = job_store_mutex().lock() {
+        let (active, exp) = store.active_pending_job_id_with_expired();
+        (active.is_some(), exp)
     } else {
-        false
+        (false, Vec::new())
+    };
+    if !expired.is_empty() {
+        log_expired_pending_jobs(None, &expired, "ttl_300s_sweep_has_pending");
     }
+    has_active
 }
 
 /// チャレンジ検知時に進行中の全 MCP ジョブを即座に失敗終了する（再試行禁止エラー明示）。
 pub fn fail_all_pending_jobs_for_challenge(error_msg: &str) {
+    let mut failed_logs = Vec::new();
     if let Ok(mut store) = job_store_mutex().lock() {
         for job in store.jobs.values_mut() {
             if job.status == JobStatus::Pending {
                 job.status = JobStatus::Failed;
                 job.error_message = Some(error_msg.to_string());
+                if !job.terminal_logged {
+                    job.terminal_logged = true;
+                    failed_logs.push(ExpiredPendingJobLog {
+                        job_id: job.job_id.clone(),
+                        elapsed_secs: job.sent_at.elapsed().as_secs(),
+                        chars: job.sent_text_chars,
+                        last_state: job.last_observed_state.clone(),
+                        last_delivery: job.last_observed_delivery.clone(),
+                        observed_generating: job.observed_generating,
+                    });
+                }
             }
         }
+    }
+    if !failed_logs.is_empty() {
+        log_expired_pending_jobs(None, &failed_logs, "challenge_gate_blocked");
     }
 }
 
@@ -295,6 +373,9 @@ pub fn endpoint_url_for_port(port: u16) -> String {
 }
 
 pub fn init_from_config(app: AppHandle) {
+    if let Some(log_path) = provider::resolve_provider_log_path(&app) {
+        let _ = MCP_RECOVERY_LOG_PATH.set(log_path);
+    }
     let mut cfg = load_config_internal(&app);
     if cfg.mcp_port < 1024 {
         cfg.mcp_port = provider::current_provider().default_mcp_port;
@@ -476,11 +557,14 @@ pub async fn apply_config(
 
 pub fn get_status(app: &AppHandle) -> McpServerStatus {
     let cfg = load_config_internal(app);
-    let active_job_id = if let Ok(mut store) = job_store_mutex().lock() {
-        store.active_pending_job_id()
+    let (active_job_id, expired) = if let Ok(mut store) = job_store_mutex().lock() {
+        store.active_pending_job_id_with_expired()
     } else {
-        None
+        (None, Vec::new())
     };
+    if !expired.is_empty() {
+        log_expired_pending_jobs(Some(app), &expired, "ttl_300s_sweep_status");
+    }
 
     let (running, last_error, runtime_port, runtime_token) =
         if let Ok(rt) = runtime_mutex().lock() {
@@ -1148,17 +1232,17 @@ fn format_job_working_metrics(first_working_secs: Option<u64>, total_elapsed_sec
     }
 }
 
-/// 非 busy（idle 等）のまま停止ボタン基準の `is_generating=true` が閾値秒以上継続したら診断ログを出す判定（Issue #147）。
+/// 非 busy（idle 等）のまま停止ボタン基準の `is_generating=true` が閾値秒以上**連続**継続したら診断ログを出す判定（Issue #147）。
 fn should_log_idle_gen_suspect(
     already_logged: bool,
     avatar_state: &str,
     is_generating: bool,
-    elapsed_secs: u64,
+    continuous_secs: u64,
 ) -> bool {
     !already_logged
         && is_generating
         && !is_busy_avatar_state(avatar_state)
-        && elapsed_secs >= IDLE_GEN_SUSPECT_LOG_SECS
+        && continuous_secs >= IDLE_GEN_SUSPECT_LOG_SECS
 }
 
 pub fn format_delivery_unconfirmed_error(
@@ -1220,7 +1304,9 @@ pub fn evaluate_reply_completion_at(
     avatar_state: &str,
     elapsed_secs: u64,
 ) -> CompletionEval {
-    let is_busy = is_busy_avatar_state(avatar_state) || meta.is_generating.unwrap_or(false);
+    let is_avatar_busy = is_busy_avatar_state(avatar_state);
+    let meta_is_gen = meta.is_generating.unwrap_or(false);
+    let is_busy = is_avatar_busy || meta_is_gen;
     if is_busy {
         job.observed_generating = true;
         if job.first_working_elapsed_secs.is_none() {
@@ -1235,6 +1321,15 @@ pub fn evaluate_reply_completion_at(
         .trim()
         .to_ascii_lowercase();
     let detail = meta.delivery_detail.clone();
+    job.last_observed_state = avatar_state.to_string();
+    job.last_observed_delivery = delivery_status.clone();
+
+    // 非 busy + is_generating=true の連続滞留秒を追跡（総経過秒による誤爆防止・Issue #147）
+    if !is_avatar_busy && meta_is_gen {
+        job.idle_gen_since_secs.get_or_insert(elapsed_secs);
+    } else {
+        job.idle_gen_since_secs = None;
+    }
 
     // 送信メッセージが末尾に表示中（まだ assistant がその後に来ていない）なら配信状態と滞留を評価
     if meta.last_user_index > meta.last_assistant_index {
@@ -1258,19 +1353,18 @@ pub fn evaluate_reply_completion_at(
                 };
             }
 
-            let is_avatar_busy = is_busy_avatar_state(avatar_state);
+            // delivery=sending かつアバター非 busy の連続滞留秒を追跡（Issue #147）
+            let sending_idle_streak = if delivery_status == "sending" && !is_avatar_busy {
+                let since = *job.sending_idle_since_secs.get_or_insert(elapsed_secs);
+                Some(elapsed_secs.saturating_sub(since))
+            } else {
+                job.sending_idle_since_secs = None;
+                None
+            };
 
-            // 一度も生成状態（working / making_something / thinking 等）に入らず idle 滞留している場合
-            // または delivery=sending かつアバター非 busy が長期継続している場合（停止ボタンが出続けても滞留扱い・Issue #147）
-            let stalled_before_gen = !is_busy && !job.observed_generating;
-            let stalled_while_sending_idle = delivery_status == "sending" && !is_avatar_busy;
-            if stalled_before_gen || stalled_while_sending_idle {
-                let fail_secs = if stalled_before_gen {
-                    SEND_STALLED_IDLE_FAIL_SECS
-                } else {
-                    SENDING_IDLE_STALL_FAIL_SECS
-                };
-                if elapsed_secs >= fail_secs {
+            // 1) 一度も生成状態（working / making_something / thinking / 停止ボタン等）に入らず idle 滞留している場合（従来通り 18s 警告 / 60s 失敗）
+            if !is_busy && !job.observed_generating {
+                if elapsed_secs >= SEND_STALLED_IDLE_FAIL_SECS {
                     return CompletionEval::SendStalledIdle {
                         elapsed_secs,
                         delivery_status,
@@ -1285,9 +1379,28 @@ pub fn evaluate_reply_completion_at(
                         detail,
                     };
                 }
+            } else if let Some(streak_secs) = sending_idle_streak {
+                // 2) 停止ボタンが出続けていても delivery=sending かつアバター非 busy が連続継続している場合（連続 18s 警告 / 連続 90s fail-closed）
+                if streak_secs >= SENDING_IDLE_STALL_FAIL_SECS {
+                    return CompletionEval::SendStalledIdle {
+                        elapsed_secs,
+                        delivery_status,
+                        detail,
+                    };
+                }
+                if !job.early_stall_warned && streak_secs >= DELIVERY_EARLY_WARN_SECS {
+                    job.early_stall_warned = true;
+                    return CompletionEval::EarlyStallWarning {
+                        elapsed_secs,
+                        delivery_status,
+                        detail,
+                    };
+                }
             }
         }
         return CompletionEval::Waiting;
+    } else {
+        job.sending_idle_since_secs = None;
     }
 
     let Some(latest) = meta.latest_assistant.as_ref() else {
@@ -1461,17 +1574,23 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         return jsonrpc_tool_text(id, MCP_SEND_IN_FLIGHT_ERROR.to_string(), true);
     };
 
-    if let Ok(mut store) = job_store_mutex().lock() {
-        if let Some(pending_id) = store.active_pending_job_id() {
-            return jsonrpc_tool_text(
-                id,
-                format!(
-                    "現在別のメッセージに対する {} の返信を待機中です（job_id: {}）。先に {} で完了を確認してください。",
-                    provider_name, pending_id, get_reply_tool
-                ),
-                true,
-            );
-        }
+    let (pending_id_opt, expired_on_send) = if let Ok(mut store) = job_store_mutex().lock() {
+        store.active_pending_job_id_with_expired()
+    } else {
+        (None, Vec::new())
+    };
+    if !expired_on_send.is_empty() {
+        log_expired_pending_jobs(Some(app), &expired_on_send, "ttl_300s_sweep_before_send");
+    }
+    if let Some(pending_id) = pending_id_opt {
+        return jsonrpc_tool_text(
+            id,
+            format!(
+                "現在別のメッセージに対する {} の返信を待機中です（job_id: {}）。先に {} で完了を確認してください。",
+                provider_name, pending_id, get_reply_tool
+            ),
+            true,
+        );
     }
 
     let session = match ensure_session_window(app) {
@@ -1668,6 +1787,11 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         observed_generating: false,
         first_working_elapsed_secs: None,
         idle_gen_suspect_logged: false,
+        sending_idle_since_secs: None,
+        idle_gen_since_secs: None,
+        last_observed_state: "unknown".to_string(),
+        last_observed_delivery: "ok".to_string(),
+        terminal_logged: false,
         pre_send_gap_secs,
         noactivate_wake_attempted: pre_send_wake_attempted,
         status: JobStatus::Pending,
@@ -1809,20 +1933,31 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         if let Ok(mut store) = job_store_mutex().lock() {
             if let Some(job) = store.jobs.get_mut(&target_job_id) {
                 if job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS) {
+                    let elapsed_secs = job.sent_at.elapsed().as_secs();
                     let msg = format!(
                         "{} からの返信待ちが制限時間（5分）を超過したためタイムアウトしました。",
                         provider_name
                     );
                     job.status = JobStatus::Failed;
                     job.error_message = Some(msg.clone());
-                    crate::append_recovery_log(
-                        app,
-                        "mcp_job_timeout",
-                        &format!(
-                            "job_id={}, chars={}, last_state={}, observed_generating={}",
-                            target_job_id, job.sent_text_chars, last_state, job.observed_generating
-                        ),
-                    );
+                    if !job.terminal_logged {
+                        job.terminal_logged = true;
+                        let provider_key = provider::current_provider().key;
+                        crate::append_recovery_log(
+                            app,
+                            "mcp_job_timeout",
+                            &format!(
+                                "provider={}, job_id={}, reason=get_reply_ttl_300s, chars={}, elapsed_secs={}, last_state={}, last_delivery={}, observed_generating={}",
+                                provider_key,
+                                target_job_id,
+                                job.sent_text_chars,
+                                elapsed_secs,
+                                last_state,
+                                job.last_observed_delivery,
+                                job.observed_generating
+                            ),
+                        );
+                    }
                     return jsonrpc_tool_text(id, msg, true);
                 }
             }
@@ -1871,13 +2006,17 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                             } else {
                                 None
                             };
+                            let idle_gen_continuous_secs = job
+                                .idle_gen_since_secs
+                                .map(|since| elapsed.saturating_sub(since))
+                                .unwrap_or(0);
                             let idle_gen_suspect_now =
                                 matches!(ev, CompletionEval::Waiting)
                                     && should_log_idle_gen_suspect(
                                         job.idle_gen_suspect_logged,
                                         &last_state,
                                         meta_is_gen,
-                                        elapsed,
+                                        idle_gen_continuous_secs,
                                     );
                             if idle_gen_suspect_now {
                                 job.idle_gen_suspect_logged = true;
@@ -1886,6 +2025,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 CompletionEval::Completed(reply_text) => {
                                     job.status = JobStatus::Completed;
                                     job.reply_text = Some(reply_text.clone());
+                                    job.terminal_logged = true;
                                 }
                                 CompletionEval::DeliveryUnconfirmed {
                                     delivery_status,
@@ -1898,6 +2038,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                     );
                                     job.status = JobStatus::Failed;
                                     job.error_message = Some(err_msg);
+                                    job.terminal_logged = true;
                                 }
                                 CompletionEval::SendStalledIdle {
                                     elapsed_secs,
@@ -1912,6 +2053,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                     );
                                     job.status = JobStatus::Failed;
                                     job.error_message = Some(err_msg);
+                                    job.terminal_logged = true;
                                 }
                                 CompletionEval::EarlyStallWarning { .. }
                                 | CompletionEval::Waiting => {}
@@ -2183,11 +2325,38 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
 
-    let warned_note = job_store_mutex()
+    let (warned_note, wait_elapsed_secs, wait_last_delivery, wait_observed_gen) = job_store_mutex()
         .lock()
         .ok()
-        .and_then(|s| s.jobs.get(&target_job_id).map(|j| j.early_stall_warned))
-        .unwrap_or(false);
+        .and_then(|s| {
+            s.jobs.get(&target_job_id).map(|j| {
+                (
+                    j.early_stall_warned,
+                    j.sent_at.elapsed().as_secs(),
+                    j.last_observed_delivery.clone(),
+                    j.observed_generating,
+                )
+            })
+        })
+        .unwrap_or((false, 0, "unknown".to_string(), false));
+    let is_focused = session.is_focused().unwrap_or(false);
+    let provider_key = provider::current_provider().key;
+    crate::append_recovery_log(
+        app,
+        "mcp_get_reply_wait_ended",
+        &format!(
+            "provider={}, job_id={}, wait_secs={}, elapsed_secs={}, last_state={}, last_delivery={}, observed_gen={}, warned={}, focused={}",
+            provider_key,
+            target_job_id,
+            wait_seconds,
+            wait_elapsed_secs,
+            last_state,
+            wait_last_delivery,
+            wait_observed_gen,
+            warned_note,
+            is_focused
+        ),
+    );
     let stall_hint = if warned_note {
         "\n※送信中のまま滞留している可能性があります。セッション画面をクリックすると送信が進む場合があります。"
     } else {
@@ -2241,6 +2410,11 @@ mod tests {
             observed_generating: false,
             first_working_elapsed_secs: None,
             idle_gen_suspect_logged: false,
+            sending_idle_since_secs: None,
+            idle_gen_since_secs: None,
+            last_observed_state: "unknown".to_string(),
+            last_observed_delivery: "ok".to_string(),
+            terminal_logged: false,
             pre_send_gap_secs: 0,
             noactivate_wake_attempted: false,
             status: JobStatus::Pending,
@@ -2930,7 +3104,12 @@ mod tests {
         };
 
         let mut job = make_job(2, 1, 1);
-        // 18秒: 停止ボタンがあっても delivery=sending + idle なら早期警告
+        // 0秒時点で sending + idle + 停止ボタン 開始
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 0),
+            CompletionEval::Waiting
+        );
+        // 連続 18秒: 停止ボタンがあっても delivery=sending + idle なら早期警告
         assert_eq!(
             evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 18),
             CompletionEval::EarlyStallWarning {
@@ -2939,16 +3118,39 @@ mod tests {
                 detail: Some("送信中".to_string()),
             }
         );
-        // 54秒: 13:45:22 のようなウェイクアップ自然回復を許容するためまだ Waiting
+        // 連続 54秒: 13:45:22 のようなウェイクアップ自然回復を許容するためまだ Waiting
         assert_eq!(
             evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 54),
             CompletionEval::Waiting
         );
-        // 90秒: 自動再送せず SendStalledIdle で fail-closed 終了
+        // 連続 90秒: 自動再送せず SendStalledIdle で fail-closed 終了
         assert_eq!(
             evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 90),
             CompletionEval::SendStalledIdle {
                 elapsed_secs: 90,
+                delivery_status: "sending".to_string(),
+                detail: Some("送信中".to_string()),
+            }
+        );
+        // 境界テスト: 85秒まで working で長考し、86秒から sending + idle になった場合、90秒時点（連続4秒）では切らないこと
+        let mut job_long_think = make_job(2, 1, 1);
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_long_think, &meta_sending_stop, "working", 85),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_long_think, &meta_sending_stop, "idle", 86),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_long_think, &meta_sending_stop, "idle", 90),
+            CompletionEval::Waiting
+        );
+        // 86 + 90 = 176秒（連続 90秒）で初めて fail-closed
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job_long_think, &meta_sending_stop, "idle", 176),
+            CompletionEval::SendStalledIdle {
+                elapsed_secs: 176,
                 delivery_status: "sending".to_string(),
                 detail: Some("送信中".to_string()),
             }
@@ -2965,5 +3167,26 @@ mod tests {
             evaluate_reply_completion_at(&mut job, &meta_ok_stop, "idle", 90),
             CompletionEval::Waiting
         );
+    }
+
+    #[test]
+    fn test_issue147_expired_pending_job_emits_log_once_on_sweep() {
+        let mut store = JobStore::default();
+        let mut job = make_job(2, 1, 1);
+        job.sent_at = Instant::now() - Duration::from_secs(JOB_MAX_AGE_SECS + 5);
+        job.last_observed_state = "idle".to_string();
+        job.last_observed_delivery = "sending".to_string();
+        store.insert(job);
+
+        let (active1, expired1) = store.active_pending_job_id_with_expired();
+        assert!(active1.is_none());
+        assert_eq!(expired1.len(), 1);
+        assert_eq!(expired1[0].last_state, "idle");
+        assert_eq!(expired1[0].last_delivery, "sending");
+
+        // 2回目は既に Failed & terminal_logged=true のため重複出力されない
+        let (active2, expired2) = store.active_pending_job_id_with_expired();
+        assert!(active2.is_none());
+        assert!(expired2.is_empty());
     }
 }
