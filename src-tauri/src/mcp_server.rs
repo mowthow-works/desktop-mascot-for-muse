@@ -28,6 +28,7 @@ const DEFAULT_WAIT_SECONDS: u64 = 30;
 const MAX_WAIT_SECONDS: u64 = 60;
 pub(crate) const DELIVERY_EARLY_WARN_SECS: u64 = 18;
 pub(crate) const SEND_STALLED_IDLE_FAIL_SECS: u64 = 60;
+pub(crate) const SENDING_IDLE_STALL_FAIL_SECS: u64 = 90;
 pub(crate) const IDLE_GEN_SUSPECT_LOG_SECS: u64 = 30;
 pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRMED]";
 pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
@@ -1257,9 +1258,19 @@ pub fn evaluate_reply_completion_at(
                 };
             }
 
-            // 一度も生成状態（working / making_something / thinking 等）に入らず idle 滞留している場合のみ評価
-            if !is_busy && !job.observed_generating {
-                if elapsed_secs >= SEND_STALLED_IDLE_FAIL_SECS {
+            let is_avatar_busy = is_busy_avatar_state(avatar_state);
+
+            // 一度も生成状態（working / making_something / thinking 等）に入らず idle 滞留している場合
+            // または delivery=sending かつアバター非 busy が長期継続している場合（停止ボタンが出続けても滞留扱い・Issue #147）
+            let stalled_before_gen = !is_busy && !job.observed_generating;
+            let stalled_while_sending_idle = delivery_status == "sending" && !is_avatar_busy;
+            if stalled_before_gen || stalled_while_sending_idle {
+                let fail_secs = if stalled_before_gen {
+                    SEND_STALLED_IDLE_FAIL_SECS
+                } else {
+                    SENDING_IDLE_STALL_FAIL_SECS
+                };
+                if elapsed_secs >= fail_secs {
                     return CompletionEval::SendStalledIdle {
                         elapsed_secs,
                         delivery_status,
@@ -2865,13 +2876,14 @@ mod tests {
             CompletionEval::Waiting
         );
 
-        // 5. 案1 (Issue #134): アバター状態が idle でも、停止ボタン検知 (is_generating=Some(true)) があれば
-        //    生成中とみなして EarlyStallWarning / SendStalledIdle を誤爆しないこと
+        // 5. 案1 (Issue #134): delivery=ok かつ停止ボタン検知 (is_generating=Some(true)) があれば
+        //    アバター状態が idle でも生成中とみなして EarlyStallWarning / SendStalledIdle を誤爆しないこと
+        //    （※ delivery=sending + idle + 停止ボタンは Issue #147 側テストで 18s 警告 / 90s fail-closed を検証）
         let mut job_stop_btn = make_job(10, 10, 5);
         let meta_stop_btn = BridgeMessagesMeta {
             is_generating: Some(true),
             stop_button_diag: None,
-            ..meta_sending.clone()
+            ..meta_ok_tail.clone()
         };
         assert_eq!(
             evaluate_reply_completion_at(&mut job_stop_btn, &meta_stop_btn, "idle", 25),
@@ -2895,5 +2907,63 @@ mod tests {
         assert!(!should_log_idle_gen_suspect(false, "idle", true, 29));
         assert!(should_log_idle_gen_suspect(false, "idle", true, 30));
         assert!(!should_log_idle_gen_suspect(true, "idle", true, 60));
+    }
+
+    #[test]
+    fn test_issue147_sending_idle_with_stop_button_warns_and_fails_safely() {
+        let meta_sending_stop = BridgeMessagesMeta {
+            total_count: 3,
+            assistant_count: 1,
+            user_count: 2,
+            last_user_index: 2,
+            last_assistant_index: 1,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "前の返信".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+            delivery_status: Some("sending".to_string()),
+            delivery_detail: Some("送信中".to_string()),
+            is_generating: Some(true),
+            stop_button_diag: Some("label=停止|rect=32x32".to_string()),
+        };
+
+        let mut job = make_job(2, 1, 1);
+        // 18秒: 停止ボタンがあっても delivery=sending + idle なら早期警告
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 18),
+            CompletionEval::EarlyStallWarning {
+                elapsed_secs: 18,
+                delivery_status: "sending".to_string(),
+                detail: Some("送信中".to_string()),
+            }
+        );
+        // 54秒: 13:45:22 のようなウェイクアップ自然回復を許容するためまだ Waiting
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 54),
+            CompletionEval::Waiting
+        );
+        // 90秒: 自動再送せず SendStalledIdle で fail-closed 終了
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_sending_stop, "idle", 90),
+            CompletionEval::SendStalledIdle {
+                elapsed_secs: 90,
+                delivery_status: "sending".to_string(),
+                detail: Some("送信中".to_string()),
+            }
+        );
+        // アバター自身が working 中、または delivery=ok + is_generating=true の通常生成中は切らない
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_sending_stop, "working", 90),
+            CompletionEval::Waiting
+        );
+        let mut meta_ok_stop = meta_sending_stop.clone();
+        meta_ok_stop.delivery_status = Some("ok".to_string());
+        meta_ok_stop.delivery_detail = None;
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_ok_stop, "idle", 90),
+            CompletionEval::Waiting
+        );
     }
 }
