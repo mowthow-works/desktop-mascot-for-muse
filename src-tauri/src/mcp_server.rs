@@ -28,6 +28,7 @@ const DEFAULT_WAIT_SECONDS: u64 = 30;
 const MAX_WAIT_SECONDS: u64 = 60;
 pub(crate) const DELIVERY_EARLY_WARN_SECS: u64 = 18;
 pub(crate) const SEND_STALLED_IDLE_FAIL_SECS: u64 = 60;
+pub(crate) const IDLE_GEN_SUSPECT_LOG_SECS: u64 = 30;
 pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRMED]";
 pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
 
@@ -65,6 +66,8 @@ pub struct McpJob {
     pub observed_generating: bool,
     /// 送信登録から最初に生成中（working / stopボタン等）を検知した経過秒（Issue #146）
     pub first_working_elapsed_secs: Option<u64>,
+    /// 非 busy（idle 等）のまま is_generating=true が閾値秒継続した疑いログを出力済みか（Issue #147）
+    pub idle_gen_suspect_logged: bool,
     pub pre_send_gap_secs: u64,
     pub noactivate_wake_attempted: bool,
     pub status: JobStatus,
@@ -98,6 +101,8 @@ pub struct BridgeMessagesMeta {
     pub delivery_detail: Option<String>,
     #[serde(default)]
     pub is_generating: Option<bool>,
+    #[serde(default)]
+    pub stop_button_diag: Option<String>,
 }
 
 #[derive(Default)]
@@ -1178,6 +1183,19 @@ fn format_job_working_metrics(first_working_secs: Option<u64>, total_elapsed_sec
     }
 }
 
+/// 非 busy（idle 等）のまま停止ボタン基準の `is_generating=true` が閾値秒以上継続したら診断ログを出す判定（Issue #147）。
+fn should_log_idle_gen_suspect(
+    already_logged: bool,
+    avatar_state: &str,
+    is_generating: bool,
+    elapsed_secs: u64,
+) -> bool {
+    !already_logged
+        && is_generating
+        && !is_busy_avatar_state(avatar_state)
+        && elapsed_secs >= IDLE_GEN_SUSPECT_LOG_SECS
+}
+
 pub fn format_delivery_unconfirmed_error(
     provider_name: &str,
     delivery_status: &str,
@@ -1538,6 +1556,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             delivery_status: None,
             delivery_detail: None,
             is_generating: None,
+            stop_button_diag: None,
         }),
         Err(e) => {
             return jsonrpc_tool_text(
@@ -1606,6 +1625,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         early_stall_warned: false,
         observed_generating: false,
         first_working_elapsed_secs: None,
+        idle_gen_suspect_logged: false,
         pre_send_gap_secs,
         noactivate_wake_attempted: pre_send_wake_attempted,
         status: JobStatus::Pending,
@@ -1790,7 +1810,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         {
             if let Ok(meta) = serde_json::from_value::<BridgeMessagesMeta>(meta_val) {
                 let meta_is_gen = meta.is_generating.unwrap_or(false);
-                let eval_outcome: Option<(CompletionEval, usize, u64, bool, u64, Option<u64>, Option<u64>)> =
+                let stop_diag_str = meta.stop_button_diag.as_deref().unwrap_or("none");
+                let eval_outcome: Option<(CompletionEval, usize, u64, bool, u64, Option<u64>, Option<u64>, bool)> =
                     if let Ok(mut store) = job_store_mutex().lock() {
                         if let Some(job) = store.jobs.get_mut(&target_job_id) {
                             let elapsed = job.sent_at.elapsed().as_secs();
@@ -1807,6 +1828,17 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                             } else {
                                 None
                             };
+                            let idle_gen_suspect_now =
+                                matches!(ev, CompletionEval::Waiting)
+                                    && should_log_idle_gen_suspect(
+                                        job.idle_gen_suspect_logged,
+                                        &last_state,
+                                        meta_is_gen,
+                                        elapsed,
+                                    );
+                            if idle_gen_suspect_now {
+                                job.idle_gen_suspect_logged = true;
+                            }
                             match &ev {
                                 CompletionEval::Completed(reply_text) => {
                                     job.status = JobStatus::Completed;
@@ -1849,6 +1881,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 gap_secs,
                                 working_log_secs,
                                 new_first_working,
+                                idle_gen_suspect_now,
                             ))
                         } else {
                             None
@@ -1865,6 +1898,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                     gap_secs,
                     working_just_secs,
                     first_working_secs,
+                    idle_gen_suspect_now,
                 )) = eval_outcome
                 {
                     let is_focused = session.is_focused().unwrap_or(false);
@@ -1874,13 +1908,30 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                             app,
                             "mcp_job_working",
                             &format!(
-                                "provider={}, job_id={}, chars={}, first_working_secs={}, last_state={}, is_gen={}, focused={}",
+                                "provider={}, job_id={}, chars={}, first_working_secs={}, last_state={}, is_gen={}, stop_diag={}, focused={}",
                                 provider_key,
                                 target_job_id,
                                 sent_chars,
                                 fw_secs,
                                 last_state,
                                 meta_is_gen,
+                                stop_diag_str,
+                                is_focused
+                            ),
+                        );
+                    }
+                    if idle_gen_suspect_now {
+                        crate::append_recovery_log(
+                            app,
+                            "mcp_job_idle_gen_suspect",
+                            &format!(
+                                "provider={}, job_id={}, elapsed_secs={}, last_state={}, is_gen={}, stop_diag={}, focused={}",
+                                provider_key,
+                                target_job_id,
+                                elapsed,
+                                last_state,
+                                meta_is_gen,
+                                stop_diag_str,
                                 is_focused
                             ),
                         );
@@ -2145,6 +2196,7 @@ mod tests {
             early_stall_warned: false,
             observed_generating: false,
             first_working_elapsed_secs: None,
+            idle_gen_suspect_logged: false,
             pre_send_gap_secs: 0,
             noactivate_wake_attempted: false,
             status: JobStatus::Pending,
@@ -2285,6 +2337,7 @@ mod tests {
             delivery_status: None,
             delivery_detail: None,
             is_generating: None,
+            stop_button_diag: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_before_reply, "idle"),
@@ -2307,6 +2360,7 @@ mod tests {
             delivery_status: None,
             delivery_detail: None,
             is_generating: None,
+            stop_button_diag: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_streaming, "thinking"),
@@ -2344,6 +2398,7 @@ mod tests {
             delivery_status: None,
             delivery_detail: None,
             is_generating: None,
+            stop_button_diag: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta1, "idle"),
@@ -2430,6 +2485,7 @@ mod tests {
             delivery_status: None,
             delivery_detail: None,
             is_generating: None,
+            stop_button_diag: None,
         };
         // 送信直後の状態観測で seen_user_at_tail = true になる
         assert_eq!(
@@ -2455,6 +2511,7 @@ mod tests {
             delivery_status: None,
             delivery_detail: None,
             is_generating: None,
+            stop_button_diag: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
@@ -2684,6 +2741,7 @@ mod tests {
             delivery_status: Some("unconfirmed".to_string()),
             delivery_detail: Some("配信が確認されていません".to_string()),
             is_generating: None,
+            stop_button_diag: None,
         };
         assert_eq!(
             evaluate_reply_completion_at(&mut job_unconfirmed, &meta_unconfirmed, "idle", 3),
@@ -2772,6 +2830,7 @@ mod tests {
         let mut job_stop_btn = make_job(10, 10, 5);
         let meta_stop_btn = BridgeMessagesMeta {
             is_generating: Some(true),
+            stop_button_diag: None,
             ..meta_sending.clone()
         };
         assert_eq!(
@@ -2837,5 +2896,14 @@ mod tests {
                 .status_code,
             401
         );
+    }
+
+    #[test]
+    fn test_issue147_should_log_idle_gen_suspect() {
+        assert!(!should_log_idle_gen_suspect(false, "idle", false, 45));
+        assert!(!should_log_idle_gen_suspect(false, "working", true, 45));
+        assert!(!should_log_idle_gen_suspect(false, "idle", true, 29));
+        assert!(should_log_idle_gen_suspect(false, "idle", true, 30));
+        assert!(!should_log_idle_gen_suspect(true, "idle", true, 60));
     }
 }
