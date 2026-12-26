@@ -687,6 +687,7 @@ pub fn build_stage_profile_from_dir(
         "post".to_string(),
         "relay".to_string(),
         "stage_participation".to_string(),
+        "wake_session".to_string(),
     ];
     if !sprites.is_empty() {
         capabilities.push("avatar_assets".to_string());
@@ -769,7 +770,302 @@ pub fn build_stage_manifest_json(app: &AppHandle) -> Value {
         "tool_prefix": spec.mcp_tool_prefix,
         "voice_hint": profile.voice_hint,
         "capabilities": profile.capabilities,
+        "process_id": std::process::id(),
     })
+}
+
+/// 舞台参加中のワンクリック起こし導線（Issue #149）のクールダウン秒数。
+pub const STAGE_WAKE_COOLDOWN_SECS: u64 = 30;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StageWakeSessionResponse {
+    pub ok: bool,
+    pub provider: String,
+    pub provider_display_name: String,
+    pub focused: bool,
+    pub flashed_taskbar: bool,
+    pub window_visible: bool,
+    pub cooldown_remaining_secs: u64,
+    pub next_action_code: String,
+    pub next_action_text: String,
+}
+
+#[derive(Default)]
+pub struct StageWakeManager {
+    last_wake_at: Option<Instant>,
+    last_succeeded_job_id: Option<String>,
+}
+
+impl StageWakeManager {
+    pub fn check_cooldown(&self, now: Instant, job_id: Option<&str>) -> Option<u64> {
+        let last = self.last_wake_at?;
+        let elapsed = now.saturating_duration_since(last).as_secs();
+        if elapsed < STAGE_WAKE_COOLDOWN_SECS {
+            return Some(STAGE_WAKE_COOLDOWN_SECS.saturating_sub(elapsed).max(1));
+        }
+        let _ = job_id;
+        None
+    }
+
+    pub fn record_attempt(&mut self, now: Instant, focused: bool, job_id: Option<&str>) {
+        self.last_wake_at = Some(now);
+        if focused {
+            if let Some(jid) = job_id.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                self.last_succeeded_job_id = Some(jid.to_string());
+            }
+        }
+    }
+}
+
+static STAGE_WAKE_MANAGER: OnceLock<Mutex<StageWakeManager>> = OnceLock::new();
+
+fn stage_wake_mutex() -> &'static Mutex<StageWakeManager> {
+    STAGE_WAKE_MANAGER.get_or_init(|| Mutex::new(StageWakeManager::default()))
+}
+
+pub fn build_wake_session_response(
+    provider_key: &str,
+    provider_display_name: &str,
+    ok: bool,
+    focused: bool,
+    flashed_taskbar: bool,
+    window_visible: bool,
+    cooldown_remaining_secs: u64,
+    next_action_code: &str,
+) -> StageWakeSessionResponse {
+    let next_action_text = match next_action_code {
+        "opened_foreground" => format!(
+            "{} セッション画面を前面に表示しました（再送はしていません）。",
+            provider_display_name
+        ),
+        "click_flashing_taskbar" => format!(
+            "前面化が OS に制限されました。タスクバーで点滅している {} ウィンドウをクリックしてください（再送はしません）。",
+            provider_display_name
+        ),
+        "cooldown_active" => format!(
+            "直前に {} 画面の前面化を実行済みです。あと {} 秒ほど待ってから再試行してください。",
+            provider_display_name, cooldown_remaining_secs
+        ),
+        "window_not_found" => format!(
+            "{} のセッション画面が見つかりませんでした。トレイメニューの「セッション画面を開く」から確認してください。",
+            provider_display_name
+        ),
+        "stage_bridge_disabled" => {
+            "AI on Stage 連携が無効です。設定画面の「MCP サーバー連携」で AI on Stage 連携を有効にしてください。".to_string()
+        }
+        _ => format!(
+            "{} のセッション画面を目視確認してください（再送はしません）。",
+            provider_display_name
+        ),
+    };
+    StageWakeSessionResponse {
+        ok,
+        provider: provider_key.to_string(),
+        provider_display_name: provider_display_name.to_string(),
+        focused,
+        flashed_taskbar,
+        window_visible,
+        cooldown_remaining_secs,
+        next_action_code: next_action_code.to_string(),
+        next_action_text,
+    }
+}
+
+#[cfg(windows)]
+fn foreground_or_flash_session_window(session: &tauri::WebviewWindow) -> (bool, bool, bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FlashWindowEx, GetForegroundWindow, SetForegroundWindow, ShowWindow, FLASHWINFO,
+        FLASHW_TIMERNOFG, FLASHW_TRAY, SW_RESTORE, SW_SHOW,
+    };
+
+    let Ok(raw_hwnd) = session.hwnd() else {
+        return (false, false, false);
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return (false, false, false);
+    }
+
+    let is_minimized = session.is_minimized().unwrap_or(false);
+    unsafe {
+        if is_minimized {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    let _ = session.set_focus();
+
+    let focused = unsafe { GetForegroundWindow() == hwnd };
+    let window_visible = session.is_visible().unwrap_or(true);
+    let mut flashed_taskbar = false;
+    if !focused {
+        let mut fwi = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: 5,
+            dwTimeout: 0,
+        };
+        unsafe {
+            FlashWindowEx(&mut fwi);
+        }
+        flashed_taskbar = true;
+    }
+    (focused, flashed_taskbar, window_visible)
+}
+
+#[cfg(not(windows))]
+fn foreground_or_flash_session_window(session: &tauri::WebviewWindow) -> (bool, bool, bool) {
+    let _ = session.unminimize();
+    let _ = session.show();
+    let _ = session.set_focus();
+    let focused = session.is_focused().unwrap_or(false);
+    let visible = session.is_visible().unwrap_or(true);
+    (focused, false, visible)
+}
+
+/// 舞台 UI の明示クリックまたはトレイ導線から、再送なし・舞台リース維持のままセッション画面を前面化する（Issue #149）。
+/// - 毎回ライブのセッションウィンドウ HWND を再解決する。
+/// - 前面化失敗時はタスクバー点滅（FlashWindowEx）を行い、構造化レスポンスで次の行動を案内する。
+pub fn wake_session_window_for_stage(
+    app: &AppHandle,
+    trigger: &str,
+    job_id: Option<&str>,
+) -> StageWakeSessionResponse {
+    let spec = provider::current_provider();
+    let now = Instant::now();
+    let safe_job_id = job_id
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+
+    // 30 秒クールダウン確認（トレイメニュー手動操作は即時許可）
+    if trigger != "tray_menu" {
+        if let Ok(mgr) = stage_wake_mutex().lock() {
+            if let Some(rem) = mgr.check_cooldown(now, job_id) {
+                let resp = build_wake_session_response(
+                    spec.key,
+                    spec.display_name,
+                    false,
+                    false,
+                    false,
+                    app.get_webview_window("session")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false),
+                    rem,
+                    "cooldown_active",
+                );
+                crate::append_recovery_log(
+                    app,
+                    "stage_wake_session",
+                    &format!(
+                        "provider={}, trigger={}, job_id={}, focused_after=false, flashed_taskbar=false, next_action_code=cooldown_active, cooldown_rem={}",
+                        spec.key, trigger, safe_job_id, rem
+                    ),
+                );
+                return resp;
+            }
+        }
+    }
+
+    // 実行時にライブのセッションウィンドウを再解決（古い HWND を使わない）
+    let Some(session) = app.get_webview_window("session") else {
+        let resp = build_wake_session_response(
+            spec.key,
+            spec.display_name,
+            false,
+            false,
+            false,
+            false,
+            0,
+            "window_not_found",
+        );
+        crate::append_recovery_log(
+            app,
+            "stage_wake_session",
+            &format!(
+                "provider={}, trigger={}, job_id={}, focused_after=false, flashed_taskbar=false, next_action_code=window_not_found",
+                spec.key, trigger, safe_job_id
+            ),
+        );
+        return resp;
+    };
+
+    let (focused, flashed_taskbar, window_visible) = foreground_or_flash_session_window(&session);
+    if let Ok(mut mgr) = stage_wake_mutex().lock() {
+        mgr.record_attempt(now, focused, job_id);
+    }
+
+    let next_action_code = if focused {
+        "opened_foreground"
+    } else if flashed_taskbar {
+        "click_flashing_taskbar"
+    } else {
+        "window_not_found"
+    };
+    let resp = build_wake_session_response(
+        spec.key,
+        spec.display_name,
+        focused || flashed_taskbar,
+        focused,
+        flashed_taskbar,
+        window_visible,
+        0,
+        next_action_code,
+    );
+    crate::append_recovery_log(
+        app,
+        "stage_wake_session",
+        &format!(
+            "provider={}, trigger={}, job_id={}, focused_after={}, flashed_taskbar={}, next_action_code={}",
+            spec.key, trigger, safe_job_id, focused, flashed_taskbar, next_action_code
+        ),
+    );
+    resp
+}
+
+/// 舞台参加中に 18 秒停滞警告が出た際の予備フォールバック（タスクバー点滅＋ログ、1 job につき最大 1 回・Issue #149）。
+pub fn notify_stage_stall_fallback(app: &AppHandle, job_id: &str) -> bool {
+    let Some(session) = app.get_webview_window("session") else {
+        return false;
+    };
+    let spec = provider::current_provider();
+    let mut flashed = false;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
+        };
+        if let Ok(raw_hwnd) = session.hwnd() {
+            let hwnd = raw_hwnd.0 as HWND;
+            if !hwnd.is_null() {
+                let mut fwi = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                    uCount: 3,
+                    dwTimeout: 0,
+                };
+                unsafe {
+                    FlashWindowEx(&mut fwi);
+                }
+                flashed = true;
+            }
+        }
+    }
+    crate::append_recovery_log(
+        app,
+        "stage_stall_tray_notice",
+        &format!(
+            "provider={}, job_id={}, flashed_taskbar={}",
+            spec.key, job_id, flashed
+        ),
+    );
+    flashed
 }
 
 pub fn export_stage_manifest_to_downloads(app: &AppHandle) -> Result<String, String> {
@@ -1119,5 +1415,40 @@ mod tests {
         let restored = mgr.expire_if_needed(t0 + Duration::from_secs(60));
         assert_eq!(restored, Some(true));
         assert!(!mgr.is_active(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn issue149_stage_profile_declares_wake_session_and_cooldown_enforced() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse_stage_wake_cap_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let profile = build_stage_profile_from_dir(&dir, "ラッキー", "#7c3aed", "Muse", false);
+        assert!(profile.capabilities.contains(&"wake_session".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut wm = StageWakeManager::default();
+        let t0 = Instant::now();
+        assert!(wm.check_cooldown(t0, Some("job-1")).is_none());
+        wm.record_attempt(t0, true, Some("job-1"));
+        assert!(wm.check_cooldown(t0 + Duration::from_secs(5), Some("job-1")).is_some());
+        assert!(wm
+            .check_cooldown(t0 + Duration::from_secs(STAGE_WAKE_COOLDOWN_SECS), Some("job-1"))
+            .is_none());
+
+        let r_flash = build_wake_session_response(
+            "gemini",
+            "Gemini",
+            true,
+            false,
+            true,
+            true,
+            0,
+            "click_flashing_taskbar",
+        );
+        assert_eq!(r_flash.next_action_code, "click_flashing_taskbar");
+        assert!(r_flash.next_action_text.contains("Gemini"));
+        assert!(r_flash.next_action_text.contains("タスクバー"));
     }
 }

@@ -8104,7 +8104,15 @@ pub fn run() {
                     "open_session" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = open_or_show_session(app_clone).await;
+                            if stage_bridge::is_stage_participating() {
+                                let _ = stage_bridge::wake_session_window_for_stage(
+                                    &app_clone,
+                                    "tray_menu",
+                                    None,
+                                );
+                            } else {
+                                let _ = open_or_show_session(app_clone).await;
+                            }
                         });
                     }
                     "reload_session" => {

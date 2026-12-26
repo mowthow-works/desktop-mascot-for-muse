@@ -32,6 +32,7 @@ pub(crate) const SENDING_IDLE_STALL_FAIL_SECS: u64 = 90;
 pub(crate) const IDLE_GEN_SUSPECT_LOG_SECS: u64 = 30;
 pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRMED]";
 pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
+pub(crate) const STAGE_WAKE_INTERNAL_PATH: &str = "/internal/stage/wake_session";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct McpServerStatus {
@@ -81,6 +82,8 @@ pub struct McpJob {
     pub last_observed_delivery: String,
     /// 終了ログ（完了・失敗・タイムアウト・スイープ失効）を1回だけ出力するためのガード（Issue #147）
     pub terminal_logged: bool,
+    /// 舞台参加中の 18 秒停滞フォールバック通知を 1 job につき最大 1 回に抑えるガード（Issue #149）
+    pub stage_tray_notified: bool,
     pub pre_send_gap_secs: u64,
     pub noactivate_wake_attempted: bool,
     pub status: JobStatus,
@@ -659,8 +662,19 @@ pub fn validate_http_request(
         });
     }
 
-    // 4. パス検証 (/mcp のみ許可)
+    // 4. パス検証 (/mcp または舞台バックエンド専用 /internal/stage/wake_session のみ許可)
     let path_only = target.split('?').next().unwrap_or(target);
+    if path_only == STAGE_WAKE_INTERNAL_PATH {
+        if method != "POST" {
+            return Err(HttpRejection {
+                status_code: 405,
+                reason: "Method Not Allowed",
+                message: "Method Not Allowed: Only POST is supported for /internal/stage/wake_session".to_string(),
+                extra_headers: vec![("Allow", "POST".to_string())],
+            });
+        }
+        return Ok(());
+    }
     if path_only != "/mcp" {
         return Err(HttpRejection {
             status_code: 404,
@@ -923,6 +937,57 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
             Some("application/json; charset=utf-8"),
             &rej.extra_headers,
             err_json.as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    let path_only = target.split('?').next().unwrap_or(&target);
+    if path_only == STAGE_WAKE_INTERNAL_PATH {
+        let spec = provider::current_provider();
+        if !load_config_internal(&app).stage_bridge_enabled {
+            let resp = crate::stage_bridge::build_wake_session_response(
+                spec.key,
+                spec.display_name,
+                false,
+                false,
+                false,
+                false,
+                0,
+                "stage_bridge_disabled",
+            );
+            let resp_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                Some("application/json; charset=utf-8"),
+                &[],
+                &resp_bytes,
+            )
+            .await;
+            return;
+        }
+        let body_val: Value = if body.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+        };
+        let job_id = body_val.get("job_id").and_then(|v| v.as_str());
+        let trigger = body_val
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .filter(|s| matches!(*s, "stage_button" | "tray_notice" | "tray_menu"))
+            .unwrap_or("stage_button");
+        let resp = crate::stage_bridge::wake_session_window_for_stage(&app, trigger, job_id);
+        let resp_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            Some("application/json; charset=utf-8"),
+            &[],
+            &resp_bytes,
         )
         .await;
         return;
@@ -1261,6 +1326,18 @@ pub fn format_delivery_unconfirmed_error(
     )
 }
 
+/// 舞台 UI 側へ返す明示的な応答待ち状態 enum を分類する（経過秒単独で停滞扱いしない・Issue #149）。
+pub fn classify_reply_wait_state(
+    early_stall_warned: bool,
+    idle_gen_suspect_logged: bool,
+) -> &'static str {
+    if early_stall_warned || idle_gen_suspect_logged {
+        "stalled_suspect"
+    } else {
+        "pending"
+    }
+}
+
 pub fn format_send_stalled_idle_error(
     provider_name: &str,
     elapsed_secs: u64,
@@ -1273,7 +1350,7 @@ pub fn format_send_stalled_idle_error(
         .map(|d| format!("（検知: {}）", d))
         .unwrap_or_default();
     format!(
-        "{} {} への送信後 {} 秒経過しても応答生成が開始されませんでした（delivery_status={}）{}。二重送信防止のため自動再送は行いません。セッション画面をクリック・確認してください。",
+        "{} wait_state=unknown {} への送信後 {} 秒経過しても応答生成が開始されませんでした（delivery_status={}）{}。二重送信防止のため自動再送は行いません。セッション画面をクリック・確認してください。",
         SEND_STALLED_IDLE_ERROR_PREFIX, provider_name, elapsed_secs, delivery_status, detail_part
     )
 }
@@ -1792,6 +1869,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         last_observed_state: "unknown".to_string(),
         last_observed_delivery: "ok".to_string(),
         terminal_logged: false,
+        stage_tray_notified: false,
         pre_send_gap_secs,
         noactivate_wake_attempted: pre_send_wake_attempted,
         status: JobStatus::Pending,
@@ -2312,6 +2390,28 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                 "DELIVERY_STALL_WARNING",
                                 "送信中のまま止まっています（セッション画面をクリックすると進む場合があります）。",
                             );
+                            if crate::stage_bridge::is_stage_participating() && !is_focused {
+                                let should_notify_tray = job_store_mutex()
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut s| {
+                                        s.jobs.get_mut(&target_job_id).map(|j| {
+                                            if j.stage_tray_notified {
+                                                false
+                                            } else {
+                                                j.stage_tray_notified = true;
+                                                true
+                                            }
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if should_notify_tray {
+                                    crate::stage_bridge::notify_stage_stall_fallback(
+                                        app,
+                                        &target_job_id,
+                                    );
+                                }
+                            }
                         }
                         CompletionEval::Waiting => {}
                     }
@@ -2325,31 +2425,34 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
 
-    let (warned_note, wait_elapsed_secs, wait_last_delivery, wait_observed_gen) = job_store_mutex()
+    let (warned_note, suspect_logged, wait_elapsed_secs, wait_last_delivery, wait_observed_gen) = job_store_mutex()
         .lock()
         .ok()
         .and_then(|s| {
             s.jobs.get(&target_job_id).map(|j| {
                 (
                     j.early_stall_warned,
+                    j.idle_gen_suspect_logged,
                     j.sent_at.elapsed().as_secs(),
                     j.last_observed_delivery.clone(),
                     j.observed_generating,
                 )
             })
         })
-        .unwrap_or((false, 0, "unknown".to_string(), false));
+        .unwrap_or((false, false, 0, "unknown".to_string(), false));
+    let wait_state = classify_reply_wait_state(warned_note, suspect_logged);
     let is_focused = session.is_focused().unwrap_or(false);
     let provider_key = provider::current_provider().key;
     crate::append_recovery_log(
         app,
         "mcp_get_reply_wait_ended",
         &format!(
-            "provider={}, job_id={}, wait_secs={}, elapsed_secs={}, last_state={}, last_delivery={}, observed_gen={}, warned={}, focused={}",
+            "provider={}, job_id={}, wait_secs={}, elapsed_secs={}, wait_state={}, last_state={}, last_delivery={}, observed_gen={}, warned={}, focused={}",
             provider_key,
             target_job_id,
             wait_seconds,
             wait_elapsed_secs,
+            wait_state,
             last_state,
             wait_last_delivery,
             wait_observed_gen,
@@ -2357,8 +2460,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
             is_focused
         ),
     );
-    let stall_hint = if warned_note {
-        "\n※送信中のまま滞留している可能性があります。セッション画面をクリックすると送信が進む場合があります。"
+    let stall_hint = if wait_state == "stalled_suspect" {
+        "\n※送信中のまま滞留している可能性があります。セッション画面をクリックすると送信が進む場合があります（再送はしません）。"
     } else {
         ""
     };
@@ -2366,8 +2469,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
     jsonrpc_tool_text(
         id,
         format!(
-            "status: pending\n{} はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 {} を呼び出してください。{}",
-            provider_name, target_job_id, last_state, get_reply_tool, stall_hint
+            "status: pending\nwait_state: {}\nelapsed_secs: {}\n{} はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 {} を呼び出してください。{}",
+            wait_state, wait_elapsed_secs, provider_name, target_job_id, last_state, get_reply_tool, stall_hint
         ),
         false,
     )
@@ -2415,6 +2518,7 @@ mod tests {
             last_observed_state: "unknown".to_string(),
             last_observed_delivery: "ok".to_string(),
             terminal_logged: false,
+            stage_tray_notified: false,
             pre_send_gap_secs: 0,
             noactivate_wake_attempted: false,
             status: JobStatus::Pending,
@@ -3188,5 +3292,57 @@ mod tests {
         let (active2, expired2) = store.active_pending_job_id_with_expired();
         assert!(active2.is_none());
         assert!(expired2.is_empty());
+    }
+
+    #[test]
+    fn test_issue149_internal_stage_wake_endpoint_security_and_ai_hidden() {
+        let tok = "stage-secret-tok";
+        let h_ok = base_headers("127.0.0.1:18765", Some(tok), None);
+        assert!(validate_http_request("POST", STAGE_WAKE_INTERNAL_PATH, &h_ok, 18765, tok).is_ok());
+
+        // GET / DELETE は 405
+        assert_eq!(
+            validate_http_request("GET", STAGE_WAKE_INTERNAL_PATH, &h_ok, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            405
+        );
+        assert_eq!(
+            validate_http_request("DELETE", STAGE_WAKE_INTERNAL_PATH, &h_ok, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            405
+        );
+
+        // Origin 付きは 403、トークン不正は 401
+        let h_origin = base_headers("127.0.0.1:18765", Some(tok), Some("http://127.0.0.1:18765"));
+        assert_eq!(
+            validate_http_request("POST", STAGE_WAKE_INTERNAL_PATH, &h_origin, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            403
+        );
+        let h_bad = base_headers("127.0.0.1:18765", Some("wrong"), None);
+        assert_eq!(
+            validate_http_request("POST", STAGE_WAKE_INTERNAL_PATH, &h_bad, 18765, tok)
+                .unwrap_err()
+                .status_code,
+            401
+        );
+
+        // AI 向け tools/list には wake_session を公開しないこと（自動フォーカス奪取の裏口を塞ぐ）
+        let tools_res = handle_tools_list_for(json!(1), true);
+        let tools_str = tools_res.to_string();
+        assert!(!tools_str.contains("wake_session"));
+    }
+
+    #[test]
+    fn test_issue149_classify_reply_wait_state() {
+        assert_eq!(classify_reply_wait_state(false, false), "pending");
+        assert_eq!(classify_reply_wait_state(true, false), "stalled_suspect");
+        assert_eq!(classify_reply_wait_state(false, true), "stalled_suspect");
+        assert_eq!(classify_reply_wait_state(true, true), "stalled_suspect");
+        let err = format_send_stalled_idle_error("Muse", 90, "sending", Some("送信中"));
+        assert!(err.contains("wait_state=unknown"));
     }
 }
