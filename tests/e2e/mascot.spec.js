@@ -369,6 +369,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               );
             }
             if (cmd === 'sync_mascot_bubble_direction') return true;
+            if (cmd === 'get_stage_participation_status') return false;
             return true;
           },
         },
@@ -900,7 +901,11 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       return window.__TAURI_INVOKED__.find((c) => c.cmd === 'update_mcp_config');
     });
     expect(updateCall).toBeTruthy();
-    expect(updateCall.args).toEqual({ enabled: true, port: 19876 });
+    expect(updateCall.args).toEqual({
+      enabled: true,
+      port: 19876,
+      stageBridgeEnabled: false,
+    });
 
     // トークン再生成とスニペットコピー
     await page.locator('#btn-regenerate-mcp-token').click();
