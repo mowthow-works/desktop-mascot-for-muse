@@ -1258,6 +1258,21 @@ pub fn is_busy_avatar_state(state: &str) -> bool {
     )
 }
 
+/// MCP 送信ゲート・完了判定で信頼できるアバター状態を返す（Issue #148）。
+/// 設計原則: 権威ある判定（Fiber・正規ステータステキスト・停止ボタン等）だけが MCP ゲートを閉じ、
+/// 表示アニメ用の推定ソース（`source == "blob_size"` 等）はカスタムアバターで誤判定するため
+/// MCP 制御判定ではビジー扱いしない（`"idle"` 扱い）。
+pub fn effective_mcp_avatar_state<'a>(state: &'a str, source: Option<&str>) -> &'a str {
+    if source
+        .map(|s| s.trim().eq_ignore_ascii_case("blob_size"))
+        .unwrap_or(false)
+    {
+        "idle"
+    } else {
+        state
+    }
+}
+
 pub fn format_reply_plain_text(msg: &BridgeMessageItem) -> String {
     let mut out = msg.text.trim().to_string();
     if !msg.options.is_empty() {
@@ -1728,28 +1743,21 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     }
 
-    // 1.5. 共通送信レート上限チェック（暴走防止: 最小10秒・3件/分・30件/時）
-    if let Err(rej) = safety::check_and_record_send(safety::SendChannel::Mcp) {
-        crate::append_recovery_log(
-            app,
-            "mcp_rate_limit_rejected",
-            &format!("retry_after_secs={}, reason={}", rej.retry_after_secs, rej.reason),
-        );
-        return jsonrpc_tool_text(id, rej.reason, true);
-    }
-
-    // 2. プロバイダ応答生成中ビジーチェック
+    // 2. プロバイダ応答生成中ビジーチェック（レート制限カウントより先に検証し、拒否送信で枠を消費しない・Issue #148）
     if let Ok(state_val) = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await {
-        let state = state_val
+        let raw_state = state_val
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("idle");
-        if is_busy_avatar_state(state) {
+        let source = state_val.get("source").and_then(|v| v.as_str());
+        let effective_state = effective_mcp_avatar_state(raw_state, source);
+        if is_busy_avatar_state(effective_state) {
+            let source_label = source.unwrap_or("unknown");
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "{} は現在応答を生成中です（状態: {}）。完了後に再度送信してください。",
-                    provider_name, state
+                    "{} は現在応答を生成中です（状態: {}, 判定: {}）。完了後に再度送信してください。",
+                    provider_name, effective_state, source_label
                 ),
                 true,
             );
@@ -1766,12 +1774,22 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             return jsonrpc_tool_text(
                 id,
                 format!(
-                    "{} は現在回答を生成中です。完了後に再度送信してください。",
+                    "{} は現在回答を生成中です（判定: stop_button）。完了後に再度送信してください。",
                     provider_name
                 ),
                 true,
             );
         }
+    }
+
+    // 2.5. 共通送信レート上限チェック（暴走防止: 最小10秒・3件/分・30件/時。ビジー拒否時は消費しない・Issue #148）
+    if let Err(rej) = safety::check_and_record_send(safety::SendChannel::Mcp) {
+        crate::append_recovery_log(
+            app,
+            "mcp_rate_limit_rejected",
+            &format!("retry_after_secs={}, reason={}", rej.retry_after_secs, rej.reason),
+        );
+        return jsonrpc_tool_text(id, rej.reason, true);
     }
 
     // 3. 送信前ベースライン取得
@@ -2051,7 +2069,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         let state_res = run_bridge_action(&session, "get_avatar_state", &json!({}), 4000).await;
         if let Ok(sv) = state_res {
             if let Some(s) = sv.get("state").and_then(|v| v.as_str()) {
-                last_state = s.to_string();
+                let src = sv.get("source").and_then(|v| v.as_str());
+                last_state = effective_mcp_avatar_state(s, src).to_string();
             }
         }
 
@@ -3044,11 +3063,69 @@ mod tests {
             .find("prepare_session_before_bridge_send(")
             .unwrap();
         let health_pos = send_fn_body.find("\"check_health\"").unwrap();
+        let busy_pos = send_fn_body.find("\"get_avatar_state\"").unwrap();
+        let safety_pos = send_fn_body.find("\"inspect_reload_safety\"").unwrap();
         let rate_pos = send_fn_body.find("check_and_record_send").unwrap();
         let meta_pos = send_fn_body.find("\"get_messages_meta\"").unwrap();
         assert!(prep_pos < health_pos, "pre-send recovery must run before check_health");
         assert!(prep_pos < rate_pos, "pre-send recovery must run before rate limit check");
         assert!(prep_pos < meta_pos, "pre-send recovery must run before pre_meta baseline");
+        // Issue #148: ビジーチェックで拒否された未送信でレート制限を消費しないこと
+        assert!(busy_pos < rate_pos, "avatar busy check must run before rate limit recording");
+        assert!(safety_pos < rate_pos, "stop-button busy check must run before rate limit recording");
+        assert!(rate_pos < meta_pos, "rate limit check must run before pre_meta baseline");
+    }
+
+    #[test]
+    fn test_issue148_blob_size_avatar_state_does_not_block_mcp_send_or_completion() {
+        // blob_size 推定はカスタムアバターで誤判定するため MCP では idle 扱い
+        assert_eq!(effective_mcp_avatar_state("making_something", Some("blob_size")), "idle");
+        assert_eq!(effective_mcp_avatar_state("working", Some("blob_size")), "idle");
+        assert!(!is_busy_avatar_state(effective_mcp_avatar_state(
+            "making_something",
+            Some("blob_size")
+        )));
+
+        // Fiber / xpath_status / xpath_status_override 等の正規判定ソースは引き続きビジー扱い
+        assert_eq!(effective_mcp_avatar_state("making_something", Some("fiber")), "making_something");
+        assert!(is_busy_avatar_state(effective_mcp_avatar_state(
+            "making_something",
+            Some("fiber")
+        )));
+        assert!(is_busy_avatar_state(effective_mcp_avatar_state(
+            "working",
+            Some("xpath_status_override")
+        )));
+        assert!(is_busy_avatar_state(effective_mcp_avatar_state("working", None)));
+
+        // 完了判定でも blob_size 由来の making_something でブロックされず 2 回安定で完了できること
+        let mut job = make_job(10, 10, 5);
+        let meta_replied = BridgeMessagesMeta {
+            total_count: 12,
+            assistant_count: 6,
+            user_count: 6,
+            last_user_index: 10,
+            last_assistant_index: 11,
+            latest_assistant: Some(BridgeMessageItem {
+                role: "assistant".to_string(),
+                text: "カスタムアバターでも完了するよ".to_string(),
+                options: vec![],
+            }),
+            messages: vec![],
+            delivery_status: Some("ok".to_string()),
+            delivery_detail: None,
+            is_generating: Some(false),
+            stop_button_diag: None,
+        };
+        let eff = effective_mcp_avatar_state("making_something", Some("blob_size"));
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_replied, eff, 5),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion_at(&mut job, &meta_replied, eff, 7),
+            CompletionEval::Completed("カスタムアバターでも完了するよ".to_string())
+        );
     }
 
     #[test]

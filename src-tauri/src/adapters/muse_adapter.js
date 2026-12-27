@@ -851,13 +851,12 @@ const museAdapter = {
   },
 
   /**
-   * アバター状態（State）のリアルタイム判定 (Issue #10)
-   * Muse本体のアバターコンポーネントのステータスおよび再生中の動画Blobサイズから直接一致させる
+   * アバター状態（State）のリアルタイム判定 (Issue #10, #148)
+   * Muse本体のアバターコンポーネント（React Fiber）およびアバター直下の正規ステータステキストから判定する。
+   * カスタムアバター環境で誤判定を引き起こす動画Blobバイトサイズ帯推定は廃止済み (Issue #148)。
    */
   async getAvatarState() {
     try {
-      window.__MUSE_BLOB_STATE_MAP__ = window.__MUSE_BLOB_STATE_MAP__ || {};
-
       const v =
         document.querySelector('video[data-hatch-media-owner="avatar-layer"][data-hatch-avatar-slot="current"]') ||
         document.querySelector('video[data-hatch-media-owner="avatar-layer"]') ||
@@ -1039,59 +1038,8 @@ const museAdapter = {
 
       const textMappedState = mapStatusTextToState(statusText);
 
-      // 4. 再生中の <video src="blob:..."> のバイトサイズから 5 種類の MP4 を 100% 特定
-      //    - waking.mp4:             262,753 bytes
-      //    - working.mp4:            369,723 bytes
-      //    - making_something.mp4:   406,030 bytes
-      //    - idle.mp4:               564,061 bytes
-      //    - milestone_level_up.mp4: 595,491 bytes
-      const currentBlob = v ? (v.currentSrc || v.src || '') : '';
-      if (currentBlob && currentBlob.startsWith('blob:')) {
-        if (!window.__MUSE_BLOB_STATE_MAP__[currentBlob]) {
-          try {
-            const resp = await fetch(currentBlob);
-            if (resp.ok) {
-              const blob = await resp.blob();
-              const size = blob.size;
-              let detected = 'idle';
-              if (size > 0 && size < 310000) {
-                detected = 'waking';
-              } else if (size >= 310000 && size < 390000) {
-                detected = 'working';
-              } else if (size >= 390000 && size < 480000) {
-                detected = 'making_something';
-              } else if (size >= 480000 && size < 580000) {
-                detected = 'idle';
-              } else if (size >= 580000) {
-                detected = 'milestone_level_up';
-              }
-              window.__MUSE_BLOB_STATE_MAP__[currentBlob] = { state: detected, size };
-            }
-          } catch (_) {}
-        }
-
-        const cached = window.__MUSE_BLOB_STATE_MAP__[currentBlob];
-        if (cached && cached.state) {
-          // 動画Blobが idle でも、アバター直下の正規ステータス要素(statusEl)が明確に稼働中を示している場合のみ優先 (Issue #77)
-          if (cached.state === 'idle' && statusEl && textMappedState && textMappedState !== 'idle') {
-            return {
-              state: textMappedState,
-              blobSize: cached.size,
-              statusText,
-              chat_title: chatTitle,
-              source: 'xpath_status_override'
-            };
-          }
-          return {
-            state: cached.state,
-            blobSize: cached.size,
-            statusText,
-            chat_title: chatTitle,
-            source: 'blob_size'
-          };
-        }
-      }
-
+      // カスタムアバター環境では動画Blobバイトサイズが利用者ごとに異なり誤判定（making_something 張り付き等）
+      // を引き起こすため、Blobサイズ帯による状態推定は廃止し、Fiber → 正規ステータステキスト → idle で判定する (Issue #148)。
       if (textMappedState) {
         return { state: textMappedState, statusText, chat_title: chatTitle, source: 'xpath_status' };
       }

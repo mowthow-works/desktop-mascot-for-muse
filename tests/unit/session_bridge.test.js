@@ -1303,4 +1303,29 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     const metaBody = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
     expect(metaBody.delivery_status).toBe('ok');
   });
+
+  it('Issue #148: カスタムアバターの blob 動画サイズが旧 making_something 帯域(406KB)でも blob_size 誤判定せず idle を返すこと', async () => {
+    document.body.innerHTML = `
+      <main>
+        <video data-hatch-media-owner="avatar-layer" src="blob:https://muse.ai/custom-avatar-idle"></video>
+      </main>
+    `;
+    const origFetch = globalThis.fetch;
+    let fetchCalled = false;
+    globalThis.fetch = async () => {
+      fetchCalled = true;
+      return {
+        ok: true,
+        blob: async () => ({ size: 406030 }),
+      };
+    };
+    try {
+      const res = await window.__MASCOT_BRIDGE__.getAvatarState();
+      expect(res.state).toBe('idle');
+      expect(res.source).not.toBe('blob_size');
+      expect(fetchCalled).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
