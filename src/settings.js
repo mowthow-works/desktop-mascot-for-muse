@@ -289,6 +289,7 @@ const toggleUpdateNotifyEnabled = document.getElementById('toggle-update-notify-
 const toggleMcpEnabled = document.getElementById('toggle-mcp-enabled');
 const toggleStageBridgeEnabled = document.getElementById('toggle-stage-bridge-enabled');
 const btnExportStageManifest = document.getElementById('btn-export-stage-manifest');
+const btnRevokeStageDropApprovals = document.getElementById('btn-revoke-stage-drop-approvals');
 const inputMcpPort = document.getElementById('input-mcp-port');
 const inputMcpToken = document.getElementById('input-mcp-token');
 const btnRegenerateMcpToken = document.getElementById('btn-regenerate-mcp-token');
@@ -4498,6 +4499,25 @@ if (btnExportStageManifest) {
       showStatus(`stage_manifest.json 書き出しエラー: ${err}`, 'error');
     } finally {
       btnExportStageManifest.disabled = false;
+    }
+  });
+}
+
+if (btnRevokeStageDropApprovals) {
+  btnRevokeStageDropApprovals.addEventListener('click', async () => {
+    const confirmed = window.confirm(
+      'ドラッグ＆ドロップ参加で承認済みの AI on Stage 記録と、発行済みの短命トークンをすべて取り消しますか？\n\n' +
+      '次回 AI on Stage へドロップする際は、もう一度初回承認ダイアログが表示されます。'
+    );
+    if (!confirmed) return;
+    try {
+      btnRevokeStageDropApprovals.disabled = true;
+      await invoke('revoke_stage_drop_approvals_cmd');
+      showStatus('承認済み AI on Stage と短命トークンをすべて取り消しました。', 'success');
+    } catch (err) {
+      showStatus(`承認取り消しエラー: ${err}`, 'error');
+    } finally {
+      btnRevokeStageDropApprovals.disabled = false;
     }
   });
 }

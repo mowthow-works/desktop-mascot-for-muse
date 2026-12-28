@@ -280,6 +280,8 @@ fn ensure_stage_watchdog_started(app: AppHandle) {
 
 fn apply_stage_exit_side_effects(app: &AppHandle, should_restore_window: bool, reason: &str) {
     use tauri::Emitter;
+    // 舞台参加リース終了（明示離脱・TTL失効・強制復帰）と連動して短命トークンを即時破棄する
+    clear_stage_drop_pairing_memory();
     let _ = app.emit(
         "stage-participation-changed",
         json!({ "active": false, "reason": reason }),
@@ -736,6 +738,12 @@ fn provider_default_accent_color() -> &'static str {
     } else {
         "#7c3aed"
     }
+}
+
+pub fn collect_stage_preview_avatar_base64(app: &AppHandle) -> Option<String> {
+    let lipsync_dir = get_writable_avatar_dir(app).join("lipsync");
+    let close_base = read_valid_png(&lipsync_dir, &["close.png", "speak_close.png"])?;
+    Some(BASE64_STANDARD.encode(&close_base))
 }
 
 pub fn collect_stage_profile(app: &AppHandle) -> StageProfilePayload {
@@ -1375,6 +1383,723 @@ pub async fn render_stage_speech(
     })
 }
 
+// ============================================================
+// Issue #3 / #152: ウィンドウ座標ドロップ参加（Z-order判定・初回承認・ワンタイム引換→短命トークン）
+// ============================================================
+
+const STAGE_DROP_EXCHANGE_TTL_SECS: u64 = 60;
+const STAGE_SHORT_TOKEN_TTL_SECS: u64 = 7200; // 2時間
+const STAGE_DROP_MIN_DRAG_DISTANCE_PX: f64 = 24.0;
+const MAX_STAGE_WINDOW_JSON_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Clone)]
+struct PendingDropExchangeCode {
+    code: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct IssuedStageShortToken {
+    token: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct StageDropPairingState {
+    pending_codes: Vec<PendingDropExchangeCode>,
+    short_tokens: Vec<IssuedStageShortToken>,
+}
+
+static STAGE_DROP_PAIRING: OnceLock<Mutex<StageDropPairingState>> = OnceLock::new();
+
+fn stage_drop_pairing_mutex() -> &'static Mutex<StageDropPairingState> {
+    STAGE_DROP_PAIRING.get_or_init(|| Mutex::new(StageDropPairingState::default()))
+}
+
+fn generate_stage_drop_secret(prefix: &str) -> String {
+    format!(
+        "{}{}{}",
+        prefix,
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+pub fn issue_stage_drop_exchange_code() -> String {
+    let code = generate_stage_drop_secret("drop_");
+    let now = Instant::now();
+    if let Ok(mut guard) = stage_drop_pairing_mutex().lock() {
+        guard.pending_codes.retain(|c| c.expires_at > now);
+        if guard.pending_codes.len() >= 8 {
+            guard.pending_codes.remove(0);
+        }
+        guard.pending_codes.push(PendingDropExchangeCode {
+            code: code.clone(),
+            expires_at: now + Duration::from_secs(STAGE_DROP_EXCHANGE_TTL_SECS),
+        });
+    }
+    code
+}
+
+pub fn exchange_code_for_short_token(code: &str) -> Option<String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let mut guard = stage_drop_pairing_mutex().lock().ok()?;
+    guard.pending_codes.retain(|c| c.expires_at > now);
+    guard.short_tokens.retain(|t| t.expires_at > now);
+    let pos = guard
+        .pending_codes
+        .iter()
+        .position(|c| crate::mcp_server::constant_time_eq(c.code.as_bytes(), trimmed.as_bytes()))?;
+    // 1回限りで即時消費
+    guard.pending_codes.remove(pos);
+    let token = generate_stage_drop_secret("st_");
+    if guard.short_tokens.len() >= 8 {
+        guard.short_tokens.remove(0);
+    }
+    guard.short_tokens.push(IssuedStageShortToken {
+        token: token.clone(),
+        expires_at: now + Duration::from_secs(STAGE_SHORT_TOKEN_TTL_SECS),
+    });
+    Some(token)
+}
+
+pub fn is_valid_stage_short_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let Ok(mut guard) = stage_drop_pairing_mutex().lock() else {
+        return false;
+    };
+    guard.short_tokens.retain(|t| t.expires_at > now);
+    guard
+        .short_tokens
+        .iter()
+        .any(|t| crate::mcp_server::constant_time_eq(t.token.as_bytes(), trimmed.as_bytes()))
+}
+
+fn clear_stage_drop_pairing_memory() {
+    if let Ok(mut guard) = stage_drop_pairing_mutex().lock() {
+        guard.pending_codes.clear();
+        guard.short_tokens.clear();
+    }
+}
+
+pub fn revoke_stage_drop_approvals() {
+    clear_stage_drop_pairing_memory();
+    if let Some(path) = approved_stage_hosts_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StageWindowInfoFile {
+    pid: u32,
+    visible: bool,
+    minimized: bool,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    drop_join_url: String,
+}
+
+fn default_stage_window_json_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("AIonStage").join("stage_window.json"))
+}
+
+fn approved_stage_hosts_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("DesktopMascot").join("stage_approved_hosts.json"))
+}
+
+fn normalize_exe_key(path: &str) -> String {
+    path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+fn load_approved_stage_hosts() -> Vec<String> {
+    let Some(path) = approved_stage_hosts_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+}
+
+fn save_approved_stage_host(exe_path: &str) {
+    let key = normalize_exe_key(exe_path);
+    if key.is_empty() {
+        return;
+    }
+    let Some(path) = approved_stage_hosts_path() else {
+        return;
+    };
+    let mut hosts = load_approved_stage_hosts();
+    if !hosts.iter().any(|h| normalize_exe_key(h) == key) {
+        hosts.push(exe_path.trim().to_string());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&hosts) {
+        let _ = fs::write(path, text);
+    }
+}
+
+fn is_stage_host_approved(exe_path: &str) -> bool {
+    let key = normalize_exe_key(exe_path);
+    !key.is_empty()
+        && load_approved_stage_hosts()
+            .iter()
+            .any(|h| normalize_exe_key(h) == key)
+}
+
+fn parse_loopback_drop_join_port(url: &str) -> Option<u16> {
+    let trimmed = url.trim();
+    if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| trimmed.strip_prefix("http://localhost:"))?;
+    let port_str = rest.strip_suffix("/internal/stage/drop_join")?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(port)
+}
+
+fn read_stage_window_info_safe() -> Option<StageWindowInfoFile> {
+    let path = default_stage_window_json_path()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || meta.len() > MAX_STAGE_WINDOW_JSON_BYTES {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let info: StageWindowInfoFile = serde_json::from_str(&raw).ok()?;
+    if !info.visible || info.minimized || info.width == 0 || info.height == 0 {
+        return None;
+    }
+    parse_loopback_drop_join_port(&info.drop_join_url)?;
+    Some(info)
+}
+
+#[cfg(windows)]
+fn top_visible_window_pid_at(x: i32, y: i32, self_hwnd: isize) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+
+    struct SearchCtx {
+        x: i32,
+        y: i32,
+        self_hwnd: isize,
+        found_pid: Option<u32>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        if (hwnd as isize) == ctx.self_hwnd {
+            return 1;
+        }
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return 1;
+        }
+        if ctx.x >= rect.left && ctx.x < rect.right && ctx.y >= rect.top && ctx.y < rect.bottom {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                ctx.found_pid = Some(pid);
+                return 0; // 最前面の可視ウィンドウを発見したので停止
+            }
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        x,
+        y,
+        self_hwnd,
+        found_pid: None,
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
+    }
+    ctx.found_pid
+}
+
+#[cfg(not(windows))]
+fn top_visible_window_pid_at(_x: i32, _y: i32, _self_hwnd: isize) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn process_exe_path_by_pid(pid: u32) -> Option<(String, String)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+        let proc_name = Path::new(&full_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown.exe")
+            .to_string();
+        Some((proc_name, full_path))
+    }
+}
+
+#[cfg(not(windows))]
+fn process_exe_path_by_pid(_pid: u32) -> Option<(String, String)> {
+    None
+}
+
+async fn post_drop_join_to_stage(
+    app: &AppHandle,
+    drop_join_url: &str,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let port = parse_loopback_drop_join_port(drop_join_url)
+        .ok_or_else(|| "不正な drop_join_url です（127.0.0.1 のみ許可）".to_string())?;
+    let status = crate::mcp_server::get_status(app);
+    if !status.running {
+        return Err("マスコット側の MCP サーバーが停止しています。設定画面で MCP サーバーを ON にしてください。".to_string());
+    }
+    let spec = provider::current_provider();
+    let cfg = crate::load_config_internal(app);
+    let display_name = {
+        let trimmed = cfg.avatar_name.trim();
+        if trimmed.is_empty() {
+            spec.display_name.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let exchange_code = issue_stage_drop_exchange_code();
+    let payload = json!({
+        "display_name": display_name,
+        "provider": spec.key,
+        "endpoint_url": format!("http://127.0.0.1:{}/mcp", status.port),
+        "exchange_code": exchange_code,
+        "expires_in_secs": STAGE_DROP_EXCHANGE_TTL_SECS,
+    });
+    let body_bytes =
+        serde_json::to_vec(&payload).map_err(|e| format!("JSON serialize error: {}", e))?;
+    let req = format!(
+        "POST /internal/stage/drop_join HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        port,
+        body_bytes.len()
+    );
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| "AI on Stage への接続がタイムアウトしました".to_string())?
+    .map_err(|e| format!("AI on Stage へ接続できませんでした: {}", e))?;
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("送信失敗: {}", e))?;
+    stream
+        .write_all(&body_bytes)
+        .await
+        .map_err(|e| format!("本文送信失敗: {}", e))?;
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await;
+    let resp = String::from_utf8_lossy(&raw);
+    if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
+        return Err("AI on Stage がドロップ参加リクエストを受理しませんでした".to_string());
+    }
+    Ok(format!(
+        "AI on Stage へ「{}」の参加リクエストを送信しました。舞台画面で承認してください。",
+        display_name
+    ))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageDropCheckResult {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_process_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_exe_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_join_url: Option<String>,
+}
+
+fn stage_drop_requires_approval(
+    host_approved: bool,
+    stage_bridge_enabled: bool,
+    mcp_running: bool,
+) -> bool {
+    !host_approved || !stage_bridge_enabled || !mcp_running
+}
+
+#[cfg(windows)]
+fn show_stage_drop_approval_messagebox(
+    proc_name: &str,
+    pid: u32,
+    exe_path: &str,
+    will_enable_stage_bridge: bool,
+    will_temp_start_mcp: bool,
+) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+
+    let title = "AI on Stage 参加承認";
+    let mut extra_lines = String::new();
+    if will_enable_stage_bridge {
+        extra_lines.push_str("\n・設定「AI on Stage 連携（立ち絵・音声公開）」を有効にします");
+    }
+    if will_temp_start_mcp {
+        extra_lines.push_str(
+            "\n・設定「ローカル MCP サーバー」も有効になります（他のローカル MCP クライアントからも接続可能になります）",
+        );
+    }
+    let extra_section = if extra_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nあわせて行う操作:{}", extra_lines)
+    };
+    let body = format!(
+        "AI on Stage へマスコットを参加させますか？\n\n\
+         接続先プロセス: {} (PID: {})\n\
+         実行ファイル: {}\n\n\
+         許可する範囲:\n\
+         ・表示名 / 立ち絵 / 感情 / 口パク素材\n\
+         ・専用声のレンダリング（参照音声ファイル本体は渡しません）\n\
+         ・舞台での投稿・リレー参加（短命トークン発行・離脱時および取り消しで即破棄）{}",
+        proc_name, pid, exe_path, extra_section
+    );
+    let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    let body_w: Vec<u16> = OsStr::new(&body).encode_wide().chain(Some(0)).collect();
+    let res = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    res == IDYES
+}
+
+#[cfg(not(windows))]
+fn show_stage_drop_approval_messagebox(
+    _proc_name: &str,
+    _pid: u32,
+    _exe_path: &str,
+    _will_enable_stage_bridge: bool,
+    _will_temp_start_mcp: bool,
+) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_left_mouse_button_down() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_left_mouse_button_down() -> bool {
+    false
+}
+
+async fn post_drop_hover_to_stage(port: u16, hovering: bool, display_name: &str) {
+    use tokio::io::AsyncWriteExt;
+    let payload = json!({
+        "hovering": hovering,
+        "display_name": display_name,
+    });
+    let Ok(body_bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let req = format!(
+        "POST /internal/stage/drop_hover HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        port,
+        body_bytes.len()
+    );
+    if let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
+        let _ = stream.write_all(req.as_bytes()).await;
+        let _ = stream.write_all(&body_bytes).await;
+    }
+}
+
+fn is_mascot_hovering_stage(
+    main_win: &tauri::WebviewWindow,
+    stage_info: &StageWindowInfoFile,
+) -> bool {
+    let Ok(pos) = main_win.outer_position() else {
+        return false;
+    };
+    let Ok(size) = main_win.outer_size() else {
+        return false;
+    };
+    let cx = pos.x + (size.width as i32) / 2;
+    let cy = pos.y + (size.height as i32) / 2;
+    let in_rect = cx >= stage_info.x
+        && cx < stage_info.x.saturating_add(stage_info.width as i32)
+        && cy >= stage_info.y
+        && cy < stage_info.y.saturating_add(stage_info.height as i32);
+    if !in_rect {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let self_hwnd = main_win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        if top_visible_window_pid_at(cx, cy, self_hwnd) != Some(stage_info.pid) {
+            return false;
+        }
+    }
+    true
+}
+
+#[tauri::command]
+pub async fn check_stage_drop_after_drag(
+    app: AppHandle,
+    start_x: f64,
+    start_y: f64,
+) -> Result<StageDropCheckResult, String> {
+    let none_res = || StageDropCheckResult {
+        status: "none".to_string(),
+        message: None,
+        stage_pid: None,
+        stage_process_name: None,
+        stage_exe_path: None,
+        drop_join_url: None,
+    };
+    if is_stage_participating() {
+        return Ok(none_res());
+    }
+    let Some(main_win) = app.get_webview_window("main") else {
+        return Ok(none_res());
+    };
+    let spec = provider::current_provider();
+    let cfg = crate::load_config_internal(&app);
+    let display_name = {
+        let trimmed = cfg.avatar_name.trim();
+        if trimmed.is_empty() {
+            spec.display_name.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    // 1. 左マウスボタンが押されている間（ドラッグ中）はドロップ確定せず、ステージ上ホバー演出だけ送る
+    let mut last_hover_port: Option<u16> = None;
+    let mut last_hover_sent = false;
+    for _ in 0..1200 {
+        // 最大60秒安全上限
+        if !is_left_mouse_button_down() {
+            break;
+        }
+        if let Some(stage_info) = read_stage_window_info_safe() {
+            let port = parse_loopback_drop_join_port(&stage_info.drop_join_url);
+            let hovering = is_mascot_hovering_stage(&main_win, &stage_info);
+            if hovering {
+                if let Some(p) = port {
+                    if !last_hover_sent || last_hover_port != Some(p) {
+                        post_drop_hover_to_stage(p, true, &display_name).await;
+                        last_hover_sent = true;
+                        last_hover_port = Some(p);
+                    }
+                }
+            } else if last_hover_sent {
+                if let Some(p) = last_hover_port {
+                    post_drop_hover_to_stage(p, false, &display_name).await;
+                }
+                last_hover_sent = false;
+            }
+        } else if last_hover_sent {
+            if let Some(p) = last_hover_port {
+                post_drop_hover_to_stage(p, false, &display_name).await;
+            }
+            last_hover_sent = false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // ドラッグ終了時にホバー枠を消去
+    if last_hover_sent {
+        if let Some(p) = last_hover_port {
+            post_drop_hover_to_stage(p, false, &display_name).await;
+        }
+    }
+
+    // 2. マウスを離した瞬間（ドロップ確定）に座標・移動距離・Z-order を最終検証
+    let Ok(pos) = main_win.outer_position() else {
+        return Ok(none_res());
+    };
+    let dist = ((pos.x as f64 - start_x).powi(2) + (pos.y as f64 - start_y).powi(2)).sqrt();
+    if dist < STAGE_DROP_MIN_DRAG_DISTANCE_PX {
+        return Ok(none_res());
+    }
+    let Some(stage_info) = read_stage_window_info_safe() else {
+        return Ok(none_res());
+    };
+    if !is_mascot_hovering_stage(&main_win, &stage_info) {
+        return Ok(none_res());
+    }
+    let Some((proc_name, exe_path)) = process_exe_path_by_pid(stage_info.pid) else {
+        return Ok(none_res());
+    };
+    let latest_cfg = crate::load_config_internal(&app);
+    let mcp_status = crate::mcp_server::get_status(&app);
+    let will_enable_stage_bridge = !latest_cfg.stage_bridge_enabled;
+    let will_temp_start_mcp = !mcp_status.running;
+    if stage_drop_requires_approval(
+        is_stage_host_approved(&exe_path),
+        latest_cfg.stage_bridge_enabled,
+        mcp_status.running,
+    ) {
+        let pn = proc_name.clone();
+        let ep = exe_path.clone();
+        let pid = stage_info.pid;
+        let approved = tokio::task::spawn_blocking(move || {
+            show_stage_drop_approval_messagebox(
+                &pn,
+                pid,
+                &ep,
+                will_enable_stage_bridge,
+                will_temp_start_mcp,
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if !approved {
+            return Ok(StageDropCheckResult {
+                status: "cancelled".to_string(),
+                message: None,
+                stage_pid: Some(stage_info.pid),
+                stage_process_name: Some(proc_name),
+                stage_exe_path: Some(exe_path),
+                drop_join_url: Some(stage_info.drop_join_url),
+            });
+        }
+        save_approved_stage_host(&exe_path);
+        if will_enable_stage_bridge {
+            let _ = crate::update_config_internal(&app, |c| {
+                c.stage_bridge_enabled = true;
+            });
+        }
+        if will_temp_start_mcp {
+            let effective_tok = latest_cfg
+                .mcp_auth_token
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(crate::mcp_server::generate_auth_token);
+            let _ = crate::update_config_internal(&app, |c| {
+                c.mcp_enabled = true;
+                if c.mcp_auth_token
+                    .as_deref()
+                    .map(|t| t.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    c.mcp_auth_token = Some(effective_tok.clone());
+                }
+            });
+            let started = crate::mcp_server::apply_config(
+                &app,
+                true,
+                latest_cfg.mcp_port,
+                Some(effective_tok),
+            )
+            .await;
+            if !started.running {
+                return Err(started.last_error.unwrap_or_else(|| {
+                    "ローカル MCP サーバーの起動に失敗しました。".to_string()
+                }));
+            }
+        }
+    }
+    let msg = post_drop_join_to_stage(&app, &stage_info.drop_join_url).await?;
+    Ok(StageDropCheckResult {
+        status: "sent".to_string(),
+        message: Some(msg),
+        stage_pid: Some(stage_info.pid),
+        stage_process_name: Some(proc_name),
+        stage_exe_path: Some(exe_path),
+        drop_join_url: Some(stage_info.drop_join_url),
+    })
+}
+
+#[tauri::command]
+pub async fn approve_and_send_stage_drop_join(
+    app: AppHandle,
+    stage_exe_path: String,
+    drop_join_url: String,
+) -> Result<String, String> {
+    save_approved_stage_host(&stage_exe_path);
+    post_drop_join_to_stage(&app, &drop_join_url).await
+}
+
+#[tauri::command]
+pub fn revoke_stage_drop_approvals_cmd() -> Result<(), String> {
+    revoke_stage_drop_approvals();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,5 +2246,46 @@ mod tests {
         assert_eq!(r_flash.next_action_code, "click_flashing_taskbar");
         assert!(r_flash.next_action_text.contains("Gemini"));
         assert!(r_flash.next_action_text.contains("タスクバー"));
+    }
+
+    #[test]
+    fn issue152_drop_join_exchange_code_is_one_time_and_loopback_url_validated() {
+        assert_eq!(
+            parse_loopback_drop_join_port("http://127.0.0.1:18870/internal/stage/drop_join"),
+            Some(18870)
+        );
+        assert_eq!(
+            parse_loopback_drop_join_port("http://localhost:18871/internal/stage/drop_join"),
+            Some(18871)
+        );
+        assert_eq!(
+            parse_loopback_drop_join_port("http://192.168.1.10:18870/internal/stage/drop_join"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_drop_join_port("http://127.0.0.1:0/internal/stage/drop_join"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_drop_join_port("http://127.0.0.1:18870/internal/stage/drop_join?x=1"),
+            None
+        );
+
+        let code = issue_stage_drop_exchange_code();
+        assert!(code.starts_with("drop_"));
+        let short_token = exchange_code_for_short_token(&code).expect("first exchange succeeds");
+        assert!(short_token.starts_with("st_"));
+        assert!(is_valid_stage_short_token(&short_token));
+        // 1回限りの引換コードは2回目で拒否される
+        assert!(exchange_code_for_short_token(&code).is_none());
+        // メモリ内トークン破棄で短命トークンが無効化される（実環境の承認ファイルには触れない）
+        clear_stage_drop_pairing_memory();
+        assert!(!is_valid_stage_short_token(&short_token));
+
+        // 承認済みホストであっても手動OFF（stage_bridge / mcp）時は必ず再確認が必要
+        assert!(!stage_drop_requires_approval(true, true, true));
+        assert!(stage_drop_requires_approval(true, false, true));
+        assert!(stage_drop_requires_approval(true, true, false));
+        assert!(stage_drop_requires_approval(false, true, true));
     }
 }

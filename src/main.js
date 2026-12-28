@@ -6848,6 +6848,24 @@ window.addEventListener('DOMContentLoaded', async () => {
     invoke('drag_window').catch(console.error);
   });
 
+  // Issue #3 / #152: マスコットドラッグ後の AI on Stage ドロップ判定（承認ダイアログは Rust 側独立 MessageBoxW）
+  async function handleStageDropAfterDrag(startX, startY) {
+    try {
+      const res = await invoke('check_stage_drop_after_drag', { startX, startY });
+      if (!res || res.status === 'none' || res.status === 'cancelled') return;
+      if (res.status === 'sent' && res.message) {
+        if (typeof showMascotBubble === 'function') {
+          showMascotBubble(res.message);
+        }
+      }
+    } catch (err) {
+      console.warn('[StageDropJoin]', err);
+      if (typeof showMascotBubble === 'function') {
+        showMascotBubble(`舞台へのドロップ参加に失敗しました: ${String(err)}`);
+      }
+    }
+  }
+
   // マスコットモード時のアバタードラッグ＆クリック分離制御
   let isPointerDownOnAvatar = false;
   let isDraggingAvatar = false;
@@ -6869,8 +6887,11 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (dist > 5) {
         nameMouseDownPos = null;
         if (document.body.classList.contains('mode-mascot')) {
+          const dragStartX = window.screenX;
+          const dragStartY = window.screenY;
           invoke('drag_window').then(() => {
             setTimeout(updateMascotBubbleDirection, 40);
+            void handleStageDropAfterDrag(dragStartX, dragStartY);
           }).catch(console.error);
         }
       }
@@ -6924,6 +6945,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (Math.hypot(dx, dy) > 6) {
       isDraggingAvatar = true;
       if (document.body.classList.contains('mode-mascot')) {
+        const dragStartX = window.screenX;
+        const dragStartY = window.screenY;
         invoke('drag_window').then(() => {
           isPointerDownOnAvatar = false;
           isDraggingAvatar = false;
@@ -6934,6 +6957,7 @@ window.addEventListener('DOMContentLoaded', async () => {
             }
           });
           setTimeout(updateMascotBubbleDirection, 40);
+          void handleStageDropAfterDrag(dragStartX, dragStartY);
         }).catch(console.error);
       }
     }

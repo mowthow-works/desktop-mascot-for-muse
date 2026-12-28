@@ -8414,6 +8414,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             stage_bridge::open_stage_stall_notice,
+            stage_bridge::check_stage_drop_after_drag,
+            stage_bridge::approve_and_send_stage_drop_join,
+            stage_bridge::revoke_stage_drop_approvals_cmd,
             get_provider_info,
             get_challenge_status,
             detect_session_challenge,

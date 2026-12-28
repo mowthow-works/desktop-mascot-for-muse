@@ -33,6 +33,7 @@ pub(crate) const IDLE_GEN_SUSPECT_LOG_SECS: u64 = 35;
 pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRMED]";
 pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
 pub(crate) const STAGE_WAKE_INTERNAL_PATH: &str = "/internal/stage/wake_session";
+pub(crate) const STAGE_EXCHANGE_TOKEN_PATH: &str = "/internal/stage/exchange_token";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct McpServerStatus {
@@ -656,17 +657,34 @@ pub fn validate_http_request(
         });
     }
 
-    // 3. Bearer トークン検証 (必須 + 定数時間比較)
+    let path_only = target.split('?').next().unwrap_or(target);
+
+    // 2.5. ワンタイム引換コード交換経路（Host/Origin 検証済み・POST 限定・引換コード自体で認証）
+    if path_only == STAGE_EXCHANGE_TOKEN_PATH {
+        if method != "POST" {
+            return Err(HttpRejection {
+                status_code: 405,
+                reason: "Method Not Allowed",
+                message: "Method Not Allowed: Only POST is supported for /internal/stage/exchange_token".to_string(),
+                extra_headers: vec![("Allow", "POST".to_string())],
+            });
+        }
+        return Ok(());
+    }
+
+    // 3. Bearer トークン検証 (必須 + 定数時間比較。固定トークンまたは Issue #3 短命トークンを許可)
     let auth_val = headers.get("authorization").map(|s| s.trim()).unwrap_or("");
     let provided_token = auth_val
         .strip_prefix("Bearer ")
         .or_else(|| auth_val.strip_prefix("bearer "))
         .map(|s| s.trim())
         .unwrap_or("");
-    if expected_token.is_empty()
-        || provided_token.is_empty()
-        || !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes())
-    {
+    let fixed_ok = !expected_token.is_empty()
+        && !provided_token.is_empty()
+        && constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes());
+    let short_ok = !provided_token.is_empty()
+        && crate::stage_bridge::is_valid_stage_short_token(provided_token);
+    if !fixed_ok && !short_ok {
         return Err(HttpRejection {
             status_code: 401,
             reason: "Unauthorized",
@@ -676,7 +694,6 @@ pub fn validate_http_request(
     }
 
     // 4. パス検証 (/mcp または舞台バックエンド専用 /internal/stage/wake_session のみ許可)
-    let path_only = target.split('?').next().unwrap_or(target);
     if path_only == STAGE_WAKE_INTERNAL_PATH {
         if method != "POST" {
             return Err(HttpRejection {
@@ -964,6 +981,63 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
     }
 
     let path_only = target.split('?').next().unwrap_or(&target);
+    if path_only == STAGE_EXCHANGE_TOKEN_PATH {
+        if !load_config_internal(&app).stage_bridge_enabled {
+            let err_bytes =
+                br#"{"ok":false,"error":"stage_bridge_disabled"}"#.to_vec();
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                Some("application/json; charset=utf-8"),
+                &[],
+                &err_bytes,
+            )
+            .await;
+            return;
+        }
+        let spec = provider::current_provider();
+        let req_val = serde_json::from_slice::<Value>(&body).ok();
+        let code = req_val
+            .as_ref()
+            .and_then(|v| v.get("exchange_code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(short_token) = crate::stage_bridge::exchange_code_for_short_token(code) {
+            let preview_avatar_base64 =
+                crate::stage_bridge::collect_stage_preview_avatar_base64(&app);
+            let resp_bytes = serde_json::to_vec(&json!({
+                "ok": true,
+                "short_token": short_token,
+                "tool_prefix": spec.key,
+                "expires_in_secs": 7200,
+                "preview_avatar_base64": preview_avatar_base64,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                Some("application/json; charset=utf-8"),
+                &[],
+                &resp_bytes,
+            )
+            .await;
+        } else {
+            let err_bytes =
+                br#"{"ok":false,"error":"invalid or expired exchange_code"}"#.to_vec();
+            write_http_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                Some("application/json; charset=utf-8"),
+                &[],
+                &err_bytes,
+            )
+            .await;
+        }
+        return;
+    }
     if path_only == STAGE_WAKE_INTERNAL_PATH {
         let spec = provider::current_provider();
         if !load_config_internal(&app).stage_bridge_enabled {
