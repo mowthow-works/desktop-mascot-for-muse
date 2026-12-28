@@ -1860,6 +1860,59 @@ pub struct SpeechWorkerProcess {
     pub loaded_voices: HashMap<String, PathBuf>,
 }
 
+/// Issue #154: `cfg_scale_voice_caption` の安全クランプ範囲および `out_of_range` 再試行時の低スケール値。
+pub const SAFE_CFG_SCALE_VOICE_CAPTION_MIN: f32 = 1.0;
+pub const SAFE_CFG_SCALE_VOICE_CAPTION_MAX: f32 = 5.0;
+pub const FALLBACK_CFG_SCALE_VOICE_CAPTION: f32 = 3.0;
+
+/// Issue #154: `cfg_scale_voice_caption` を有限かつ安全範囲（1.0..=5.0）に丸める。
+pub fn clamp_cfg_scale_voice_caption(scale: Option<f32>) -> Option<f32> {
+    scale
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(SAFE_CFG_SCALE_VOICE_CAPTION_MIN, SAFE_CFG_SCALE_VOICE_CAPTION_MAX))
+}
+
+/// Issue #154: speech worker の float32 発散（`out_of_range` / `not finite`）エラーか判定する。
+pub fn is_synth_out_of_range_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("out_of_range") || lower.contains("not finite")
+}
+
+/// Issue #154: `out_of_range` 再試行時に別の拡散ノイズ系列を使うための安全なフォールバックシードを返す。
+pub fn next_out_of_range_fallback_seed(seed: Option<u64>) -> u64 {
+    let base = seed.unwrap_or(104729);
+    let shifted = base.wrapping_add(7919) % MAX_SYNTH_SEED;
+    if shifted == 0 {
+        1
+    } else {
+        shifted
+    }
+}
+
+/// Issue #154: Vulkan デバイス名か判定する（`GGML_VK_DISABLE_F16=1` フォールバック対象）。
+pub fn is_vulkan_device_name(device: &str) -> bool {
+    device.trim().to_ascii_lowercase().starts_with("vulkan")
+}
+
+/// Issue #154: `out_of_range` 発生・再試行ログ用のメタ情報（発話本文は絶対に含めない）。
+pub fn format_out_of_range_meta_log(
+    path_kind: &str,
+    voice: &str,
+    has_instructions: bool,
+    cfg_scale: Option<f32>,
+    retry_attempted: bool,
+    model: &str,
+    device: &str,
+) -> String {
+    let cfg_str = cfg_scale
+        .map(|v| format!("{:.2}", v))
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "path={}, voice={}, has_instructions={}, cfg_scale={}, retry_attempted={}, model={}, device={}",
+        path_kind, voice, has_instructions, cfg_str, retry_attempted, model, device
+    )
+}
+
 impl SpeechWorkerProcess {
     fn spawn_stdout_reader(stdout: std::process::ChildStdout) -> Receiver<Result<Option<String>, String>> {
         let (tx, rx) = mpsc::channel();
@@ -1893,6 +1946,16 @@ impl SpeechWorkerProcess {
         device_name: Option<&str>,
         initial_voices: &[(String, PathBuf)],
     ) -> Result<Self, String> {
+        Self::spawn_with_options(speech_exe, normalized_model, device_name, initial_voices, false)
+    }
+
+    pub fn spawn_with_options(
+        speech_exe: &Path,
+        normalized_model: &str,
+        device_name: Option<&str>,
+        initial_voices: &[(String, PathBuf)],
+        disable_vulkan_f16: bool,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(speech_exe);
         cmd.arg("worker")
             .arg(speech_cli_model_arg(normalized_model))
@@ -1900,6 +1963,9 @@ impl SpeechWorkerProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if disable_vulkan_f16 {
+            cmd.env("GGML_VK_DISABLE_F16", "1");
+        }
 
         if let Some(dev) = device_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
             cmd.arg("--device").arg(dev);
@@ -2131,7 +2197,7 @@ impl SpeechWorkerProcess {
             if let Some(vc) = voice_caption.map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 obj.insert("voice_caption".to_string(), serde_json::json!(vc));
                 sent_voice_caption = true;
-                if let Some(scale) = cfg_scale_voice_caption.filter(|v| v.is_finite() && *v > 0.0) {
+                if let Some(scale) = clamp_cfg_scale_voice_caption(cfg_scale_voice_caption) {
                     obj.insert("cfg_scale_voice_caption".to_string(), serde_json::json!(scale));
                 }
             }
@@ -3745,5 +3811,49 @@ irodori-tts-v5-mf:f16     f16   2.73 GB no       synthesis  ja
         let wav = encode_pcm16_mono_to_wav(&pcm, sr);
         let f0 = estimate_wav_median_f0_hz(&wav).expect("f0");
         assert!((f0 - freq).abs() < 8.0, "expected ~{}Hz, got {}Hz", freq, f0);
+    }
+
+    #[test]
+    fn test_issue154_cfg_scale_clamp_and_out_of_range_helpers() {
+        assert_eq!(clamp_cfg_scale_voice_caption(None), None);
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(f32::NAN)), None);
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(f32::INFINITY)), None);
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(0.0)), None);
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(-2.0)), None);
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(0.2)), Some(1.0));
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(3.5)), Some(3.5));
+        assert_eq!(clamp_cfg_scale_voice_caption(Some(12.0)), Some(5.0));
+
+        assert!(is_synth_out_of_range_error(
+            "speech worker 合成エラー (out_of_range): the speech came out as numbers that are not finite"
+        ));
+        assert!(is_synth_out_of_range_error("values are not finite"));
+        assert!(!is_synth_out_of_range_error("Connection refused"));
+
+        let s1 = next_out_of_range_fallback_seed(Some(42));
+        assert_ne!(s1, 42);
+        assert!(s1 > 0 && s1 <= MAX_SYNTH_SEED);
+        let s2 = next_out_of_range_fallback_seed(None);
+        assert!(s2 > 0 && s2 <= MAX_SYNTH_SEED);
+
+        let log = format_out_of_range_meta_log(
+            "pcm_stream",
+            "secretary",
+            true,
+            Some(5.0),
+            true,
+            "irodori-tts-v5-mf:q8_0",
+            "Vulkan1",
+        );
+        assert!(log.contains("path=pcm_stream"));
+        assert!(log.contains("voice=secretary"));
+        assert!(log.contains("has_instructions=true"));
+        assert!(log.contains("cfg_scale=5.00"));
+        assert!(log.contains("retry_attempted=true"));
+
+        assert!(is_vulkan_device_name("Vulkan1"));
+        assert!(is_vulkan_device_name("vulkan0"));
+        assert!(!is_vulkan_device_name("CPU"));
+        assert!(!is_vulkan_device_name("unknown"));
     }
 }

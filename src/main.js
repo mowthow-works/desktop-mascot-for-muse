@@ -2181,6 +2181,18 @@ function classifyTtsError(err) {
       title: 'TTS サーバーの応答がタイムアウトしました（無音で継続）',
     };
   }
+  if (/synth_queue_full|混雑/i.test(msg)) {
+    return {
+      label: 'TTS混雑中',
+      title: '音声合成キューが混雑しています（無音で継続）',
+    };
+  }
+  if (/speech worker 合成エラー|out_of_range|not finite|合成に失敗|合成エラー/i.test(msg)) {
+    return {
+      label: '合成失敗',
+      title: msg || '音声の合成に失敗しました（無音で継続）',
+    };
+  }
   return {
     label: 'TTS未接続',
     title: 'TTS サーバーへ接続できませんでした（無音で継続）',

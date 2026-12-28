@@ -1226,6 +1226,23 @@ describe('main.js UI Logic & Regression Suite', () => {
       await vi.advanceTimersByTimeAsync(350);
       expect(statusEl.classList.contains('is-error')).toBe(true);
       expect(labelEl.textContent).toBe('TTSタイムアウト');
+
+      // 8. Issue #154: 合成エラー（out_of_range 等）は「TTS未接続」ではなく「合成失敗」に分類される
+      synthError = new Error(
+        'speech worker 合成エラー (out_of_range): the speech came out as numbers that are not finite'
+      );
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(statusEl.classList.contains('is-error')).toBe(true);
+      expect(labelEl.textContent).toBe('合成失敗');
+      expect(statusEl.title).toContain('out_of_range');
+
+      // 9. Issue #154: キュー混雑（synth_queue_full）は「TTS混雑中」として区別される
+      synthError = new Error('synth_queue_full');
+      triggerTouch();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(statusEl.classList.contains('is-error')).toBe(true);
+      expect(labelEl.textContent).toBe('TTS混雑中');
     } finally {
       window.Audio = origAudio;
     }

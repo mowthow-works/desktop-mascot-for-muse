@@ -104,6 +104,7 @@ pub struct SpeechCoordinator {
     active_stdin: Arc<Mutex<Option<Arc<Mutex<ChildStdin>>>>>,
     active_worker_pid: Mutex<Option<u32>>,
     host_shutdown_flag: Arc<AtomicBool>,
+    vulkan_disable_f16: AtomicBool,
     state: Mutex<HostRuntimeState>,
 }
 
@@ -140,6 +141,7 @@ impl SpeechCoordinator {
             active_stdin,
             active_worker_pid: Mutex::new(None),
             host_shutdown_flag: Arc::new(AtomicBool::new(false)),
+            vulkan_disable_f16: AtomicBool::new(false),
             state: Mutex::new(HostRuntimeState {
                 primary_model: model.clone(),
                 model,
@@ -321,7 +323,14 @@ impl SpeechCoordinator {
         } else {
             list_shared_voices_in_dir(&shared_voices_dir())
         };
-        match SpeechWorkerProcess::spawn(&exe, target_model, device.as_deref(), &initial_voices) {
+        let disable_vk_f16 = self.vulkan_disable_f16.load(Ordering::Acquire);
+        match SpeechWorkerProcess::spawn_with_options(
+            &exe,
+            target_model,
+            device.as_deref(),
+            &initial_voices,
+            disable_vk_f16,
+        ) {
             Ok(w) => {
                 let stdin_h = w.stdin_handle();
                 let worker_pid = w.pid();
@@ -367,6 +376,36 @@ impl SpeechCoordinator {
                 Err(err)
             }
         }
+    }
+
+    /// Issue #154: Vulkan デバイスで `out_of_range`（FP16 オーバーフロー）が起きた場合、
+    /// `GGML_VK_DISABLE_F16=1` を有効にしてワーカーを停止・再起動可能にする（セッション中維持）。
+    fn activate_vulkan_f16_fallback_if_applicable(
+        &self,
+        device_label: &str,
+        model_label: &str,
+        worker_guard: &mut Option<SpeechWorkerProcess>,
+    ) -> bool {
+        if !crate::speech_core::is_vulkan_device_name(device_label) {
+            return false;
+        }
+        if self.vulkan_disable_f16.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(mut old) = worker_guard.take() {
+            old.shutdown();
+        }
+        self.set_active_stdin(None);
+        self.set_active_worker_pid(None);
+        if let Ok(mut st) = self.state.lock() {
+            st.worker_state = "starting".to_string();
+            st.loaded_voices.clear();
+        }
+        eprintln!(
+            "[speech_host] [vulkan_f16_fallback_enabled] device={}, model={}",
+            device_label, model_label
+        );
+        true
     }
 
     fn ensure_primary_worker_ready(
@@ -486,8 +525,13 @@ impl SpeechCoordinator {
             .filter(|s| !s.is_empty())
             .unwrap_or("none");
 
-        // ワーカー異常終了時は指数バックオフで最大 1 回だけリトライする
-        for attempt in 0..2 {
+        // ワーカー異常終了時または out_of_range 時は最大 1 回だけ安全設定でリトライする（Issue #154）
+        let mut effective_instructions = req.instructions.as_deref();
+        let mut effective_seed = req.seed;
+        let mut out_of_range_retried = false;
+        let mut worker_restart_retried = false;
+
+        loop {
             if cancel_flag.load(Ordering::Acquire) {
                 return SynthesizeOutcome::Skipped;
             }
@@ -509,10 +553,10 @@ impl SpeechCoordinator {
                 &req_id,
                 text,
                 &effective_voice,
-                req.instructions.as_deref(),
+                effective_instructions,
                 req.voice_caption.as_deref(),
                 None,
-                req.seed,
+                effective_seed,
                 &cancel_flag,
                 Some(&self.host_shutdown_flag),
             ) {
@@ -543,18 +587,72 @@ impl SpeechCoordinator {
                             st.worker_state = "error".to_string();
                             st.last_error = Some(e.clone());
                         }
-                        if attempt == 0 && !self.host_shutdown_flag.load(Ordering::Acquire) {
+                        if !worker_restart_retried && !self.host_shutdown_flag.load(Ordering::Acquire) {
+                            worker_restart_retried = true;
                             continue;
                         }
-                    } else if let Ok(mut st) = self.state.lock() {
-                        st.last_error = Some(e.clone());
+                    } else {
+                        let (model_label, device_label) = if let Ok(mut st) = self.state.lock() {
+                            st.last_error = Some(e.clone());
+                            (
+                                st.model.clone(),
+                                st.selected_device
+                                    .clone()
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                            )
+                        } else {
+                            ("unknown".to_string(), "unknown".to_string())
+                        };
+                        if crate::speech_core::is_synth_out_of_range_error(&e)
+                            && !self.host_shutdown_flag.load(Ordering::Acquire)
+                        {
+                            if self.activate_vulkan_f16_fallback_if_applicable(
+                                &device_label,
+                                &model_label,
+                                &mut worker_guard,
+                            ) {
+                                continue;
+                            }
+                            if !out_of_range_retried {
+                                eprintln!(
+                                    "[speech_host] [out_of_range_retry] {}",
+                                    crate::speech_core::format_out_of_range_meta_log(
+                                        "wav",
+                                        &effective_voice,
+                                        effective_instructions.is_some(),
+                                        None,
+                                        true,
+                                        &model_label,
+                                        &device_label,
+                                    )
+                                );
+                                out_of_range_retried = true;
+                                effective_instructions = None;
+                                effective_seed = Some(
+                                    crate::speech_core::next_out_of_range_fallback_seed(
+                                        effective_seed,
+                                    ),
+                                );
+                                continue;
+                            }
+                            eprintln!(
+                                "[speech_host] [out_of_range_failed] {}",
+                                crate::speech_core::format_out_of_range_meta_log(
+                                    "wav",
+                                    &effective_voice,
+                                    effective_instructions.is_some(),
+                                    None,
+                                    out_of_range_retried,
+                                    &model_label,
+                                    &device_label,
+                                )
+                            );
+                        }
                     }
                     return SynthesizeOutcome::Error(e);
                 }
             }
         }
-
-        SynthesizeOutcome::Error("speech worker の再起動リトライに失敗しました".to_string())
     }
 
     /// 1 リクエストを PCM ストリーミング合成し、`SpeechStreamEvent` を逐次コールバックへ配信する。
@@ -629,7 +727,13 @@ impl SpeechCoordinator {
             .filter(|s| !s.is_empty())
             .unwrap_or("none");
 
-        for attempt in 0..2 {
+        let mut effective_instructions = req.instructions.as_deref();
+        let mut effective_seed = req.seed;
+        let mut out_of_range_retried = false;
+        let mut worker_restart_retried = false;
+        let mut sent_meta = false;
+
+        loop {
             if cancel_flag.load(Ordering::Acquire) {
                 let _ = on_event(SpeechStreamEvent::Skipped);
                 return;
@@ -652,14 +756,17 @@ impl SpeechCoordinator {
                 self.ensure_voice_loaded(w, requested_voice, req.voice_path.as_deref());
 
             let sample_rate = w.sample_rate;
-            if on_event(SpeechStreamEvent::Meta {
-                sample_rate,
-                channels: 1,
-                bits_per_sample: 16,
-            })
-            .is_err()
-            {
-                return;
+            if !sent_meta {
+                if on_event(SpeechStreamEvent::Meta {
+                    sample_rate,
+                    channels: 1,
+                    bits_per_sample: 16,
+                })
+                .is_err()
+                {
+                    return;
+                }
+                sent_meta = true;
             }
 
             let mut coalescer = PcmChunkCoalescer::new(sample_rate);
@@ -670,10 +777,10 @@ impl SpeechCoordinator {
                 &req_id,
                 text,
                 &effective_voice,
-                req.instructions.as_deref(),
+                effective_instructions,
                 req.voice_caption.as_deref(),
                 None,
-                req.seed,
+                effective_seed,
                 &cancel_flag,
                 Some(&self.host_shutdown_flag),
                 |pcm, _| {
@@ -736,11 +843,71 @@ impl SpeechCoordinator {
                             st.worker_state = "error".to_string();
                             st.last_error = Some(e.clone());
                         }
-                        if attempt == 0 && !emitted_any_chunk && !self.host_shutdown_flag.load(Ordering::Acquire) {
+                        if !worker_restart_retried
+                            && !emitted_any_chunk
+                            && !self.host_shutdown_flag.load(Ordering::Acquire)
+                        {
+                            worker_restart_retried = true;
                             continue;
                         }
-                    } else if let Ok(mut st) = self.state.lock() {
-                        st.last_error = Some(e.clone());
+                    } else {
+                        let (model_label, device_label) = if let Ok(mut st) = self.state.lock() {
+                            st.last_error = Some(e.clone());
+                            (
+                                st.model.clone(),
+                                st.selected_device
+                                    .clone()
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                            )
+                        } else {
+                            ("unknown".to_string(), "unknown".to_string())
+                        };
+                        if !emitted_any_chunk
+                            && crate::speech_core::is_synth_out_of_range_error(&e)
+                            && !self.host_shutdown_flag.load(Ordering::Acquire)
+                        {
+                            if self.activate_vulkan_f16_fallback_if_applicable(
+                                &device_label,
+                                &model_label,
+                                &mut worker_guard,
+                            ) {
+                                continue;
+                            }
+                            if !out_of_range_retried {
+                                eprintln!(
+                                    "[speech_host] [out_of_range_retry] {}",
+                                    crate::speech_core::format_out_of_range_meta_log(
+                                        "pcm_stream",
+                                        &effective_voice,
+                                        effective_instructions.is_some(),
+                                        None,
+                                        true,
+                                        &model_label,
+                                        &device_label,
+                                    )
+                                );
+                                out_of_range_retried = true;
+                                effective_instructions = None;
+                                effective_seed = Some(
+                                    crate::speech_core::next_out_of_range_fallback_seed(
+                                        effective_seed,
+                                    ),
+                                );
+                                continue;
+                            }
+                            eprintln!(
+                                "[speech_host] [out_of_range_failed] {}",
+                                crate::speech_core::format_out_of_range_meta_log(
+                                    "pcm_stream",
+                                    &effective_voice,
+                                    effective_instructions.is_some(),
+                                    None,
+                                    out_of_range_retried,
+                                    &model_label,
+                                    &device_label,
+                                )
+                            );
+                        }
                     }
                     if !sink_failed {
                         let _ = on_event(SpeechStreamEvent::Error { message: e });
@@ -749,10 +916,6 @@ impl SpeechCoordinator {
                 }
             }
         }
-
-        let _ = on_event(SpeechStreamEvent::Error {
-            message: "speech worker の再起動リトライに失敗しました".to_string(),
-        });
     }
 
     /// 声質設計（`irodori-tts-v5:q8_0` へ一時切替して `voice_caption` 付き WAV を 1 テイク生成）。
@@ -838,75 +1001,139 @@ impl SpeechCoordinator {
             ));
         }
 
-        let active_model_name = w.ready_model_name.clone();
-        let active_model_id = w.loaded_model_id.clone();
+        let mut vd_cfg_scale = crate::speech_core::SAFE_CFG_SCALE_VOICE_CAPTION_MAX;
+        let mut vd_instructions = req.instructions.as_deref();
+        let mut vd_seed = req.seed;
+        let mut vd_out_of_range_retried = false;
 
-        match w.synthesize_wav(
-            &req_id,
-            text,
-            "none",
-            req.instructions.as_deref(),
-            Some(voice_caption),
-            Some(5.0),
-            req.seed,
-            &cancel_flag,
-            Some(&self.host_shutdown_flag),
-        ) {
-            Ok(Some(wav)) => {
-                let dur = wav_duration_sec(&wav).unwrap_or(0.0);
-                let f0 = estimate_wav_median_f0_hz(&wav);
-                append_voice_design_trace(
-                    "host_take_done",
-                    &format!(
-                        "req_id={}, model_id={}, model_name={}, seed={:?}, voice_caption={:?}, instructions={:?}, wav_bytes={}, dur_sec={:.2}, f0_hz={:?}, elapsed_ms={}",
-                        req_id,
-                        active_model_id,
-                        active_model_name,
-                        req.seed,
-                        voice_caption,
-                        req.instructions,
-                        wav.len(),
-                        dur,
-                        f0.map(|v| (v * 10.0).round() / 10.0),
-                        started.elapsed().as_millis()
-                    ),
-                );
-                VoiceDesignTakeOutcome::AudioWav {
-                    wav,
-                    model_name: active_model_name,
+        loop {
+            if worker_guard.is_none() {
+                if let Err(e) = self.ensure_worker_ready_for_model(
+                    &mut worker_guard,
+                    VOICE_DESIGN_SPEECH_MODEL,
+                    true,
+                ) {
+                    return VoiceDesignTakeOutcome::Error(e);
                 }
             }
-            Ok(None) => {
-                if !w.is_alive() {
-                    w.shutdown();
-                    *worker_guard = None;
-                    self.set_active_stdin(None);
-                    self.set_active_worker_pid(None);
-                    if let Ok(mut st) = self.state.lock() {
-                        st.worker_state = "stopped".to_string();
-                        st.loaded_voices.clear();
+            let Some(ref mut w) = *worker_guard else {
+                return VoiceDesignTakeOutcome::Error(
+                    "声質設計ワーカーが初期化されていません".to_string(),
+                );
+            };
+            let active_model_name = w.ready_model_name.clone();
+            let active_model_id = w.loaded_model_id.clone();
+
+            match w.synthesize_wav(
+                &req_id,
+                text,
+                "none",
+                vd_instructions,
+                Some(voice_caption),
+                Some(vd_cfg_scale),
+                vd_seed,
+                &cancel_flag,
+                Some(&self.host_shutdown_flag),
+            ) {
+                Ok(Some(wav)) => {
+                    let dur = wav_duration_sec(&wav).unwrap_or(0.0);
+                    let f0 = estimate_wav_median_f0_hz(&wav);
+                    append_voice_design_trace(
+                        "host_take_done",
+                        &format!(
+                            "req_id={}, model_id={}, model_name={}, seed={:?}, cfg_scale={:.2}, retried={}, voice_caption={:?}, instructions={:?}, wav_bytes={}, dur_sec={:.2}, f0_hz={:?}, elapsed_ms={}",
+                            req_id,
+                            active_model_id,
+                            active_model_name,
+                            vd_seed,
+                            vd_cfg_scale,
+                            vd_out_of_range_retried,
+                            voice_caption,
+                            vd_instructions,
+                            wav.len(),
+                            dur,
+                            f0.map(|v| (v * 10.0).round() / 10.0),
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    return VoiceDesignTakeOutcome::AudioWav {
+                        wav,
+                        model_name: active_model_name,
+                    };
+                }
+                Ok(None) => {
+                    if !w.is_alive() {
+                        w.shutdown();
+                        *worker_guard = None;
+                        self.set_active_stdin(None);
+                        self.set_active_worker_pid(None);
+                        if let Ok(mut st) = self.state.lock() {
+                            st.worker_state = "stopped".to_string();
+                            st.loaded_voices.clear();
+                        }
                     }
+                    return VoiceDesignTakeOutcome::Skipped;
                 }
-                VoiceDesignTakeOutcome::Skipped
-            }
-            Err(e) => {
-                append_voice_design_trace(
-                    "host_take_error",
-                    &format!("req_id={}, model_name={}, error={}", req_id, active_model_name, e),
-                );
-                if !w.is_alive() {
-                    w.shutdown();
-                    *worker_guard = None;
-                    self.set_active_stdin(None);
-                    self.set_active_worker_pid(None);
-                    if let Ok(mut st) = self.state.lock() {
-                        st.worker_state = "error".to_string();
+                Err(e) => {
+                    let worker_alive = w.is_alive();
+                    let device_label = if let Ok(mut st) = self.state.lock() {
                         st.last_error = Some(e.clone());
+                        st.selected_device
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string())
+                    } else {
+                        "unknown".to_string()
+                    };
+                    if worker_alive
+                        && crate::speech_core::is_synth_out_of_range_error(&e)
+                        && !self.host_shutdown_flag.load(Ordering::Acquire)
+                    {
+                        if self.activate_vulkan_f16_fallback_if_applicable(
+                            &device_label,
+                            &active_model_name,
+                            &mut worker_guard,
+                        ) {
+                            continue;
+                        }
+                        if !vd_out_of_range_retried {
+                            eprintln!(
+                                "[speech_host] [out_of_range_retry] {}",
+                                crate::speech_core::format_out_of_range_meta_log(
+                                    "voice_design",
+                                    "none",
+                                    vd_instructions.is_some(),
+                                    Some(vd_cfg_scale),
+                                    true,
+                                    &active_model_name,
+                                    &device_label,
+                                )
+                            );
+                            vd_out_of_range_retried = true;
+                            vd_cfg_scale = crate::speech_core::FALLBACK_CFG_SCALE_VOICE_CAPTION;
+                            vd_instructions = None;
+                            vd_seed = Some(
+                                crate::speech_core::next_out_of_range_fallback_seed(vd_seed),
+                            );
+                            continue;
+                        }
                     }
-                } else if let Ok(mut st) = self.state.lock() {
-                    st.last_error = Some(e.clone());
+                    append_voice_design_trace(
+                        "host_take_error",
+                        &format!("req_id={}, model_name={}, error={}", req_id, active_model_name, e),
+                    );
+                    if !worker_alive {
+                        if let Some(mut dead_w) = worker_guard.take() {
+                            dead_w.shutdown();
+                        }
+                        self.set_active_stdin(None);
+                        self.set_active_worker_pid(None);
+                        if let Ok(mut st) = self.state.lock() {
+                            st.worker_state = "error".to_string();
+                            st.last_error = Some(e.clone());
+                        }
+                    }
+                    return VoiceDesignTakeOutcome::Error(e);
                 }
-                VoiceDesignTakeOutcome::Error(e)
             }
         }
     }
