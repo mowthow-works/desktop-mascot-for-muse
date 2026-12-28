@@ -8,8 +8,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -34,6 +34,268 @@ pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRME
 pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
 pub(crate) const STAGE_WAKE_INTERNAL_PATH: &str = "/internal/stage/wake_session";
 pub(crate) const STAGE_EXCHANGE_TOKEN_PATH: &str = "/internal/stage/exchange_token";
+#[cfg(windows)]
+const CDP_FOCUS_EMULATION_METHOD: &str = "Emulation.setFocusEmulationEnabled";
+#[cfg(windows)]
+const CDP_FOCUS_EMULATION_TIMEOUT_MS: u64 = 2000;
+
+/// Issue #153: `Emulation.setFocusEmulationEnabled` 用の CDP パラメータ JSON を返す。
+pub(crate) fn cdp_focus_emulation_params_json(enabled: bool) -> &'static str {
+    if enabled {
+        r#"{"enabled":true}"#
+    } else {
+        r#"{"enabled":false}"#
+    }
+}
+
+/// Issue #153: CDP フォーカスエミュレートを有効化してよいか判定する。
+/// Muse 専用とし、ChallengeGate 検知中は絶対に介入しない。
+pub(crate) fn should_enable_cdp_focus_emulation(provider_key: &str, challenge_blocked: bool) -> bool {
+    provider_key == "muse" && !challenge_blocked
+}
+
+/// Issue #153: 送信時限定スコープのネスト・多重解放を防ぐ参照カウンタ。
+struct CdpFocusRefCounter(AtomicUsize);
+
+impl CdpFocusRefCounter {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// 0 -> 1 の遷移時のみ true（CDP 有効化を実行すべき）を返す。
+    fn acquire_should_enable(&self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst) == 0
+    }
+
+    /// 1 -> 0 の遷移時のみ true（CDP 無効化を実行すべき）を返す。アンダーフロー時は false。
+    fn release_should_disable(&self) -> bool {
+        let mut current = self.0.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return false;
+            }
+            match self.0.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return current == 1,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+static CDP_FOCUS_REFCOUNT: CdpFocusRefCounter = CdpFocusRefCounter::new();
+
+#[cfg(windows)]
+async fn call_session_cdp_focus_emulation(
+    session: &tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<(), String> {
+    let params_json = cdp_focus_emulation_params_json(enabled);
+    let (tx, rx) = oneshot::channel::<Result<(), String>>();
+    let tx_slot = Arc::new(Mutex::new(Some(tx)));
+    let tx_cb = Arc::clone(&tx_slot);
+
+    let invoke_res = session.with_webview(move |wv| {
+        let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+            move |hr, _result_json| {
+                let outcome = if hr.is_ok() {
+                    Ok(())
+                } else {
+                    Err(format!("cdp_callback_hresult={:?}", hr))
+                };
+                if let Ok(mut slot) = tx_cb.lock() {
+                    if let Some(sender) = slot.take() {
+                        let _ = sender.send(outcome);
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let call_res: Result<(), String> = unsafe {
+            wv.controller()
+                .CoreWebView2()
+                .map_err(|e| format!("core_webview2_err={}", e))
+                .and_then(|core| {
+                    let method = windows_core::HSTRING::from(CDP_FOCUS_EMULATION_METHOD);
+                    let params = windows_core::HSTRING::from(params_json);
+                    core.CallDevToolsProtocolMethod(&method, &params, &handler)
+                        .map_err(|e| format!("call_cdp_err={}", e))
+                })
+        };
+        if let Err(err_msg) = call_res {
+            if let Ok(mut slot) = tx_slot.lock() {
+                if let Some(sender) = slot.take() {
+                    let _ = sender.send(Err(err_msg));
+                }
+            }
+        }
+    });
+
+    if let Err(e) = invoke_res {
+        return Err(format!("with_webview_err={}", e));
+    }
+
+    match tokio::time::timeout(Duration::from_millis(CDP_FOCUS_EMULATION_TIMEOUT_MS), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("cdp_channel_closed".to_string()),
+        Err(_) => Err("cdp_timeout_2000ms".to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+async fn call_session_cdp_focus_emulation(
+    _session: &tauri::WebviewWindow,
+    _enabled: bool,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Issue #153: MCP 送信開始〜監視終了の間だけ `Emulation.setFocusEmulationEnabled(true)` を適用し、
+/// 正常完了・エラー・タイムアウト・Drop のいずれの経路でも必ず `false` へ戻す RAII ガード。
+struct CdpFocusEmulationGuard {
+    app: AppHandle,
+    active: bool,
+    trigger: String,
+}
+
+impl CdpFocusEmulationGuard {
+    async fn acquire(app: &AppHandle, session: &tauri::WebviewWindow, trigger: &str) -> Self {
+        let provider_key = provider::current_provider().key;
+        let challenge_blocked = safety::is_challenge_blocked();
+        if !should_enable_cdp_focus_emulation(provider_key, challenge_blocked) {
+            if provider_key == "muse" && challenge_blocked {
+                crate::append_recovery_log(
+                    app,
+                    "cdp_focus_emulation_skipped",
+                    &format!("reason=challenge_gate, trigger={}", trigger),
+                );
+            }
+            return Self {
+                app: app.clone(),
+                active: false,
+                trigger: trigger.to_string(),
+            };
+        }
+
+        if CDP_FOCUS_REFCOUNT.acquire_should_enable() {
+            let visible = session.is_visible().unwrap_or(false);
+            let focused = session.is_focused().unwrap_or(false);
+            match call_session_cdp_focus_emulation(session, true).await {
+                Ok(()) => {
+                    crate::append_recovery_log(
+                        app,
+                        "cdp_focus_emulation",
+                        &format!(
+                            "action=enable, ok=true, visible={}, focused={}, trigger={}",
+                            visible, focused, trigger
+                        ),
+                    );
+                }
+                Err(err) => {
+                    crate::append_recovery_log(
+                        app,
+                        "cdp_focus_emulation",
+                        &format!(
+                            "action=enable, ok=false, visible={}, focused={}, trigger={}, err={}",
+                            visible, focused, trigger, err
+                        ),
+                    );
+                }
+            }
+        }
+
+        Self {
+            app: app.clone(),
+            active: true,
+            trigger: trigger.to_string(),
+        }
+    }
+
+    async fn release(&mut self, reason: &str) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if CDP_FOCUS_REFCOUNT.release_should_disable() {
+            if let Some(session) = self.app.get_webview_window("session") {
+                let visible = session.is_visible().unwrap_or(false);
+                let focused = session.is_focused().unwrap_or(false);
+                match call_session_cdp_focus_emulation(&session, false).await {
+                    Ok(()) => {
+                        crate::append_recovery_log(
+                            &self.app,
+                            "cdp_focus_emulation",
+                            &format!(
+                                "action=disable, ok=true, visible={}, focused={}, trigger={}, reason={}",
+                                visible, focused, self.trigger, reason
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        crate::append_recovery_log(
+                            &self.app,
+                            "cdp_focus_emulation",
+                            &format!(
+                                "action=disable, ok=false, visible={}, focused={}, trigger={}, reason={}, err={}",
+                                visible, focused, self.trigger, reason, err
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CdpFocusEmulationGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if CDP_FOCUS_REFCOUNT.release_should_disable() {
+            let app = self.app.clone();
+            let trigger = self.trigger.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(session) = app.get_webview_window("session") {
+                    let visible = session.is_visible().unwrap_or(false);
+                    let focused = session.is_focused().unwrap_or(false);
+                    match call_session_cdp_focus_emulation(&session, false).await {
+                        Ok(()) => {
+                            crate::append_recovery_log(
+                                &app,
+                                "cdp_focus_emulation",
+                                &format!(
+                                    "action=disable, ok=true, visible={}, focused={}, trigger={}, reason=drop_guard",
+                                    visible, focused, trigger
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            crate::append_recovery_log(
+                                &app,
+                                "cdp_focus_emulation",
+                                &format!(
+                                    "action=disable, ok=false, visible={}, focused={}, trigger={}, reason=drop_guard, err={}",
+                                    visible, focused, trigger, err
+                                ),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct McpServerStatus {
@@ -1929,9 +2191,13 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     };
 
     // 4. メッセージ送信（入力バー送信と共通のブリッジ送信ヘルパーを経由, Issue #93, #134）
+    // Issue #153: OS フォーカスを奪わずに WebView2 内の document.hasFocus() を true にする送信時限定 CDP ガード
+    let mut cdp_focus_guard =
+        CdpFocusEmulationGuard::acquire(app, &session, "mcp_send_message").await;
     let (send_res, pre_send_wake_attempted, pre_send_gap_secs) =
         send_message_via_bridge_with_diag(app, &session, text, "mcp_send_message").await;
     if let Err(e) = send_res {
+        cdp_focus_guard.release("send_failed").await;
         return jsonrpc_tool_text(
             id,
             format!("{} へのメッセージ送信に失敗しました: {}", provider_name, e),
@@ -2021,6 +2287,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     let observer_app = app.clone();
     let observer_job_id = job_id.clone();
     tauri::async_runtime::spawn(async move {
+        let mut cdp_focus_guard = cdp_focus_guard;
         let result = observe_reply(&observer_app, observer_job_id.clone()).await;
         if let Ok(mut store) = job_store_mutex().lock() {
             if let Some(job) = store.jobs.get_mut(&observer_job_id) {
@@ -2030,6 +2297,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
                 }
             }
         }
+        cdp_focus_guard.release("observer_done").await;
     });
 
     jsonrpc_tool_text(
@@ -3611,5 +3879,69 @@ mod tests {
         })).unwrap();
         assert_eq!(request.job_id, "job");
         assert_eq!(request.participant_id, crate::stage_bridge::stage_participant_id("muse"));
+    }
+
+    #[test]
+    fn test_issue153_cdp_focus_emulation_policy_and_params() {
+        assert_eq!(cdp_focus_emulation_params_json(true), r#"{"enabled":true}"#);
+        assert_eq!(cdp_focus_emulation_params_json(false), r#"{"enabled":false}"#);
+
+        // Muse かつ ChallengeGate 未発火時のみ有効化
+        assert!(should_enable_cdp_focus_emulation("muse", false));
+        // ChallengeGate 発火中は無効
+        assert!(!should_enable_cdp_focus_emulation("muse", true));
+        // 他プロバイダでは無効
+        assert!(!should_enable_cdp_focus_emulation("gemini", false));
+        assert!(!should_enable_cdp_focus_emulation("gemini", true));
+    }
+
+    #[test]
+    fn test_issue153_cdp_focus_refcount_transitions() {
+        let counter = CdpFocusRefCounter::new();
+        assert_eq!(counter.count(), 0);
+        // 0 -> 1 で有効化トリガ
+        assert!(counter.acquire_should_enable());
+        assert_eq!(counter.count(), 1);
+        // 1 -> 2 は重複有効化しない
+        assert!(!counter.acquire_should_enable());
+        assert_eq!(counter.count(), 2);
+        // 2 -> 1 はまだ無効化しない
+        assert!(!counter.release_should_disable());
+        assert_eq!(counter.count(), 1);
+        // 1 -> 0 で無効化トリガ
+        assert!(counter.release_should_disable());
+        assert_eq!(counter.count(), 0);
+        // 二重解放してもアンダーフローせず false
+        assert!(!counter.release_should_disable());
+        assert_eq!(counter.count(), 0);
+    }
+
+    #[test]
+    fn test_issue153_mcp_send_scopes_cdp_focus_guard_to_send_and_observer() {
+        let src = include_str!("mcp_server.rs");
+        let send_fn_start = src
+            .find("async fn handle_send_message_tool(")
+            .expect("handle_send_message_tool must exist");
+        let send_fn_end = src[send_fn_start..]
+            .find("fn resolve_job_id_in_store_for_spec(")
+            .map(|rel| send_fn_start + rel)
+            .expect("resolve_job_id_in_store_for_spec must follow handle_send_message_tool");
+        let send_fn = &src[send_fn_start..send_fn_end];
+        let acquire_pos = send_fn
+            .find("CdpFocusEmulationGuard::acquire(")
+            .expect("CdpFocusEmulationGuard::acquire must be called in handle_send_message_tool");
+        let bridge_send_pos = send_fn
+            .find("send_message_via_bridge_with_diag(")
+            .expect("send_message_via_bridge_with_diag must be called");
+        let send_fail_release_pos = send_fn
+            .find("cdp_focus_guard.release(\"send_failed\")")
+            .expect("cdp_focus_guard must be released on send_failed");
+        let observer_release_pos = send_fn
+            .find("cdp_focus_guard.release(\"observer_done\")")
+            .expect("cdp_focus_guard must be released on observer_done");
+        assert!(acquire_pos < bridge_send_pos);
+        assert!(bridge_send_pos < send_fail_release_pos);
+        assert!(send_fail_release_pos < observer_release_pos);
+        assert!(src.contains("impl Drop for CdpFocusEmulationGuard"));
     }
 }

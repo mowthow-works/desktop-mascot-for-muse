@@ -470,6 +470,7 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく Muse 本人が
 | v2.0.0 | 内蔵 `speech.cpp`（Irodori-TTS v5-Small-MF、Vulkan GPU 推奨）＆共有音声ホスト（`--speech-host`）による 2 体 VRAM 共有 (Issue #117)、2 体同時起動時の再生ターン調停＆`watch` 即時バージイン監視 (Issue #119)、共有ホスト稼働中 VRAM 警告 3 分岐判定 (Issue #127)、PCM ストリーミング再生・アンダーラン自動フォールバック・句点ポーズ (Issue #118)、設定画面内の参照音声作成機能・声質設計モデル一時切替・プロファイル別分離 (Issue #122)、Irodori-TTS v5 感情タグ解釈層・案3枠光＋案1下地感情口パク (Issue #100)、リップシンクプロンプト中立化 (Issue #121)、感情表現 案4 多層合成土台・同梱感情符・頬赤み・ハイブリッド遷移・6 感情プレビュー (Issue #128)、STEP 2 感情ベース絵・独立眉・目・口閉じ作成導線＆口パク付き実機確認 (Issue #129)、感情タグ同段落引き継ぎ＆PCM 実再生時刻への表情同期 (Issue #130)、`[gentle]`/`[sad]` の `eyeHalfBias` ジト目解消＆感情ベース絵配置時上書き抑止 (Issue #131) |
 | v2.0.1 | マスコット待機状態のスレッド名常時表示＆スレッド一覧クリック切替・ネームプレート一体型 2 行カード化・スレッド切替時の過去ログ誤発話／未読バッジ誤点灯防止 (Issue #136, #139)、MCP 送信前後の本文なし診断ログ・停止ボタン基準の生成中判定・`SW_SHOWNOACTIVATE` 一時可視化ウェイク＆復元所有権引き継ぎ (Issue #134)、カスタムアバター環境での `blob_size` 状態誤判定による MCP 常時ビジー不具合修正（`blob_size` 推定廃止・MCP ビジー拒否時の判定ソース表示・レート制限カウント順序修正）および停止ボタン誤検知除外・配信未確認検知漏れ修正 (Issue #148, #147) |
 | v2.1.0 | AI on Stage 連携（公開プロフィール `get_stage_profile`・音声レンダリング `render_speech`・`stage_manifest.json` 出力・舞台参加リース）および舞台参加中の送信停滞ワンクリック起こし導線（`wake_session` 能力申告・`/internal/stage/wake_session` 専用ローカル経路・`wait_state` 構造化応答・タスクバー点滅・小窓予備導線）を追加 (Issue #145, #149) |
+| v2.1.1 | Muse MCP 送信時限定の WebView2 インプロセス CDP フォーカスエミュレート（`Emulation.setFocusEmulationEnabled`、外部デバッグポートなし・OS フォーカス非奪取・RAII 解除漏れ防止ガード・ChallengeGate 除外・ログ観測）を導入 (Issue #153) |
 
 ---
 
