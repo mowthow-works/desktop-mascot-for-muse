@@ -105,6 +105,7 @@ pub struct SpeechCoordinator {
     active_worker_pid: Mutex<Option<u32>>,
     host_shutdown_flag: Arc<AtomicBool>,
     vulkan_disable_f16: AtomicBool,
+    vulkan_fp32_persisted: AtomicBool,
     state: Mutex<HostRuntimeState>,
 }
 
@@ -142,6 +143,7 @@ impl SpeechCoordinator {
             active_worker_pid: Mutex::new(None),
             host_shutdown_flag: Arc::new(AtomicBool::new(false)),
             vulkan_disable_f16: AtomicBool::new(false),
+            vulkan_fp32_persisted: AtomicBool::new(false),
             state: Mutex::new(HostRuntimeState {
                 primary_model: model.clone(),
                 model,
@@ -323,7 +325,39 @@ impl SpeechCoordinator {
         } else {
             list_shared_voices_in_dir(&shared_voices_dir())
         };
-        let disable_vk_f16 = self.vulkan_disable_f16.load(Ordering::Acquire);
+        let mut disable_vk_f16 = self.vulkan_disable_f16.load(Ordering::Acquire);
+        if !disable_vk_f16 {
+            if let Some(dev) = device.as_deref().filter(|d| crate::speech_core::is_vulkan_device_name(d)) {
+                let ver_hint = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.speech_version.clone())
+                    .or_else(|| crate::speech_core::query_speech_binary_version(&exe))
+                    .unwrap_or_default();
+                if !ver_hint.is_empty() {
+                    let store = crate::speech_core::load_vulkan_fp32_overrides_from(
+                        &crate::speech_core::vulkan_fp32_overrides_path(),
+                    );
+                    if crate::speech_core::has_vulkan_fp32_override(
+                        &store,
+                        dev,
+                        target_model,
+                        &ver_hint,
+                    ) {
+                        disable_vk_f16 = true;
+                        self.vulkan_disable_f16.store(true, Ordering::Release);
+                        self.vulkan_fp32_persisted.store(true, Ordering::Release);
+                        eprintln!(
+                            "[speech_host] [vulkan_fp32_override_applied] device={}, model={}, speech_version={}",
+                            dev,
+                            target_model,
+                            crate::speech_core::normalize_speech_version_token(&ver_hint)
+                        );
+                    }
+                }
+            }
+        }
         match SpeechWorkerProcess::spawn_with_options(
             &exe,
             target_model,
@@ -406,6 +440,48 @@ impl SpeechCoordinator {
             device_label, model_label
         );
         true
+    }
+
+    /// Issue #155: FP32 自動切替後の合成が成功したら `(device, model, speech_version)` を永続記憶する（1プロセス1回）。
+    fn persist_vulkan_fp32_override_if_needed(&self, active_model: Option<&str>) {
+        if !self.vulkan_disable_f16.load(Ordering::Acquire) {
+            return;
+        }
+        if self.vulkan_fp32_persisted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (dev_opt, model_str, ver_opt) = if let Ok(st) = self.state.lock() {
+            (
+                st.selected_device.clone(),
+                active_model
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| st.model.clone()),
+                st.speech_version.clone(),
+            )
+        } else {
+            return;
+        };
+        let (Some(dev), Some(ver)) = (dev_opt, ver_opt) else {
+            self.vulkan_fp32_persisted.store(false, Ordering::Release);
+            return;
+        };
+        let path = crate::speech_core::vulkan_fp32_overrides_path();
+        let mut store = crate::speech_core::load_vulkan_fp32_overrides_from(&path);
+        if crate::speech_core::record_vulkan_fp32_override(&mut store, &dev, &model_str, &ver) {
+            match crate::speech_core::save_vulkan_fp32_overrides_to(&path, &store) {
+                Ok(()) => {
+                    eprintln!(
+                        "[speech_host] [vulkan_fp32_override_persisted] device={}, model={}, speech_version={}",
+                        dev,
+                        model_str,
+                        crate::speech_core::normalize_speech_version_token(&ver)
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[speech_host] [vulkan_fp32_override_persist_error] {}", err);
+                }
+            }
+        }
     }
 
     fn ensure_primary_worker_ready(
@@ -560,7 +636,10 @@ impl SpeechCoordinator {
                 &cancel_flag,
                 Some(&self.host_shutdown_flag),
             ) {
-                Ok(Some(wav)) => return SynthesizeOutcome::AudioWav(wav),
+                Ok(Some(wav)) => {
+                    self.persist_vulkan_fp32_override_if_needed(None);
+                    return SynthesizeOutcome::AudioWav(wav);
+                }
                 Ok(None) => {
                     // キャンセル猶予超過等でワーカーが強制終了されていた場合は次回クリーン再起動できるよう片付ける
                     if !w.is_alive() {
@@ -801,6 +880,7 @@ impl SpeechCoordinator {
 
             match stream_res {
                 Ok(Some(total_pcm_bytes)) => {
+                    self.persist_vulkan_fp32_override_if_needed(None);
                     if !sink_failed {
                         if let Some((seq, rem)) = coalescer.flush() {
                             let _ = on_event(SpeechStreamEvent::Chunk {
@@ -1036,6 +1116,7 @@ impl SpeechCoordinator {
                 Some(&self.host_shutdown_flag),
             ) {
                 Ok(Some(wav)) => {
+                    self.persist_vulkan_fp32_override_if_needed(Some(VOICE_DESIGN_SPEECH_MODEL));
                     let dur = wav_duration_sec(&wav).unwrap_or(0.0);
                     let f0 = estimate_wav_median_f0_hz(&wav);
                     append_voice_design_trace(

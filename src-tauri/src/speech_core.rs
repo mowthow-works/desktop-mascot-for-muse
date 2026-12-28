@@ -1894,6 +1894,135 @@ pub fn is_vulkan_device_name(device: &str) -> bool {
     device.trim().to_ascii_lowercase().starts_with("vulkan")
 }
 
+/// Issue #155: `speech.exe --version` 出力（例: `"speech.cpp 0.16.0, C API 4.6"`）または
+/// worker の `ready` JSON（例: `"0.16.0"`）から一貫したバージョン文字列（`"0.16.0"`）を抽出する。
+pub fn normalize_speech_version_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    for token in trimmed.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let cand = token.trim_start_matches('v');
+        let parts: Vec<&str> = cand.split('.').collect();
+        if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|ch| ch.is_ascii_digit())) {
+            return cand.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Issue #155: `(device, model, speech_version)` 単位の Vulkan FP32 永続記憶エントリ。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VulkanFp32OverrideEntry {
+    pub device: String,
+    pub model: String,
+    pub speech_version: String,
+}
+
+/// Issue #155: 共有音声ホストの Vulkan FP32 永続記憶ファイル構造。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VulkanFp32OverrideStore {
+    #[serde(default = "default_vulkan_fp32_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub entries: Vec<VulkanFp32OverrideEntry>,
+}
+
+fn default_vulkan_fp32_schema_version() -> u32 {
+    1
+}
+
+/// Issue #155: Vulkan FP32 永続記憶ファイルのパス（`speech_host.json` と同じ共有ディレクトリ）。
+pub fn vulkan_fp32_overrides_path() -> PathBuf {
+    shared_speech_data_root().join("vulkan_fp32_overrides.json")
+}
+
+pub fn load_vulkan_fp32_overrides_from(path: &Path) -> VulkanFp32OverrideStore {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return VulkanFp32OverrideStore {
+            schema_version: 1,
+            entries: Vec::new(),
+        };
+    };
+    serde_json::from_str::<VulkanFp32OverrideStore>(&raw).unwrap_or(VulkanFp32OverrideStore {
+        schema_version: 1,
+        entries: Vec::new(),
+    })
+}
+
+pub fn save_vulkan_fp32_overrides_to(
+    path: &Path,
+    store: &VulkanFp32OverrideStore,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("vulkan_fp32_overrides ディレクトリ作成失敗: {}", e))?;
+    }
+    let json = serde_json::to_string_pretty(store)
+        .map_err(|e| format!("vulkan_fp32_overrides シリアライズ失敗: {}", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes())
+        .map_err(|e| format!("vulkan_fp32_overrides 一時ファイル書き込み失敗: {}", e))?;
+    std::fs::rename(&tmp, path)
+        .or_else(|_| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        })
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("vulkan_fp32_overrides 配置失敗: {}", e)
+        })
+}
+
+/// Issue #155: 指定の `(device, model, speech_version)` が FP32 起動対象として記憶されているか判定する。
+/// `speech_version` が異なる場合は古い記録とみなし false（再評価）を返す。
+pub fn has_vulkan_fp32_override(
+    store: &VulkanFp32OverrideStore,
+    device: &str,
+    model: &str,
+    speech_version: &str,
+) -> bool {
+    let dev = device.trim();
+    let mdl = model.trim();
+    let ver = normalize_speech_version_token(speech_version);
+    if !is_vulkan_device_name(dev) || mdl.is_empty() || ver.is_empty() {
+        return false;
+    }
+    store.entries.iter().any(|e| {
+        e.device.eq_ignore_ascii_case(dev)
+            && e.model.eq_ignore_ascii_case(mdl)
+            && normalize_speech_version_token(&e.speech_version) == ver
+    })
+}
+
+/// Issue #155: `(device, model, speech_version)` を記憶へ追加し、同一 `(device, model)` の旧バージョン記録を掃除する。
+pub fn record_vulkan_fp32_override(
+    store: &mut VulkanFp32OverrideStore,
+    device: &str,
+    model: &str,
+    speech_version: &str,
+) -> bool {
+    let dev = device.trim();
+    let mdl = model.trim();
+    let ver = normalize_speech_version_token(speech_version);
+    if !is_vulkan_device_name(dev) || mdl.is_empty() || ver.is_empty() {
+        return false;
+    }
+    if has_vulkan_fp32_override(store, dev, mdl, &ver) {
+        return false;
+    }
+    store.schema_version = 1;
+    store.entries.retain(|e| {
+        !(e.device.eq_ignore_ascii_case(dev) && e.model.eq_ignore_ascii_case(mdl))
+    });
+    store.entries.push(VulkanFp32OverrideEntry {
+        device: dev.to_string(),
+        model: mdl.to_string(),
+        speech_version: ver,
+    });
+    true
+}
+
 /// Issue #154: `out_of_range` 発生・再試行ログ用のメタ情報（発話本文は絶対に含めない）。
 pub fn format_out_of_range_meta_log(
     path_kind: &str,
@@ -3855,5 +3984,90 @@ irodori-tts-v5-mf:f16     f16   2.73 GB no       synthesis  ja
         assert!(is_vulkan_device_name("vulkan0"));
         assert!(!is_vulkan_device_name("CPU"));
         assert!(!is_vulkan_device_name("unknown"));
+    }
+
+    #[test]
+    fn test_issue155_vulkan_fp32_override_store_roundtrip_and_version_invalidation() {
+        assert_eq!(
+            normalize_speech_version_token("speech.cpp 0.16.0, C API 4.6"),
+            "0.16.0"
+        );
+        assert_eq!(normalize_speech_version_token("0.16.0"), "0.16.0");
+        assert_eq!(normalize_speech_version_token("v0.18.0"), "0.18.0");
+
+        let mut store = VulkanFp32OverrideStore::default();
+        assert!(!has_vulkan_fp32_override(
+            &store,
+            "Vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "0.16.0"
+        ));
+
+        // 登録後は大文字小文字を問わずヒットする
+        assert!(record_vulkan_fp32_override(
+            &mut store,
+            "Vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "speech.cpp 0.16.0, C API 4.6"
+        ));
+        assert!(has_vulkan_fp32_override(
+            &store,
+            "vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "0.16.0"
+        ));
+        // 重複登録は変更なし (false)
+        assert!(!record_vulkan_fp32_override(
+            &mut store,
+            "Vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "0.16.0"
+        ));
+        // 別モデルや speech.cpp バージョン更新後はヒットしない（自動再評価）
+        assert!(!has_vulkan_fp32_override(
+            &store,
+            "Vulkan1",
+            "irodori-tts-v5:q8_0",
+            "0.16.0"
+        ));
+        assert!(!has_vulkan_fp32_override(
+            &store,
+            "Vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "0.18.0"
+        ));
+        // 非 Vulkan デバイスは記録しない
+        assert!(!record_vulkan_fp32_override(
+            &mut store,
+            "CPU",
+            "irodori-tts-v5-mf:q8_0",
+            "0.16.0"
+        ));
+
+        // 新バージョンで再記録すると旧バージョン記録が置換される
+        assert!(record_vulkan_fp32_override(
+            &mut store,
+            "Vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "0.18.0"
+        ));
+        assert_eq!(store.entries.len(), 1);
+        assert!(has_vulkan_fp32_override(
+            &store,
+            "Vulkan1",
+            "irodori-tts-v5-mf:q8_0",
+            "0.18.0"
+        ));
+
+        // ファイル保存・再読込のラウンドトリップ
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "muse_issue155_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = tmp_dir.join("vulkan_fp32_overrides.json");
+        save_vulkan_fp32_overrides_to(&path, &store).expect("save");
+        let loaded = load_vulkan_fp32_overrides_from(&path);
+        assert_eq!(loaded, store);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
