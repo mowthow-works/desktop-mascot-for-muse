@@ -858,6 +858,14 @@
               <p class="form-hint">表示名・ローカル MCP URL・対応機能のみを書き出します（認証トークンと参照音声は含まれません）。AI on Stage 側の「stage_manifest.json 読込」で取り込めます。</p>
             </div>
 
+            <div class="form-group full-width" style="margin-top: 8px;">
+              <div class="mcp-snippet-header">
+                <label>🎭 ドラッグ＆ドロップ参加の承認済み AI on Stage</label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-revoke-stage-drop-approvals">🗑️ 承認をすべて取り消す</button>
+              </div>
+              <p class="form-hint">マスコットを AI on Stage 上へドラッグ＆ドロップして初回承認した実行ファイルの記録（<code>stage_approved_hosts.json</code>）と、発行済みの短命トークンをすべて破棄します。次回ドロップ時は再度承認ダイアログが表示されます。</p>
+            </div>
+
             <div class="form-group full-width" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.12);">
               <div class="mcp-snippet-header">
                 <label>🛡️ 確認画面検知（ChallengeGate）緊急復帰</label>
