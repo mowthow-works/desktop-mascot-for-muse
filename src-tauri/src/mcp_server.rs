@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -27,9 +27,9 @@ const JOB_MAX_AGE_SECS: u64 = 300;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
 const MAX_WAIT_SECONDS: u64 = 60;
 pub(crate) const DELIVERY_EARLY_WARN_SECS: u64 = 18;
-pub(crate) const SEND_STALLED_IDLE_FAIL_SECS: u64 = 60;
+pub(crate) const SEND_STALLED_IDLE_FAIL_SECS: u64 = 90;
 pub(crate) const SENDING_IDLE_STALL_FAIL_SECS: u64 = 90;
-pub(crate) const IDLE_GEN_SUSPECT_LOG_SECS: u64 = 30;
+pub(crate) const IDLE_GEN_SUSPECT_LOG_SECS: u64 = 35;
 pub(crate) const DELIVERY_UNCONFIRMED_ERROR_PREFIX: &str = "[DELIVERY_UNCONFIRMED]";
 pub(crate) const SEND_STALLED_IDLE_ERROR_PREFIX: &str = "[SEND_STALLED_IDLE]";
 pub(crate) const STAGE_WAKE_INTERNAL_PATH: &str = "/internal/stage/wake_session";
@@ -67,6 +67,9 @@ pub struct McpJob {
     pub baseline_assistant_text: Option<String>,
     pub sent_text_chars: usize,
     pub early_stall_warned: bool,
+    stage_lease_id: Option<String>,
+    stalled_now: bool,
+    unknown_since: Option<Instant>,
     pub observed_generating: bool,
     /// 送信登録から最初に生成中（working / stopボタン等）を検知した経過秒（Issue #146）
     pub first_working_elapsed_secs: Option<u64>,
@@ -177,6 +180,16 @@ impl JobStore {
 
     fn latest_job_id(&self) -> Option<String> {
         self.order.back().cloned()
+    }
+
+    fn can_wake_stage_job(&self, job_id: &str, lease_id: &str) -> bool {
+        self.order.back().is_some_and(|id| id == job_id)
+            && self.jobs.get(job_id).is_some_and(|job| {
+                job.stage_lease_id.as_deref() == Some(lease_id)
+                    && job.sent_at.elapsed().as_secs() < JOB_MAX_AGE_SECS
+                    && ((job.status == JobStatus::Pending && job.stalled_now)
+                        || job.unknown_since.is_some())
+            })
     }
 
     fn active_pending_job_id_with_expired(&mut self) -> (Option<String>, Vec<ExpiredPendingJobLog>) {
@@ -898,6 +911,14 @@ pub fn resolve_session_acceptance(
     Some(sid)
 }
 
+#[derive(Deserialize)]
+struct StageWakeRequest {
+    job_id: String,
+    provider: String,
+    participant_id: String,
+    lease_id: String,
+}
+
 async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
     let (method, target, headers, body) = match read_http_request(&mut stream).await {
         Ok(req) => req,
@@ -968,18 +989,18 @@ async fn handle_tcp_connection(mut stream: TcpStream, app: AppHandle) {
             .await;
             return;
         }
-        let body_val: Value = if body.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+        let request = serde_json::from_slice::<StageWakeRequest>(&body).ok();
+        let lease = crate::stage_bridge::active_stage_lease_id();
+        let resp = match request {
+            Some(request) if request.provider == spec.key
+                && request.participant_id == crate::stage_bridge::stage_participant_id(spec.key)
+                && lease.as_deref() == Some(request.lease_id.as_str()) => {
+                crate::stage_bridge::wake_session_window_for_stage(&app, "stage_button", Some(&request.job_id))
+            }
+            _ => crate::stage_bridge::build_wake_session_response(
+                spec.key, spec.display_name, false, false, false, false, 0, "target_unavailable",
+            ),
         };
-        let job_id = body_val.get("job_id").and_then(|v| v.as_str());
-        let trigger = body_val
-            .get("trigger")
-            .and_then(|v| v.as_str())
-            .filter(|s| matches!(*s, "stage_button" | "tray_notice" | "tray_menu"))
-            .unwrap_or("stage_button");
-        let resp = crate::stage_bridge::wake_session_window_for_stage(&app, trigger, job_id);
         let resp_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
         write_http_response(
             &mut stream,
@@ -1342,15 +1363,25 @@ pub fn format_delivery_unconfirmed_error(
 }
 
 /// 舞台 UI 側へ返す明示的な応答待ち状態 enum を分類する（経過秒単独で停滞扱いしない・Issue #149）。
-pub fn classify_reply_wait_state(
-    early_stall_warned: bool,
-    idle_gen_suspect_logged: bool,
-) -> &'static str {
-    if early_stall_warned || idle_gen_suspect_logged {
+fn classify_reply_wait_state(stalled: bool) -> &'static str {
+    if stalled {
         "stalled_suspect"
     } else {
         "pending"
     }
+}
+
+fn stage_stall_is_current(job: &McpJob, meta: &BridgeMessagesMeta, elapsed: u64) -> bool {
+    if !job.seen_user_at_tail || meta.last_user_index <= meta.last_assistant_index {
+        return false;
+    }
+    let streak_reached = |since: Option<u64>, threshold| {
+        since.is_some_and(|since| elapsed.saturating_sub(since) >= threshold)
+    };
+    (job.early_stall_warned && !job.observed_generating)
+        || streak_reached(job.sending_idle_since_secs, DELIVERY_EARLY_WARN_SECS)
+        || (job.last_observed_delivery == "sending"
+            && streak_reached(job.idle_gen_since_secs, IDLE_GEN_SUSPECT_LOG_SECS))
 }
 
 pub fn format_send_stalled_idle_error(
@@ -1879,6 +1910,9 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         baseline_assistant_text: pre_meta.latest_assistant.map(|m| m.text),
         sent_text_chars,
         early_stall_warned: false,
+        stage_lease_id: crate::stage_bridge::active_stage_lease_id(),
+        stalled_now: false,
+        unknown_since: None,
         observed_generating: false,
         first_working_elapsed_secs: None,
         idle_gen_suspect_logged: false,
@@ -1910,6 +1944,19 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
     if let Ok(mut store) = job_store_mutex().lock() {
         store.insert(job);
     }
+    let observer_app = app.clone();
+    let observer_job_id = job_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = observe_reply(&observer_app, observer_job_id.clone()).await;
+        if let Ok(mut store) = job_store_mutex().lock() {
+            if let Some(job) = store.jobs.get_mut(&observer_job_id) {
+                if job.status == JobStatus::Pending {
+                    job.status = JobStatus::Failed;
+                    job.error_message = result["result"]["content"][0]["text"].as_str().map(str::to_owned);
+                }
+            }
+        }
+    });
 
     jsonrpc_tool_text(
         id,
@@ -1979,43 +2026,116 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         }
     };
 
-    // 既に完了 / 失敗済みなら即返却
-    if let Ok(store) = job_store_mutex().lock() {
-        if let Some(job) = store.jobs.get(&target_job_id) {
-            match job.status {
-                JobStatus::Completed => {
-                    return jsonrpc_tool_text(
-                        id,
-                        job.reply_text.clone().unwrap_or_default(),
-                        false,
-                    );
+    let deadline = Instant::now() + Duration::from_secs(wait_seconds);
+    loop {
+        let job = job_store_mutex().lock().ok().and_then(|store| store.jobs.get(&target_job_id).cloned());
+        let Some(job) = job else {
+            return jsonrpc_tool_text(id, "Job not found.".to_string(), true);
+        };
+        match job.status {
+            JobStatus::Completed => return jsonrpc_tool_text(id, job.reply_text.unwrap_or_default(), false),
+            JobStatus::Failed => {
+                let mut response = jsonrpc_tool_text(id, job.error_message.unwrap_or_default(), true);
+                if job.unknown_since.is_some() {
+                    response["result"]["structuredContent"] = json!({
+                        "wait_state": "unknown", "job_id": target_job_id,
+                        "wake_available": stage_wake_target_is_current(&target_job_id)
+                    });
                 }
-                JobStatus::Failed => {
-                    return jsonrpc_tool_text(
-                        id,
-                        job.error_message
-                            .clone()
-                            .unwrap_or_else(|| format!("{} の返信取得に失敗しました。", provider_name)),
-                        true,
-                    );
-                }
-                JobStatus::Pending => {}
+                return response;
             }
+            JobStatus::Pending => {}
         }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now()))).await;
     }
 
-    let session = match ensure_session_window(app) {
-        Ok(w) => w,
-        Err(e) => {
+    let (stalled, wait_elapsed_secs, last_state, wait_last_delivery, wait_observed_gen) = job_store_mutex()
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.jobs.get(&target_job_id).map(|j| {
+                (
+                    j.stalled_now,
+                    j.sent_at.elapsed().as_secs(),
+                    j.last_observed_state.clone(),
+                    j.last_observed_delivery.clone(),
+                    j.observed_generating,
+                )
+            })
+        })
+        .unwrap_or((false, 0, "unknown".to_string(), "unknown".to_string(), false));
+    let wait_state = classify_reply_wait_state(stalled);
+    let provider_key = provider::current_provider().key;
+    crate::append_recovery_log(
+        app,
+        "mcp_get_reply_wait_ended",
+        &format!(
+            "provider={}, job_id={}, wait_secs={}, elapsed_secs={}, wait_state={}, last_state={}, last_delivery={}, observed_gen={}, warned={}",
+            provider_key,
+            target_job_id,
+            wait_seconds,
+            wait_elapsed_secs,
+            wait_state,
+            last_state,
+            wait_last_delivery,
+            wait_observed_gen,
+            stalled
+        ),
+    );
+    let stall_hint = if wait_state == "stalled_suspect" {
+        "\n※送信中のまま滞留している可能性があります。セッション画面をクリックすると送信が進む場合があります（再送はしません）。"
+    } else {
+        ""
+    };
+
+    let mut response = jsonrpc_tool_text(
+        id,
+        format!(
+            "status: pending\nwait_state: {}\nelapsed_secs: {}\n{} はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 {} を呼び出してください。{}",
+            wait_state, wait_elapsed_secs, provider_name, target_job_id, last_state, get_reply_tool, stall_hint
+        ),
+        false,
+    );
+    response["result"]["structuredContent"] = json!({
+        "wait_state": wait_state, "job_id": target_job_id, "elapsed_secs": wait_elapsed_secs,
+        "wake_available": stage_wake_target_is_current(&target_job_id)
+    });
+    response
+}
+
+pub(crate) fn stage_wake_target_is_current(job_id: &str) -> bool {
+    let Some(lease_id) = crate::stage_bridge::active_stage_lease_id() else {
+        return false;
+    };
+    job_store_mutex()
+        .lock()
+        .is_ok_and(|store| store.can_wake_stage_job(job_id, &lease_id))
+}
+
+pub(crate) fn current_stage_wake_job() -> Option<String> {
+    let lease_id = crate::stage_bridge::active_stage_lease_id()?;
+    let store = job_store_mutex().lock().ok()?;
+    let job_id = store.order.back()?;
+    store.can_wake_stage_job(job_id, &lease_id).then(|| job_id.clone())
+}
+
+async fn observe_reply(app: &AppHandle, target_job_id: String) -> Value {
+    let provider_name = provider::current_provider().display_name;
+    let id = Value::Null;
+    let session = match app.get_webview_window("session") {
+        Some(w) => w,
+        None => {
             return jsonrpc_tool_text(
                 id,
-                format!("{} セッション画面を取得できませんでした: {}", provider_name, e),
+                format!("{} セッション画面を取得できませんでした。", provider_name),
                 true,
             );
         }
     };
 
-    let deadline = Instant::now() + Duration::from_secs(wait_seconds);
     let mut last_state = "unknown".to_string();
 
     loop {
@@ -2028,6 +2148,9 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
         // 5分超過チェック
         if let Ok(mut store) = job_store_mutex().lock() {
             if let Some(job) = store.jobs.get_mut(&target_job_id) {
+                if job.status != JobStatus::Pending {
+                    return Value::Null;
+                }
                 if job.sent_at.elapsed() >= Duration::from_secs(JOB_MAX_AGE_SECS) {
                     let elapsed_secs = job.sent_at.elapsed().as_secs();
                     let msg = format!(
@@ -2095,6 +2218,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                             let gap_secs = job.pre_send_gap_secs;
                             let prev_first_working = job.first_working_elapsed_secs;
                             let ev = evaluate_reply_completion_at(job, &meta, &last_state, elapsed);
+                            job.stalled_now = stage_stall_is_current(job, &meta, elapsed);
                             let new_first_working = job.first_working_elapsed_secs;
                             let working_just_detected =
                                 prev_first_working.is_none() && new_first_working.is_some();
@@ -2148,6 +2272,7 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                                         delivery_status,
                                         detail.as_deref(),
                                     );
+                                    job.unknown_since = Some(Instant::now());
                                     job.status = JobStatus::Failed;
                                     job.error_message = Some(err_msg);
                                     job.terminal_logged = true;
@@ -2438,61 +2563,8 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
             }
         }
 
-        if Instant::now() >= deadline {
-            break;
-        }
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
-
-    let (warned_note, suspect_logged, wait_elapsed_secs, wait_last_delivery, wait_observed_gen) = job_store_mutex()
-        .lock()
-        .ok()
-        .and_then(|s| {
-            s.jobs.get(&target_job_id).map(|j| {
-                (
-                    j.early_stall_warned,
-                    j.idle_gen_suspect_logged,
-                    j.sent_at.elapsed().as_secs(),
-                    j.last_observed_delivery.clone(),
-                    j.observed_generating,
-                )
-            })
-        })
-        .unwrap_or((false, false, 0, "unknown".to_string(), false));
-    let wait_state = classify_reply_wait_state(warned_note, suspect_logged);
-    let is_focused = session.is_focused().unwrap_or(false);
-    let provider_key = provider::current_provider().key;
-    crate::append_recovery_log(
-        app,
-        "mcp_get_reply_wait_ended",
-        &format!(
-            "provider={}, job_id={}, wait_secs={}, elapsed_secs={}, wait_state={}, last_state={}, last_delivery={}, observed_gen={}, warned={}, focused={}",
-            provider_key,
-            target_job_id,
-            wait_seconds,
-            wait_elapsed_secs,
-            wait_state,
-            last_state,
-            wait_last_delivery,
-            wait_observed_gen,
-            warned_note,
-            is_focused
-        ),
-    );
-    let stall_hint = if wait_state == "stalled_suspect" {
-        "\n※送信中のまま滞留している可能性があります。セッション画面をクリックすると送信が進む場合があります（再送はしません）。"
-    } else {
-        ""
-    };
-
-    jsonrpc_tool_text(
-        id,
-        format!(
-            "status: pending\nwait_state: {}\nelapsed_secs: {}\n{} はまだ応答を生成中です（job_id: {}, 状態: {}）。少し待ってから同じ job_id で再度 {} を呼び出してください。{}",
-            wait_state, wait_elapsed_secs, provider_name, target_job_id, last_state, get_reply_tool, stall_hint
-        ),
-        false,
-    )
 }
 
 #[cfg(test)]
@@ -2529,6 +2601,9 @@ mod tests {
             baseline_assistant_text: Some("うん".to_string()),
             sent_text_chars: 120,
             early_stall_warned: false,
+            stage_lease_id: None,
+            stalled_now: false,
+            unknown_since: None,
             observed_generating: false,
             first_working_elapsed_secs: None,
             idle_gen_suspect_logged: false,
@@ -3190,10 +3265,15 @@ mod tests {
             evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 25),
             CompletionEval::Waiting
         );
+        assert!(stage_stall_is_current(&job_stalled, &meta_sending, 25));
+        let mut recovered_job = job_stalled.clone();
+        evaluate_reply_completion_at(&mut recovered_job, &meta_sending, "working", 26);
+        assert!(recovered_job.early_stall_warned);
+        assert!(!stage_stall_is_current(&recovered_job, &meta_sending, 26));
         assert_eq!(
-            evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 60),
+            evaluate_reply_completion_at(&mut job_stalled, &meta_sending, "idle", 90),
             CompletionEval::SendStalledIdle {
-                elapsed_secs: 60,
+                elapsed_secs: 90,
                 delivery_status: "sending".to_string(),
                 detail: Some("送信中".to_string()),
             }
@@ -3259,8 +3339,8 @@ mod tests {
     fn test_issue147_should_log_idle_gen_suspect() {
         assert!(!should_log_idle_gen_suspect(false, "idle", false, 45));
         assert!(!should_log_idle_gen_suspect(false, "working", true, 45));
-        assert!(!should_log_idle_gen_suspect(false, "idle", true, 29));
-        assert!(should_log_idle_gen_suspect(false, "idle", true, 30));
+        assert!(!should_log_idle_gen_suspect(false, "idle", true, 34));
+        assert!(should_log_idle_gen_suspect(false, "idle", true, 35));
         assert!(!should_log_idle_gen_suspect(true, "idle", true, 60));
     }
 
@@ -3415,11 +3495,47 @@ mod tests {
 
     #[test]
     fn test_issue149_classify_reply_wait_state() {
-        assert_eq!(classify_reply_wait_state(false, false), "pending");
-        assert_eq!(classify_reply_wait_state(true, false), "stalled_suspect");
-        assert_eq!(classify_reply_wait_state(false, true), "stalled_suspect");
-        assert_eq!(classify_reply_wait_state(true, true), "stalled_suspect");
+        assert_eq!(classify_reply_wait_state(false), "pending");
+        assert_eq!(classify_reply_wait_state(true), "stalled_suspect");
         let err = format_send_stalled_idle_error("Muse", 90, "sending", Some("送信中"));
         assert!(err.contains("wait_state=unknown"));
+    }
+
+    #[test]
+    fn stage_wake_requires_current_job_and_lease() {
+        let mut store = JobStore::default();
+        let mut job = make_job(10, 10, 5);
+        job.stage_lease_id = Some("current-lease".to_string());
+        let job_id = job.job_id.clone();
+        store.insert(job);
+        assert!(!store.can_wake_stage_job(&job_id, "current-lease"));
+
+        store.jobs.get_mut(&job_id).unwrap().stalled_now = true;
+        assert!(store.can_wake_stage_job(&job_id, "current-lease"));
+        assert!(!store.can_wake_stage_job(&job_id, "old-lease"));
+
+        let job = store.jobs.get_mut(&job_id).unwrap();
+        job.status = JobStatus::Failed;
+        job.unknown_since = Some(Instant::now());
+        assert!(store.can_wake_stage_job(&job_id, "current-lease"));
+        let sent_at = store.jobs[&job_id].sent_at;
+        store.jobs.get_mut(&job_id).unwrap().sent_at -= Duration::from_secs(JOB_MAX_AGE_SECS);
+        assert!(!store.can_wake_stage_job(&job_id, "current-lease"));
+        store.jobs.get_mut(&job_id).unwrap().sent_at = sent_at;
+        let mut next = make_job(10, 10, 5);
+        next.job_id = "next-job".to_string();
+        store.insert(next);
+        assert!(!store.can_wake_stage_job(&job_id, "current-lease"));
+    }
+
+    #[test]
+    fn stage_wake_request_requires_explicit_target() {
+        assert!(serde_json::from_str::<StageWakeRequest>("{}").is_err());
+        assert!(serde_json::from_str::<StageWakeRequest>("{").is_err());
+        let request = serde_json::from_value::<StageWakeRequest>(json!({
+            "job_id": "job", "provider": "muse", "participant_id": "muse_stage_bridge", "lease_id": "lease"
+        })).unwrap();
+        assert_eq!(request.job_id, "job");
+        assert_eq!(request.participant_id, crate::stage_bridge::stage_participant_id("muse"));
     }
 }

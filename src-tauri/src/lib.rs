@@ -8105,10 +8105,11 @@ pub fn run() {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if stage_bridge::is_stage_participating() {
+                                let job = mcp_server::current_stage_wake_job();
                                 let _ = stage_bridge::wake_session_window_for_stage(
                                     &app_clone,
                                     "tray_menu",
-                                    None,
+                                    job.as_deref(),
                                 );
                             } else {
                                 let _ = open_or_show_session(app_clone).await;
@@ -8412,6 +8413,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            stage_bridge::open_stage_stall_notice,
             get_provider_info,
             get_challenge_status,
             detect_session_challenge,

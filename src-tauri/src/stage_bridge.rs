@@ -237,6 +237,12 @@ pub fn is_stage_participating() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn active_stage_lease_id() -> Option<String> {
+    stage_participation_mutex().lock().ok()?.active.as_ref()
+        .filter(|lease| lease.expires_at > Instant::now())
+        .map(|lease| lease.lease_id.clone())
+}
+
 fn ensure_stage_watchdog_started(app: AppHandle) {
     if STAGE_WATCHDOG_RUNNING
         .compare_exchange(
@@ -768,10 +774,16 @@ pub fn build_stage_manifest_json(app: &AppHandle) -> Value {
         "role_tagline": profile.role_tagline,
         "endpoint_url": status.endpoint_url,
         "tool_prefix": spec.mcp_tool_prefix,
+        "provider": spec.key,
+        "participant_id": stage_participant_id(spec.key),
         "voice_hint": profile.voice_hint,
         "capabilities": profile.capabilities,
         "process_id": std::process::id(),
     })
+}
+
+pub(crate) fn stage_participant_id(provider: &str) -> String {
+    format!("{provider}_stage_bridge")
 }
 
 /// 舞台参加中のワンクリック起こし導線（Issue #149）のクールダウン秒数。
@@ -797,6 +809,10 @@ pub struct StageWakeManager {
 }
 
 impl StageWakeManager {
+    fn already_focused(&self, job_id: &str) -> bool {
+        self.last_succeeded_job_id.as_deref() == Some(job_id)
+    }
+
     pub fn check_cooldown(&self, now: Instant, job_id: Option<&str>) -> Option<u64> {
         let last = self.last_wake_at?;
         let elapsed = now.saturating_duration_since(last).as_secs();
@@ -846,6 +862,9 @@ pub fn build_wake_session_response(
             "直前に {} 画面の前面化を実行済みです。あと {} 秒ほど待ってから再試行してください。",
             provider_display_name, cooldown_remaining_secs
         ),
+        "already_focused" => format!("{} セッション画面はこの送信ですでに開きました。", provider_display_name),
+        "target_unavailable" => "この送信の画面確認は終了しました。".to_string(),
+        "wake_in_progress" => "セッション画面を開いています。".to_string(),
         "window_not_found" => format!(
             "{} のセッション画面が見つかりませんでした。トレイメニューの「セッション画面を開く」から確認してください。",
             provider_display_name
@@ -875,7 +894,7 @@ pub fn build_wake_session_response(
 fn foreground_or_flash_session_window(session: &tauri::WebviewWindow) -> (bool, bool, bool) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FlashWindowEx, GetForegroundWindow, SetForegroundWindow, ShowWindow, FLASHWINFO,
+        FlashWindowEx, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, FLASHWINFO,
         FLASHW_TIMERNOFG, FLASHW_TRAY, SW_RESTORE, SW_SHOW,
     };
 
@@ -884,6 +903,10 @@ fn foreground_or_flash_session_window(session: &tauri::WebviewWindow) -> (bool, 
     };
     let hwnd = raw_hwnd.0 as HWND;
     if hwnd.is_null() {
+        return (false, false, false);
+    }
+    let mut owner_pid = 0;
+    if unsafe { GetWindowThreadProcessId(hwnd, &mut owner_pid) } == 0 || owner_pid != std::process::id() {
         return (false, false, false);
     }
 
@@ -937,39 +960,33 @@ pub fn wake_session_window_for_stage(
 ) -> StageWakeSessionResponse {
     let spec = provider::current_provider();
     let now = Instant::now();
+    let reject = |code, remaining| {
+        build_wake_session_response(spec.key, spec.display_name, false, false, false, false, remaining, code)
+    };
+    let mut manager = if let Some(job_id) = job_id {
+        let Ok(mut manager) = stage_wake_mutex().try_lock() else {
+            return reject("wake_in_progress", 0);
+        };
+        if !load_config_internal(app).stage_bridge_enabled || !mcp_server::stage_wake_target_is_current(job_id) {
+            return reject("target_unavailable", 0);
+        }
+        if manager.already_focused(job_id) {
+            return reject("already_focused", 0);
+        }
+        if let Some(remaining) = manager.check_cooldown(now, Some(job_id)) {
+            return reject("cooldown_active", remaining);
+        }
+        manager.record_attempt(now, false, Some(job_id));
+        Some(manager)
+    } else if trigger == "tray_menu" {
+        None
+    } else {
+        return reject("target_unavailable", 0);
+    };
     let safe_job_id = job_id
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("none");
-
-    // 30 秒クールダウン確認（トレイメニュー手動操作は即時許可）
-    if trigger != "tray_menu" {
-        if let Ok(mgr) = stage_wake_mutex().lock() {
-            if let Some(rem) = mgr.check_cooldown(now, job_id) {
-                let resp = build_wake_session_response(
-                    spec.key,
-                    spec.display_name,
-                    false,
-                    false,
-                    false,
-                    app.get_webview_window("session")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false),
-                    rem,
-                    "cooldown_active",
-                );
-                crate::append_recovery_log(
-                    app,
-                    "stage_wake_session",
-                    &format!(
-                        "provider={}, trigger={}, job_id={}, focused_after=false, flashed_taskbar=false, next_action_code=cooldown_active, cooldown_rem={}",
-                        spec.key, trigger, safe_job_id, rem
-                    ),
-                );
-                return resp;
-            }
-        }
-    }
 
     // 実行時にライブのセッションウィンドウを再解決（古い HWND を使わない）
     let Some(session) = app.get_webview_window("session") else {
@@ -995,7 +1012,7 @@ pub fn wake_session_window_for_stage(
     };
 
     let (focused, flashed_taskbar, window_visible) = foreground_or_flash_session_window(&session);
-    if let Ok(mut mgr) = stage_wake_mutex().lock() {
+    if let Some(mgr) = manager.as_mut() {
         mgr.record_attempt(now, focused, job_id);
     }
 
@@ -1027,8 +1044,11 @@ pub fn wake_session_window_for_stage(
     resp
 }
 
-/// 舞台参加中に 18 秒停滞警告が出た際の予備フォールバック（タスクバー点滅＋ログ、1 job につき最大 1 回・Issue #149）。
+/// 舞台参加中の停滞をタスクバー点滅とクリック可能な案内で通知する。
 pub fn notify_stage_stall_fallback(app: &AppHandle, job_id: &str) -> bool {
+    if !mcp_server::stage_wake_target_is_current(job_id) {
+        return false;
+    }
     let Some(session) = app.get_webview_window("session") else {
         return false;
     };
@@ -1065,7 +1085,56 @@ pub fn notify_stage_stall_fallback(app: &AppHandle, job_id: &str) -> bool {
             spec.key, job_id, flashed
         ),
     );
+    let label = format!("stage-stall-{job_id}");
+    let notice_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let notice = tauri::WebviewWindowBuilder::new(
+            &notice_app,
+            label,
+            tauri::WebviewUrl::App("stage-stall.html".into()),
+        )
+        .title("AI on Stage")
+        .inner_size(360.0, 145.0)
+        .resizable(false)
+        .always_on_top(true)
+        .focused(false)
+        .skip_taskbar(true)
+        .visible(false)
+        .build();
+        if let Ok(notice) = notice {
+            if let Ok(Some(monitor)) = notice.primary_monitor() {
+                let area = monitor.work_area();
+                if let Ok(size) = notice.outer_size() {
+                    let _ = notice.set_position(tauri::PhysicalPosition::new(
+                        area.position.x + area.size.width.saturating_sub(size.width + 16) as i32,
+                        area.position.y + area.size.height.saturating_sub(size.height + 16) as i32,
+                    ));
+                }
+            }
+            #[cfg(windows)]
+            if let Ok(hwnd) = notice.hwnd() {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+                unsafe { ShowWindow(hwnd.0 as windows_sys::Win32::Foundation::HWND, SW_SHOWNOACTIVATE) };
+            }
+            #[cfg(not(windows))]
+            let _ = notice.show();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let _ = notice.close();
+            });
+        }
+    });
     flashed
+}
+
+#[tauri::command]
+pub(crate) async fn open_stage_stall_notice(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<StageWakeSessionResponse, String> {
+    let job_id = window.label().strip_prefix("stage-stall-")
+        .ok_or_else(|| "Invalid notification window".to_string())?;
+    Ok(wake_session_window_for_stage(&app, "tray_notice", Some(job_id)))
 }
 
 pub fn export_stage_manifest_to_downloads(app: &AppHandle) -> Result<String, String> {
@@ -1432,6 +1501,8 @@ mod tests {
         let t0 = Instant::now();
         assert!(wm.check_cooldown(t0, Some("job-1")).is_none());
         wm.record_attempt(t0, true, Some("job-1"));
+        assert!(wm.already_focused("job-1"));
+        assert!(!wm.already_focused("job-2"));
         assert!(wm.check_cooldown(t0 + Duration::from_secs(5), Some("job-1")).is_some());
         assert!(wm
             .check_cooldown(t0 + Duration::from_secs(STAGE_WAKE_COOLDOWN_SECS), Some("job-1"))
