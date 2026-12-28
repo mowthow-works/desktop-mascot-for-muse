@@ -139,6 +139,33 @@ function isUnrelatedStopButtonContainer(btn, chatInput) {
 }
 
 /**
+ * 停止ボタンの誤検知・残存切り分け用の安全な診断文字列を生成する（本文は含めない・Issue #147）
+ */
+function describeStopButton(btn, chatInput) {
+  if (!btn) return null;
+  const rawLabel = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+  const label = rawLabel.replace(/[,;]/g, ' ').slice(0, 24);
+  const inMain = typeof btn.closest === 'function' ? !!btn.closest('main') : false;
+  const inForm = typeof btn.closest === 'function' ? !!btn.closest('form') : false;
+  let rectStr = '0x0';
+  try {
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const r = btn.getBoundingClientRect();
+      rectStr = `${Math.round(r.width)}x${Math.round(r.height)}`;
+    }
+  } catch (_) {}
+  let hasEnabledSend = false;
+  try {
+    const { el: sendBtn } = queryFirst(SELECTORS.sendButton);
+    if (sendBtn && !sendBtn.disabled && isElementAncestorVisible(sendBtn)) {
+      hasEnabledSend = true;
+    }
+  } catch (_) {}
+  const sameComposer = !!(chatInput && typeof btn.closest === 'function' && chatInput.closest('form') && btn.closest('form') === chatInput.closest('form'));
+  return `label=${label || 'none'}|in_main=${inMain}|in_form=${inForm}|same_form=${sameComposer}|has_send=${hasEnabledSend}|rect=${rectStr}`;
+}
+
+/**
  * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63, #147)
  * - "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
  * - 不可視の祖先要素や入力欄外のナビ/サイドバー/ヘッダー/ダイアログ内ボタンを除外する。
@@ -1394,7 +1421,10 @@ const museAdapter = {
     }
 
     const delivery = this.detectDeliveryStatus(messageEls, allMessages);
-    const isGenerating = !!findActiveStopButton();
+    const { el: chatInputForDiag } = queryFirst(SELECTORS.chatInput);
+    const stopBtn = findActiveStopButton();
+    const isGenerating = !!stopBtn;
+    const stopButtonDiag = stopBtn ? describeStopButton(stopBtn, chatInputForDiag) : null;
 
     return {
       total_count: allMessages.length,
@@ -1406,7 +1436,8 @@ const museAdapter = {
       messages: includeMessages ? allMessages.slice(-parsedLimit) : [],
       delivery_status: delivery.delivery_status,
       delivery_detail: delivery.delivery_detail,
-      is_generating: isGenerating
+      is_generating: isGenerating,
+      stop_button_diag: stopButtonDiag
     };
   },
 

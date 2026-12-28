@@ -133,6 +133,7 @@ const healthR3 = document.getElementById('health-r3');
 const healthR5 = document.getElementById('health-r5');
 
 let isSessionVisible = false;
+let isStageParticipating = false;
 let isSessionFocused = false;
 const MASCOT_ORIGINATED_REPLY_TTL_MS = 120000;
 let mascotOriginatedReplyPending = null; // { expiresAt: number } | null (Issue #120)
@@ -161,6 +162,7 @@ function clearMascotOriginatedReplyPending() {
 }
 
 function canDisplayAssistantBubbleNow() {
+  if (isStageParticipating) return false;
   if (!document.body.classList.contains('mode-mascot')) return false;
   const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
   if (isInputActive) return false;
@@ -3940,6 +3942,7 @@ function applyMascotBubbleAppearance(kind) {
 }
 
 function playLupinTyping(text, options = [], meta = {}) {
+  if (isStageParticipating) return;
   if (!mascotBubble || !mascotBubbleText) return;
   const rawCleanedText = cleanMascotMessageText(text);
   if (!rawCleanedText) return;
@@ -4976,11 +4979,17 @@ function commitPendingAssistantMessage({ committedByTimer = false } = {}) {
     clearMascotOriginatedReplyPending();
     playLupinTyping(textToPlay, [], { speakOnCommit: true, committedByTimer });
   } else {
-    logReplyDisplaySuppressed(isInputActive ? 'input_active' : 'session_visible');
+    logReplyDisplaySuppressed(
+      isStageParticipating
+        ? 'stage_participating'
+        : isInputActive
+          ? 'input_active'
+          : 'session_visible'
+    );
   }
 
-  // セッション画面が表に出ていない場合は未読バッジをカウントアップ (同一メッセージのストリーミング延長なら二重加算しない)
-  if (!isSessionVisible && !isExtension) {
+  // セッション画面が表に出ていない場合は未読バッジをカウントアップ (同一メッセージのストリーミング延長・舞台参加中は抑止)
+  if (!isSessionVisible && !isExtension && !isStageParticipating) {
     unreadCount++;
     updateUnreadBadge();
     playNotificationSound();
@@ -5346,8 +5355,8 @@ async function maybeTriggerLiveQuotesWake() {
   const thresholdSec = Math.max(1, Number(pluginSettings.idle_threshold_sec) || 180);
   if (idleSec < thresholdSec) return;
 
-  // 4. セッションウィンドウが非表示かつマスコットモード表示中
-  if (isSessionVisible || !document.body.classList.contains('mode-mascot')) {
+  // 4. セッションウィンドウが非表示かつマスコットモード表示中（舞台参加中は抑止）
+  if (isStageParticipating || isSessionVisible || !document.body.classList.contains('mode-mascot')) {
     return;
   }
 
@@ -5937,7 +5946,7 @@ function ensureActiveAvatarSlot() {
 
 // 放置時間・時間帯に応じた「気まぐれアクション（plugin フォルダ内動画の条件付きランダムピックアップ）」
 function checkIdleAction() {
-  if (isSessionVisible || currentAvatarState !== 'idle' || isSpecialActionLocked) {
+  if (isStageParticipating || isSessionVisible || currentAvatarState !== 'idle' || isSpecialActionLocked) {
     return;
   }
 
@@ -7402,6 +7411,29 @@ window.addEventListener('DOMContentLoaded', async () => {
       hideMascotBubble();
       clearUnreadBadge();
     });
+    window.__TAURI__.event.listen('stage-participation-changed', (event) => {
+      const active = !!(event && event.payload && event.payload.active);
+      isStageParticipating = active;
+      if (active) {
+        clearMascotOriginatedReplyPending();
+        clearMascotHoverState();
+        hideMascotBubble();
+        clearUnreadBadge();
+      } else {
+        // 舞台から単体へ復帰した直後に舞台中の古い返答が再再生されないよう最新状態を同期
+        syncAvatarStateWithMuse();
+      }
+    });
+    try {
+      Promise.resolve(invoke('get_stage_participation_status'))
+        .then((active) => {
+          if (active === true) {
+            isStageParticipating = true;
+            hideMascotBubble();
+          }
+        })
+        .catch(() => {});
+    } catch (_) {}
     window.__TAURI__.event.listen('session-visibility-changed', (event) => {
       isSessionVisible = !!event.payload;
       isSessionFocused = isSessionVisible;

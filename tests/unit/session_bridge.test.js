@@ -1217,12 +1217,7 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(res.preStateEnum).toBe('idle');
   });
 
-  it('Issue #147 / #148: findActiveStopButton が不可視祖先・入力欄外ボタンを除外し、detectDeliveryStatus がアイコン付き・親兄弟フッターの配信未確認を検知すること', async () => {
-    const defineInnerText = (el, text) => {
-      Object.defineProperty(el, 'innerText', { value: text, configurable: true });
-    };
-
-    // 1. 不可視祖先・ナビ/サイドバー/ヘッダー内の停止ボタンは誤検知しない
+  it('Issue #147: findActiveStopButton が不可視祖先や入力欄外のナビ/サイドバー内ボタンを除外し、stop_button_diag を返すこと', async () => {
     document.body.innerHTML = `
       <header><button aria-label="同期を停止">停止</button></header>
       <aside><button aria-label="停止">停止</button></aside>
@@ -1236,10 +1231,31 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
         </form>
       </main>
     `;
+
     const metaIgnored = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
     expect(metaIgnored.is_generating).toBe(false);
+    expect(metaIgnored.stop_button_diag).toBeNull();
 
-    // 2. 親要素直後の兄弟フッターの「配信が確認されていません」を検知
+    // 入力フォーム内に可視の停止ボタンが出たときのみ true になり、診断情報に has_send / label が含まれること
+    const form = document.querySelector('form');
+    const stopBtn = document.createElement('button');
+    stopBtn.setAttribute('aria-label', '回答を停止');
+    form.appendChild(stopBtn);
+
+    const metaActive = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
+    expect(metaActive.is_generating).toBe(true);
+    expect(metaActive.stop_button_diag).toContain('label=回答を停止');
+    expect(metaActive.stop_button_diag).toContain('in_main=true');
+    expect(metaActive.stop_button_diag).toContain('same_form=true');
+    expect(metaActive.stop_button_diag).toContain('has_send=true');
+  });
+
+  it('Issue #147 A: 配信が確認されていません がアイコン付き要素や親兄弟フッターにある場合も即 unconfirmed を返すこと（本文内は除外）', async () => {
+    const defineInnerText = (el, text) => {
+      Object.defineProperty(el, 'innerText', { value: text, configurable: true });
+    };
+
+    // 1. 親要素の直後兄弟にフッターがある構造（停止ボタンが同時に残っていても検知）
     document.body.innerHTML = `
       <main>
         <div class="msg-row">
@@ -1249,6 +1265,10 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
           </div>
         </div>
         <div class="delivery-footer">配信が確認されていません</div>
+        <form>
+          <textarea placeholder="メッセージを入力"></textarea>
+          <button aria-label="停止">停止</button>
+        </form>
       </main>
     `;
     defineInnerText(document.querySelector('.prose'), 'テスト送信本文');
@@ -1256,7 +1276,7 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     expect(metaSib.delivery_status).toBe('unconfirmed');
     expect(metaSib.delivery_detail).toContain('配信が確認されていません');
 
-    // 3. アイコン(<svg>)付きのステータス要素でも検知し、.prose 本文内は除外
+    // 2. アイコン(<svg>)付きの要素内にある構造
     document.body.innerHTML = `
       <main>
         <div class="group/msg">
@@ -1270,15 +1290,16 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
     const metaIcon = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
     expect(metaIcon.delivery_status).toBe('unconfirmed');
 
+    // 3. 吹き出し本文（.prose）内に書かれた場合は誤爆しないこと
     document.body.innerHTML = `
       <main>
         <div class="group/msg">
           <span class="sr-only">自分:</span>
-          <div class="prose">配信が確認されていませんという本文テスト</div>
+          <div class="prose">配信が確認されていませんという文字をテスト中</div>
         </div>
       </main>
     `;
-    defineInnerText(document.querySelector('.prose'), '配信が確認されていませんという本文テスト');
+    defineInnerText(document.querySelector('.prose'), '配信が確認されていませんという文字をテスト中');
     const metaBody = await window.__MASCOT_BRIDGE__.getMessagesMeta(5, false);
     expect(metaBody.delivery_status).toBe('ok');
   });

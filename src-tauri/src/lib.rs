@@ -19,6 +19,7 @@ mod provider;
 mod safety;
 pub mod speech_core;
 pub mod speech_host;
+mod stage_bridge;
 mod tray_icon;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
@@ -562,6 +563,9 @@ pub struct GadgetConfig {
     pub mcp_port: u16,
     #[serde(default)]
     pub mcp_auth_token: Option<String>,
+    /// AI on Stage 公開連携（立ち絵・合成音声公開）のオプトイン設定（既定 OFF・Issue #145）
+    #[serde(default)]
+    pub stage_bridge_enabled: bool,
     /// プロバイダ固有のデフォルト起動先 URL（Gemini の専用 Gem `/gem/...` 等）
     #[serde(default)]
     pub default_session_url: Option<String>,
@@ -593,6 +597,7 @@ impl Default for GadgetConfig {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_auth_token: None,
+            stage_bridge_enabled: false,
             default_session_url: None,
         }
     }
@@ -1486,9 +1491,11 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
                         let is_minimized = s.is_minimized().unwrap_or(false);
                         let is_visible = s.is_visible().unwrap_or(false);
                         if !is_focused || is_minimized || !is_visible {
-                            if let Some(main_win) = h.get_webview_window("main") {
-                                if !main_win.is_visible().unwrap_or(false) {
-                                    restore_mascot_window(&h, false).await;
+                            if !stage_bridge::is_stage_participating() {
+                                if let Some(main_win) = h.get_webview_window("main") {
+                                    if !main_win.is_visible().unwrap_or(false) {
+                                        restore_mascot_window(&h, false).await;
+                                    }
                                 }
                             }
                         }
@@ -1643,7 +1650,7 @@ pub(crate) async fn run_bridge_action(
 
 // ポータブル判定は provider::resolve_portable_data_dir へ統合済み
 
-fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
+pub(crate) fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
     // プロバイダ統一データディレクトリ配下の avatars（通常モードは %LOCALAPPDATA%\<legacy_data_dir_name>\avatars、
     // ポータブルモードは provider::resolve_provider_data_dir の優先ルールに従う）
     if let Ok(data_dir) = provider::resolve_provider_data_dir(app) {
@@ -1787,7 +1794,7 @@ fn ensure_avatar_seeds(app: &AppHandle) {
     ensure_avatar_seeds_in_dir(&base_dir);
 }
 
-fn collect_avatar_dirs(app: &AppHandle) -> Vec<PathBuf> {
+pub(crate) fn collect_avatar_dirs(app: &AppHandle) -> Vec<PathBuf> {
     let spec = provider::current_provider();
     let writable = get_writable_avatar_dir(app);
     let exe_dir = std::env::current_exe()
@@ -2897,6 +2904,29 @@ pub(crate) fn should_wake_on_stall_warning(
         && gap_secs >= NO_ACTIVATE_WAKE_STALL_GAP_SECS
 }
 
+/// 一時可視化ウェイク（SW_SHOWNOACTIVATE）をスキップした理由を返す純粋判定（Issue #146）。
+/// `None` のときはウェイク対象。
+pub(crate) fn classify_wake_skip_reason(
+    already_attempted: bool,
+    gap_secs: u64,
+    min_gap_secs: u64,
+    is_visible: bool,
+    is_minimized: bool,
+    is_user_busy_fullscreen: bool,
+) -> Option<&'static str> {
+    if already_attempted {
+        Some("already_attempted")
+    } else if is_user_busy_fullscreen {
+        Some("user_busy_fullscreen")
+    } else if is_visible && !is_minimized {
+        Some("already_visible")
+    } else if gap_secs < min_gap_secs {
+        Some("gap_below_threshold")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn should_restore_window_after_wake(
     was_visible: bool,
     was_minimized: bool,
@@ -3262,6 +3292,32 @@ pub(crate) async fn send_message_via_bridge_with_diag(
         if wake_restore.is_some() {
             tokio::time::sleep(Duration::from_millis(NO_ACTIVATE_WAKE_SETTLE_DELAY_MS)).await;
         }
+    } else {
+        let skip_reason = classify_wake_skip_reason(
+            false,
+            gap_secs,
+            NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS,
+            is_visible,
+            is_minimized,
+            fullscreen_busy,
+        )
+        .unwrap_or("unknown");
+        append_recovery_log(
+            app,
+            "noactivate_wake_skipped",
+            &format!(
+                "phase=pre_send, provider={}, trigger={}, reason={}, gap_secs={}, threshold_secs={}, visible={}, minimized={}, focused={}, fullscreen={}",
+                provider_key,
+                trigger,
+                skip_reason,
+                gap_secs,
+                NO_ACTIVATE_WAKE_PRE_SEND_GAP_SECS,
+                is_visible,
+                is_minimized,
+                is_focused,
+                fullscreen_busy
+            ),
+        );
     }
 
     let bridge_started = Instant::now();
@@ -4246,6 +4302,11 @@ fn launch_other_provider(app: AppHandle) -> Result<(), String> {
 }
 
 async fn restore_mascot_window(app: &AppHandle, focus: bool) {
+    // 舞台参加リース中はバックグラウンドイベント等から勝手に単体マスコットを再表示しない
+    // （トレイ操作・ホットキー等の明示的な手動復帰は事前に force_exit_stage_participation を呼ぶ）
+    if stage_bridge::is_stage_participating() {
+        return;
+    }
     if let Some(main_win) = app.get_webview_window("main") {
         let mut cfg = load_config_internal(app);
         if cfg.size_mode != "mascot" {
@@ -4393,7 +4454,10 @@ async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
         let _ = session.hide();
 
         // セッション非表示時はマスコットモードを表示（位置をリセットせず既存位置で復元）
-        restore_mascot_window(&app, true).await;
+        // ただし舞台参加リース中は単体マスコットを再表示しない
+        if !stage_bridge::is_stage_participating() {
+            restore_mascot_window(&app, true).await;
+        }
 
         let title = session.title().ok();
         let url = session.url().ok().map(|u| u.to_string());
@@ -4426,6 +4490,7 @@ async fn toggle_minimize_restore(app: AppHandle) -> Result<String, String> {
     let is_minimized = session.is_minimized().unwrap_or(false);
 
     if is_visible && is_focused && !is_minimized {
+        stage_bridge::force_exit_stage_participation(&app, "user_manual_restore");
         let _ = hide_session(app).await;
         Ok("mascot".to_string())
     } else if !is_visible {
@@ -4434,6 +4499,7 @@ async fn toggle_minimize_restore(app: AppHandle) -> Result<String, String> {
             let main_visible = main_win.is_visible().unwrap_or(false);
             let main_minimized = main_win.is_minimized().unwrap_or(false);
             if !main_visible || main_minimized {
+                stage_bridge::force_exit_stage_participation(&app, "user_manual_restore");
                 restore_mascot_window(&app, true).await;
                 return Ok("mascot".to_string());
             }
@@ -5448,7 +5514,7 @@ const TTS_DEFAULT_TIMEOUT_SEC: u64 = 30;
 const TTS_MIN_TIMEOUT_SEC: u64 = 2;
 const TTS_MAX_TIMEOUT_SEC: u64 = 60;
 
-fn validate_tts_endpoint_url(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_tts_endpoint_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("TTS endpoint URL is empty".to_string());
@@ -5534,7 +5600,7 @@ pub fn build_tts_request_json(
     serde_json::Value::Object(map)
 }
 
-fn fetch_tts_audio_bytes_with_options(
+pub(crate) fn fetch_tts_audio_bytes_with_options(
     endpoint_url: &str,
     text: &str,
     timeout_sec: u64,
@@ -6875,7 +6941,7 @@ async fn import_speech_voice_file(
 
 /// 設定上の参照音声名を、speech worker へ渡す voice ID とファイルパスへ解決する (Issue #122)。
 /// プロファイル専用フォルダを優先し、無ければ旧共有フォルダを参照する。解決できない名前はそのまま返す（ホスト側が none へ縮退）。
-fn resolve_request_voice(voice: Option<String>) -> (Option<String>, Option<String>) {
+pub(crate) fn resolve_request_voice(voice: Option<String>) -> (Option<String>, Option<String>) {
     let Some(name) = voice
         .as_deref()
         .map(|s| s.trim().to_string())
@@ -7673,6 +7739,7 @@ async fn update_mcp_config(
     app: AppHandle,
     enabled: bool,
     port: u16,
+    stage_bridge_enabled: Option<bool>,
 ) -> Result<mcp_server::McpServerStatus, String> {
     if port < 1024 {
         return Err("ポート番号は 1024〜65535 の範囲で指定してください。".to_string());
@@ -7693,10 +7760,17 @@ async fn update_mcp_config(
     let updated = update_config_internal(&app, |cfg| {
         cfg.mcp_enabled = enabled;
         cfg.mcp_port = port;
+        if let Some(sb) = stage_bridge_enabled {
+            cfg.stage_bridge_enabled = sb;
+        }
         if !token.is_empty() {
             cfg.mcp_auth_token = Some(token.clone());
         }
     });
+
+    if !updated.mcp_enabled || !updated.stage_bridge_enabled {
+        stage_bridge::force_exit_stage_participation(&app, "stage_bridge_disabled");
+    }
 
     Ok(mcp_server::apply_config(
         &app,
@@ -7705,6 +7779,16 @@ async fn update_mcp_config(
         updated.mcp_auth_token,
     )
     .await)
+}
+
+#[tauri::command]
+fn get_stage_participation_status() -> bool {
+    stage_bridge::is_stage_participating()
+}
+
+#[tauri::command]
+fn export_stage_manifest(app: AppHandle) -> Result<String, String> {
+    stage_bridge::export_stage_manifest_to_downloads(&app)
 }
 
 #[tauri::command]
@@ -8013,13 +8097,23 @@ pub fn run() {
                     "toggle_app" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            stage_bridge::force_exit_stage_participation(&app_clone, "user_manual_restore");
                             let _ = toggle_minimize_restore(app_clone).await;
                         });
                     }
                     "open_session" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = open_or_show_session(app_clone).await;
+                            if stage_bridge::is_stage_participating() {
+                                let job = mcp_server::current_stage_wake_job();
+                                let _ = stage_bridge::wake_session_window_for_stage(
+                                    &app_clone,
+                                    "tray_menu",
+                                    job.as_deref(),
+                                );
+                            } else {
+                                let _ = open_or_show_session(app_clone).await;
+                            }
                         });
                     }
                     "reload_session" => {
@@ -8058,6 +8152,7 @@ pub fn run() {
                     "toggle_mascot" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            stage_bridge::force_exit_stage_participation(&app_clone, "user_manual_restore");
                             let _ = hide_session(app_clone.clone()).await;
                             restore_mascot_window(&app_clone, true).await;
                         });
@@ -8318,6 +8413,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            stage_bridge::open_stage_stall_notice,
             get_provider_info,
             get_challenge_status,
             detect_session_challenge,
@@ -8392,6 +8488,8 @@ pub fn run() {
             get_mcp_status,
             update_mcp_config,
             regenerate_mcp_token,
+            get_stage_participation_status,
+            export_stage_manifest,
             check_stt_bridge_health,
             transcribe_stt_audio,
             open_stt_bridge_download_page,
@@ -10100,6 +10198,13 @@ mod tests {
         assert_eq!(should_restore_window_after_wake(true, false, false, false, false), None);
         assert_eq!(should_restore_window_after_wake(false, true, false, true, false), None);
         assert_eq!(should_restore_window_after_wake(false, true, true, true, true), None);
+
+        // Issue #146: ウェイクスキップ理由の分類（既存条件と完全一致）
+        assert_eq!(classify_wake_skip_reason(true, 900, 600, false, true, false), Some("already_attempted"));
+        assert_eq!(classify_wake_skip_reason(false, 900, 600, false, true, true), Some("user_busy_fullscreen"));
+        assert_eq!(classify_wake_skip_reason(false, 900, 600, true, false, false), Some("already_visible"));
+        assert_eq!(classify_wake_skip_reason(false, 120, 600, false, true, false), Some("gap_below_threshold"));
+        assert_eq!(classify_wake_skip_reason(false, 900, 600, false, true, false), None);
     }
 
     #[test]

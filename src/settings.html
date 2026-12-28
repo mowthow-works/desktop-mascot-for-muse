@@ -803,6 +803,16 @@
               </label>
             </div>
 
+            <div class="sound-toggle-row" style="margin-top: 8px;">
+              <div class="sound-label-area">
+                <span class="sound-title">🎭 AI on Stage 連携（立ち絵・音声公開）を有効にする</span>
+                <span class="form-hint">既定 OFF（オプトイン）。有効にすると MCP 経由で立ち絵・口パク画像と合成済み音声を AI on Stage へ提供します（認証トークンと参照音声ファイル本体は外へ出しません）</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggle-stage-bridge-enabled">
+                <span class="slider"></span>
+              </label>
+            </div>
             <div class="mcp-status-row">
               <span class="mcp-status-badge is-stopped" id="mcp-status-badge">停止中</span>
               <span class="mcp-endpoint-text" id="mcp-endpoint-display">http://127.0.0.1:18765/mcp</span>
@@ -838,6 +848,14 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mcp-snippet">📋 スニペットをコピー</button>
               </div>
               <textarea id="mcp-config-snippet" class="mcp-snippet-box" rows="9" readonly spellcheck="false"></textarea>
+            </div>
+
+            <div class="form-group full-width" style="margin-top: 8px;">
+              <div class="mcp-snippet-header">
+                <label>🎭 AI on Stage 用 公開マニフェスト（<code>stage_manifest.json</code>）</label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-export-stage-manifest">📄 ダウンロードへ書き出す</button>
+              </div>
+              <p class="form-hint">表示名・ローカル MCP URL・対応機能のみを書き出します（認証トークンと参照音声は含まれません）。AI on Stage 側の「stage_manifest.json 読込」で取り込めます。</p>
             </div>
 
             <div class="form-group full-width" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.12);">

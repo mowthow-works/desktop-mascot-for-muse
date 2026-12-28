@@ -287,6 +287,8 @@ const sttBridgeGuideText = document.getElementById('stt-bridge-guide-text');
 const sttInstallGuide = document.getElementById('stt-install-guide');
 const toggleUpdateNotifyEnabled = document.getElementById('toggle-update-notify-enabled');
 const toggleMcpEnabled = document.getElementById('toggle-mcp-enabled');
+const toggleStageBridgeEnabled = document.getElementById('toggle-stage-bridge-enabled');
+const btnExportStageManifest = document.getElementById('btn-export-stage-manifest');
 const inputMcpPort = document.getElementById('input-mcp-port');
 const inputMcpToken = document.getElementById('input-mcp-token');
 const btnRegenerateMcpToken = document.getElementById('btn-regenerate-mcp-token');
@@ -4314,7 +4316,8 @@ btnSave.addEventListener('click', async () => {
       }
       const mcpStatus = await invoke('update_mcp_config', {
         enabled: toggleMcpEnabled.checked,
-        port: mcpPort
+        port: mcpPort,
+        stageBridgeEnabled: toggleStageBridgeEnabled ? toggleStageBridgeEnabled.checked : false
       });
       renderMcpStatus(mcpStatus);
       if (mcpStatus && mcpStatus.last_error) {
@@ -4407,6 +4410,9 @@ function renderMcpStatus(status) {
   if (toggleMcpEnabled) {
     toggleMcpEnabled.checked = !!status.enabled;
   }
+  if (toggleStageBridgeEnabled) {
+    toggleStageBridgeEnabled.checked = !!status.stage_bridge_enabled;
+  }
   if (inputMcpPort && status.port) {
     inputMcpPort.value = String(status.port);
   }
@@ -4478,6 +4484,20 @@ if (btnCopyMcpSnippet) {
       showStatus('mcp_config.json スニペットをコピーしました！', 'success');
     } catch (err) {
       showStatus(`コピーに失敗しました: ${err}`, 'error');
+    }
+  });
+}
+
+if (btnExportStageManifest) {
+  btnExportStageManifest.addEventListener('click', async () => {
+    try {
+      btnExportStageManifest.disabled = true;
+      const savedPath = await invoke('export_stage_manifest');
+      showStatus(`stage_manifest.json を書き出しました: ${savedPath}`, 'success');
+    } catch (err) {
+      showStatus(`stage_manifest.json 書き出しエラー: ${err}`, 'error');
+    } finally {
+      btnExportStageManifest.disabled = false;
     }
   });
 }

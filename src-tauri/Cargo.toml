@@ -25,6 +25,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["time", "net", "io-util", "sync", "rt-multi-thread"] }
 base64 = "0.22"
 getrandom = "0.3"
+png = "0.18"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
