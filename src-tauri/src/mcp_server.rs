@@ -2342,6 +2342,69 @@ fn resolve_job_id_in_store(
     resolve_job_id_in_store_for_spec(store, requested_job_id, crate::provider::current_provider())
 }
 
+/// Push 型舞台クライアント（Issue #160）向けの内部チャット送受信ヘルパー。
+/// 既存の `handle_send_message_tool`（単一飛行排他・チャレンジ停止ゲート・CDPフォーカス）をそのまま通り、
+/// 完了まで最大 `max_wait_secs` 秒待機して返答本文を返す。
+pub async fn send_message_and_wait_reply_for_stage(
+    app: &AppHandle,
+    prompt: &str,
+    max_wait_secs: u64,
+) -> Result<String, String> {
+    let send_res = handle_send_message_tool(app, json!(1), &json!({ "text": prompt })).await;
+    if send_res
+        .get("result")
+        .and_then(|r| r.get("isError"))
+        .and_then(|b| b.as_bool())
+        == Some(true)
+    {
+        let err_msg = send_res
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| c.get(0))
+            .and_then(|i| i.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("チャット送信に失敗しました");
+        return Err(err_msg.to_string());
+    }
+
+    let target_job_id = {
+        let store = job_store_mutex()
+            .lock()
+            .map_err(|_| "ジョブストアのロックに失敗しました".to_string())?;
+        resolve_job_id_in_store(&store, None)?
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(max_wait_secs.clamp(10, 240));
+    loop {
+        let job = job_store_mutex()
+            .lock()
+            .ok()
+            .and_then(|store| store.jobs.get(&target_job_id).cloned());
+        let Some(job) = job else {
+            return Err("送信ジョブが見つかりません".to_string());
+        };
+        match job.status {
+            JobStatus::Completed => {
+                let text = job.reply_text.unwrap_or_default().trim().to_string();
+                if text.is_empty() {
+                    return Err("AI からの返答が空でした".to_string());
+                }
+                return Ok(text);
+            }
+            JobStatus::Failed => {
+                return Err(job
+                    .error_message
+                    .unwrap_or_else(|| "AI 返答取得に失敗しました".to_string()));
+            }
+            JobStatus::Pending => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("AI 返答待ちがタイムアウトしました（{}秒）", max_wait_secs));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Value {
     let spec = crate::provider::current_provider();
     let provider_name = spec.display_name;
