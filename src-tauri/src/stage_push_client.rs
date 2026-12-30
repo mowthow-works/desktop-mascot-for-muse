@@ -642,27 +642,26 @@ pub async fn start_push_participation_with_source(
         "tray_menu_join"
     };
 
-    // 1. board_join（avatar_revision 付き）
-    let join_res = call_stage_mcp_tool(
-        &target,
-        "board_join",
-        json!({
-            "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
-            "display_name": display_name,
-            "client_kind": "mascot",
-            "owner_label": spec.display_name,
-            "voice_hint": meta.voice_hint,
-            "avatar_revision": meta.avatar_revision,
-            "manifest": {
-                "accent_color": meta.accent_color,
-                "voice_engine": "pushed_audio",
-                "voice_id": meta.voice_hint,
-                "capabilities": ["push_v0_2", join_cap],
-            }
-        }),
-        10,
-    )
-    .await;
+    // 1. board_join（軽量プレビュー 1 枚 close.png と avatar_revision を同梱し、承認直後から本物の立ち絵＋竜巻演出を可能にする）
+    let preview_avatar_b64 = stage_bridge::collect_stage_preview_avatar_base64(&app);
+    let mut join_args = json!({
+        "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
+        "display_name": display_name,
+        "client_kind": "mascot",
+        "owner_label": spec.display_name,
+        "voice_hint": meta.voice_hint,
+        "avatar_revision": meta.avatar_revision,
+        "manifest": {
+            "accent_color": meta.accent_color,
+            "voice_engine": "pushed_audio",
+            "voice_id": meta.voice_hint,
+            "capabilities": ["push_v0_2", join_cap],
+        }
+    });
+    if let Some(preview_b64) = preview_avatar_b64 {
+        join_args["avatar_base64"] = json!(preview_b64);
+    }
+    let join_res = call_stage_mcp_tool(&target, "board_join", join_args, 10).await;
 
     let join_sc = match join_res {
         Ok(sc) => sc,
