@@ -494,6 +494,132 @@ function isElementVisibleForChallenge(el) {
   return true;
 }
 
+function inspectMusePageDiagnostics(hasInput, challenge) {
+  let urlPath = '';
+  let protocol = '';
+  let hostname = '';
+  let pathname = '';
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      protocol = (window.location.protocol || '').toLowerCase();
+      hostname = (window.location.hostname || '').toLowerCase();
+      pathname = (window.location.pathname || '').toString();
+      if (protocol === 'http:' || protocol === 'https:') {
+        urlPath = `${window.location.origin}${pathname}`.slice(0, 120);
+      } else {
+        urlPath = `${protocol}//${hostname}${pathname}`.slice(0, 120);
+      }
+    }
+  } catch (_) {}
+
+  const docTitle = (typeof document !== 'undefined' && document.title ? String(document.title) : '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  const readyState = (typeof document !== 'undefined' && typeof document.readyState === 'string')
+    ? document.readyState
+    : 'unknown';
+
+  let httpStatus = null;
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const navEntries = performance.getEntriesByType('navigation');
+      if (navEntries && navEntries.length > 0 && typeof navEntries[0].responseStatus === 'number' && navEntries[0].responseStatus > 0) {
+        httpStatus = navEntries[0].responseStatus;
+      }
+    }
+  } catch (_) {}
+
+  // 1. 最優先ガード: ChallengeGate / 2FA 検知中はエラーページ扱いしない
+  if (challenge && challenge.detected) {
+    return {
+      url_path: urlPath,
+      doc_title: docTitle,
+      ready_state: readyState,
+      http_status: httpStatus,
+      is_explicit_login: false,
+      page_error_kind: 'none'
+    };
+  }
+
+  // 2. 第2優先ガード: 明示的な認証・ログイン画面の判定（500画面と確実に分離）
+  const isAuthHost =
+    hostname === 'accounts.google.com' ||
+    hostname === 'appleid.apple.com' ||
+    hostname === 'login.microsoftonline.com' ||
+    hostname === 'login.live.com' ||
+    hostname === 'auth.meta.com' ||
+    hostname === 'login.meta.com' ||
+    hostname.endsWith('.facebook.com') ||
+    hostname === 'facebook.com';
+  const isAuthPath = /^\/(?:login|signin|sign-in|auth|oauth|sso|accounts?|signup|register)(?:\/|$)/i.test(pathname);
+
+  let hasLoginDom = false;
+  if (!hasInput && typeof document !== 'undefined') {
+    try {
+      const pwdInput = document.querySelector('input[type="password"]');
+      if (pwdInput) {
+        hasLoginDom = true;
+      } else {
+        const controls = document.querySelectorAll('button, a');
+        for (const el of controls) {
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (/^(?:ログイン|サインイン|log\s*in|sign\s*in|continue\s+with\s+(?:meta|google|apple|facebook)|(?:meta|google|apple|facebook)\s*で(?:ログイン|続行))$/i.test(t)) {
+            hasLoginDom = true;
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  const isExplicitLogin = isAuthHost || (!hasInput && (isAuthPath || hasLoginDom));
+  if (isExplicitLogin || hasInput) {
+    return {
+      url_path: urlPath,
+      doc_title: docTitle,
+      ready_state: readyState,
+      http_status: httpStatus,
+      is_explicit_login: isExplicitLogin,
+      page_error_kind: 'none'
+    };
+  }
+
+  // 3. サーバーエラー / ブラウザエラーページ判定（入力欄なし・未チャレンジ・非ログイン画面のみ）
+  let pageErrorKind = 'none';
+  if (protocol === 'chrome-error:' || protocol === 'edge-error:' || urlPath.startsWith('about:neterror')) {
+    pageErrorKind = 'chrome_error';
+  } else if (typeof httpStatus === 'number' && httpStatus >= 500 && httpStatus <= 599) {
+    pageErrorKind = 'http_5xx';
+  } else {
+    const titleIs5xx =
+      /\b(500|502|503|504)\b/i.test(docTitle) ||
+      /(internal server error|bad gateway|service unavailable|gateway timeout|server error|application error|something went wrong|サーバーエラー|内部サーバーエラー|問題が発生しました|エラーが発生しました)/i.test(docTitle);
+    let bodyIs5xx = false;
+    if (!titleIs5xx && typeof document !== 'undefined' && document.body) {
+      const rawBody = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim();
+      if (rawBody.length > 0 && rawBody.length <= 2000) {
+        const snippet = rawBody.slice(0, 600);
+        bodyIs5xx =
+          /\b(500|502|503|504)\b[\s\S]{0,80}(error|internal|server|gateway|unavailable|エラー|問題|申し訳)/i.test(snippet) ||
+          /(internal server error|bad gateway|service unavailable|gateway timeout|server error|application error|something went wrong|サーバーエラー|内部サーバーエラー|一時的なエラー|問題が発生しました|エラーが発生しました)/i.test(snippet);
+      }
+    }
+    if (titleIs5xx || bodyIs5xx) {
+      pageErrorKind = 'http_5xx';
+    }
+  }
+
+  return {
+    url_path: urlPath,
+    doc_title: docTitle,
+    ready_state: readyState,
+    http_status: httpStatus,
+    is_explicit_login: false,
+    page_error_kind: pageErrorKind
+  };
+}
+
 const museAdapter = {
   providerKey: 'muse',
   sessionTitle: 'Muse AI - Session',
@@ -1064,17 +1190,14 @@ const museAdapter = {
       ? avatarStateInfo.chat_title
       : this.extractChatTitle();
     const challenge = this.detectChallenge();
-    const hostname = ((typeof window !== 'undefined' && window.location && window.location.hostname) || '').toLowerCase();
-    const isAuthHost =
-      hostname === 'accounts.google.com' ||
-      hostname === 'appleid.apple.com' ||
-      hostname === 'login.microsoftonline.com' ||
-      hostname === 'login.live.com' ||
-      hostname.endsWith('.facebook.com') ||
-      hostname === 'facebook.com';
-    const sessionState = isAuthHost
+    const pageDiag = inspectMusePageDiagnostics(!!iFound.el, challenge);
+    const sessionState = pageDiag.is_explicit_login
       ? 'logged_out'
-      : (iFound.el ? 'ready' : (document.readyState === 'complete' ? 'logged_out' : 'ready'));
+      : (iFound.el
+          ? 'ready'
+          : ((pageDiag.page_error_kind === 'http_5xx' || pageDiag.page_error_kind === 'chrome_error')
+              ? 'error'
+              : (document.readyState === 'complete' ? 'logged_out' : 'ready')));
 
     return {
       avatar_name: avatarName,
@@ -1082,6 +1205,7 @@ const museAdapter = {
       chat_title: chatTitle,
       session_state: sessionState,
       challenge,
+      page_diag: pageDiag,
       avatar_src: vFound.el ? (vFound.el.currentSrc || vFound.el.src || '') : '',
       r1_avatar: {
         ok: !!(vFound.el && (vFound.el.currentSrc || vFound.el.src)),
@@ -1878,7 +2002,17 @@ const museAdapter = {
         return fallbackResult(`modal_no_limit(general=${!!generalTab}${failDiag})`);
       }
 
-      return fallbackResult('no_settings_btn');
+      const chNow = this.detectChallenge();
+      const hasInputNow = !!queryFirst(SELECTORS.chatInput).el;
+      const diagNow = inspectMusePageDiagnostics(hasInputNow, chNow);
+      const diagReason = `no_settings_btn(err=${diagNow.page_error_kind},status=${diagNow.http_status ?? 'none'},login=${diagNow.is_explicit_login},path=${diagNow.url_path},title=${diagNow.doc_title})`;
+      const fb = fallbackResult(diagReason);
+      return {
+        ...fb,
+        page_error_kind: diagNow.page_error_kind,
+        is_explicit_login: diagNow.is_explicit_login,
+        challenge_detected: !!(chNow && chNow.detected)
+      };
     } finally {
       window.__MUSE_FETCHING_LIMIT__ = false;
     }

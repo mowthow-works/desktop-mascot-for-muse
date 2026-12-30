@@ -532,6 +532,66 @@ describe('main.js UI Logic & Regression Suite', () => {
     expect(reloadCount).toBe(2);
   });
 
+  it('Issue #161: from_cache_fallback:true は%バッジ表示を維持しつつ連続失敗カウントを進め自動リロードを発動し、fetch_skipped:true は失敗カウントしない', async () => {
+    let reloadCount = 0;
+    let limitResponse = {
+      plan_name: '無料プラン',
+      used_percent: 97,
+      remaining_percent: 3,
+      reset_text: '1月2日リセット',
+      from_cache_fallback: false,
+      fetch_skipped: true,
+    };
+
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_usage_limit') return limitResponse;
+      if (cmd === 'get_session_status') return { exists: true, visible: false, url: 'https://muse.ai/?__pwa=1' };
+      if (cmd === 'inspect_session_reload_safety') return { isGenerating: false, hasDraft: false };
+      if (cmd === 'reload_session') {
+        reloadCount += 1;
+        return {
+          executed: true,
+          success: true,
+          reason: args?.reason,
+          before_url: 'https://muse.ai/?__pwa=1',
+          after_url: 'https://muse.ai/?__pwa=1',
+          url_matched: true,
+          ready: true,
+        };
+      }
+      return {};
+    });
+
+    const btnRefreshLimit = document.getElementById('btn-refresh-limit');
+
+    // 1. fetch_skipped:true（生成中・ログアウト中等）は何回返っても失敗カウントされずリロードしない
+    btnRefreshLimit.click();
+    await vi.advanceTimersByTimeAsync(50);
+    btnRefreshLimit.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reloadCount).toBe(0);
+    expect(document.getElementById('avatar-limit-badge').textContent).toBe('3%');
+
+    // 2. from_cache_fallback:true（500等で前回キャッシュ返却）はバッジ維持のまま 2 回連続失敗で自動リロードが発動する
+    limitResponse = {
+      plan_name: '無料プラン',
+      used_percent: 97,
+      remaining_percent: 3,
+      reset_text: '1月2日リセット',
+      from_cache_fallback: true,
+      fetch_skipped: false,
+    };
+    btnRefreshLimit.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reloadCount).toBe(0);
+    expect(document.getElementById('avatar-limit-badge').textContent).toBe('3%');
+
+    btnRefreshLimit.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reloadCount).toBe(1);
+    expect(document.getElementById('avatar-limit-badge').textContent).toBe('3%');
+  });
+
   it('session-reloaded イベント受信時に入力欄準備完了なら利用枠を再取得する (Issue #52)', async () => {
     expect(eventListeners['session-reloaded']).toBeDefined();
     invokeMock.mockClear();

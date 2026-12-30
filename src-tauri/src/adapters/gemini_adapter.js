@@ -839,6 +839,136 @@ function extractGeminiChatTitle(modelName = null) {
   }
 }
 
+function inspectGeminiPageDiagnostics(hasInput, challenge, explicitLoggedOut) {
+  let urlPath = '';
+  let protocol = '';
+  let hostname = '';
+  let pathname = '';
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      protocol = (window.location.protocol || '').toLowerCase();
+      hostname = (window.location.hostname || '').toLowerCase();
+      pathname = (window.location.pathname || '').toString();
+      if (protocol === 'http:' || protocol === 'https:') {
+        urlPath = `${window.location.origin}${pathname}`.slice(0, 120);
+      } else {
+        urlPath = `${protocol}//${hostname}${pathname}`.slice(0, 120);
+      }
+    }
+  } catch (_) {}
+
+  const docTitle = (typeof document !== 'undefined' && document.title ? String(document.title) : '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  const readyState = (typeof document !== 'undefined' && typeof document.readyState === 'string')
+    ? document.readyState
+    : 'unknown';
+
+  let httpStatus = null;
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const navEntries = performance.getEntriesByType('navigation');
+      if (navEntries && navEntries.length > 0 && typeof navEntries[0].responseStatus === 'number' && navEntries[0].responseStatus > 0) {
+        httpStatus = navEntries[0].responseStatus;
+      }
+    }
+  } catch (_) {}
+
+  const isBrowserErr =
+    protocol === 'chrome-error:' || protocol === 'edge-error:' || urlPath.startsWith('about:neterror');
+
+  // 1. 最優先ガード: ChallengeGate / 2FA 検知中はエラーページ扱いしない
+  if (challenge && challenge.detected) {
+    return {
+      url_path: urlPath,
+      doc_title: docTitle,
+      ready_state: readyState,
+      http_status: httpStatus,
+      is_explicit_login: false,
+      page_error_kind: 'none'
+    };
+  }
+
+  // 2. WebView2 エラーページは非本ドメインでも chrome_error として分離
+  if (isBrowserErr) {
+    return {
+      url_path: urlPath,
+      doc_title: docTitle,
+      ready_state: readyState,
+      http_status: httpStatus,
+      is_explicit_login: false,
+      page_error_kind: 'chrome_error'
+    };
+  }
+
+  // 3. Gemini の認証・ログアウト画面は最優先で保護
+  const isAuthHost = !isPrimaryGeminiHost();
+  const isExplicitLogin = isAuthHost || !!explicitLoggedOut;
+  if (isExplicitLogin || hasInput) {
+    return {
+      url_path: urlPath,
+      doc_title: docTitle,
+      ready_state: readyState,
+      http_status: httpStatus,
+      is_explicit_login: isExplicitLogin,
+      page_error_kind: 'none'
+    };
+  }
+
+  // 4. Gemini 本ドメイン上で入力欄なし・未ログイン表示なし・未チャレンジ時の明確な 5xx のみ検知
+  let pageErrorKind = 'none';
+  if (typeof httpStatus === 'number' && httpStatus >= 500 && httpStatus <= 599) {
+    pageErrorKind = 'http_5xx';
+  } else {
+    const titleIs5xx =
+      /\b(500|502|503|504)\b/i.test(docTitle) ||
+      /(internal server error|bad gateway|service unavailable|gateway timeout|server error|サーバーエラー|内部サーバーエラー)/i.test(docTitle);
+    let bodyIs5xx = false;
+    if (!titleIs5xx && typeof document !== 'undefined' && document.body) {
+      const rawBody = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim();
+      if (rawBody.length > 0 && rawBody.length <= 2000) {
+        const snippet = rawBody.slice(0, 600);
+        bodyIs5xx =
+          /\b(500|502|503|504)\b[\s\S]{0,80}(error|internal|server|gateway|unavailable|エラー|問題|申し訳)/i.test(snippet) ||
+          /(internal server error|bad gateway|service unavailable|gateway timeout|サーバーエラー|内部サーバーエラー)/i.test(snippet);
+      }
+    }
+    if (titleIs5xx || bodyIs5xx) {
+      pageErrorKind = 'http_5xx';
+    }
+  }
+
+  return {
+    url_path: urlPath,
+    doc_title: docTitle,
+    ready_state: readyState,
+    http_status: httpStatus,
+    is_explicit_login: false,
+    page_error_kind: pageErrorKind
+  };
+}
+
+function hasExplicitGeminiLoggedOutUi() {
+  try {
+    if (!isPrimaryGeminiHost()) return true;
+    for (const sel of SELECTORS.loggedOutLinks) {
+      const el = document.querySelector(sel);
+      if (el && isElementVisible(el)) return true;
+    }
+    const authControls = document.querySelectorAll('button, a');
+    for (const el of authControls) {
+      if (isInsideChatContent(el)) continue;
+      if (!isElementVisible(el)) continue;
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^(?:ログイン|サインイン|sign\s*in|log\s*in)$/i.test(text)) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
 const geminiAdapter = {
   providerKey: 'gemini',
   sessionTitle: 'Gemini - Session',
@@ -960,14 +1090,17 @@ const geminiAdapter = {
   async checkHealth() {
     const initialChallenge = detectGeminiChallenge();
     if (!isPrimaryGeminiHost()) {
+      const pageDiag = inspectGeminiPageDiagnostics(false, initialChallenge, false);
+      const isErr = pageDiag.page_error_kind === 'chrome_error';
       return {
         avatar_name: null,
         avatar_state: 'idle',
         model_name: null,
         chat_title: null,
-        session_state: 'logged_out',
+        session_state: isErr ? 'error' : 'logged_out',
         avatar_src: '',
         challenge: initialChallenge,
+        page_diag: pageDiag,
         r1_avatar: { ok: false, selector: 'local-video-pack' },
         r2_messages: { ok: false, count: 0, selector: 'non-primary-host' },
         r3_input: { ok: false, selector: 'non-primary-host' },
@@ -978,11 +1111,16 @@ const geminiAdapter = {
     const iFound = queryFirst(SELECTORS.chatInput);
     const modelName = extractModelName();
     const avatarStateInfo = await this.getAvatarState();
-    const sessionState = avatarStateInfo.session_state || detectSessionState();
+    const challenge = avatarStateInfo.challenge || initialChallenge;
+    const explicitLoggedOut = hasExplicitGeminiLoggedOutUi();
+    const pageDiag = inspectGeminiPageDiagnostics(!!iFound.el, challenge, explicitLoggedOut);
+    let sessionState = avatarStateInfo.session_state || detectSessionState();
+    if (!explicitLoggedOut && !iFound.el && (pageDiag.page_error_kind === 'http_5xx' || pageDiag.page_error_kind === 'chrome_error')) {
+      sessionState = 'error';
+    }
     const chatTitle = avatarStateInfo && 'chat_title' in avatarStateInfo
       ? avatarStateInfo.chat_title
       : null;
-    const challenge = avatarStateInfo.challenge || initialChallenge;
 
     return {
       avatar_name: null,
@@ -992,17 +1130,18 @@ const geminiAdapter = {
       session_state: sessionState,
       avatar_src: '',
       challenge,
+      page_diag: pageDiag,
       r1_avatar: {
         ok: false,
         selector: 'local-video-pack'
       },
       r2_messages: {
-        ok: sessionState !== 'logged_out' && (mFound.list.length > 0 || !!iFound.el),
+        ok: sessionState !== 'logged_out' && sessionState !== 'error' && (mFound.list.length > 0 || !!iFound.el),
         count: mFound.list.length,
         selector: mFound.selector || 'none'
       },
       r3_input: {
-        ok: sessionState !== 'logged_out' && !!iFound.el,
+        ok: sessionState !== 'logged_out' && sessionState !== 'error' && !!iFound.el,
         selector: iFound.selector || 'none'
       },
       r5_limit: {
