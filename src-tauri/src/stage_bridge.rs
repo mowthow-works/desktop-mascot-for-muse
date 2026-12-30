@@ -746,6 +746,86 @@ pub fn collect_stage_preview_avatar_base64(app: &AppHandle) -> Option<String> {
     Some(BASE64_STANDARD.encode(&close_base))
 }
 
+#[derive(Debug, Clone)]
+pub struct StagePushMetadata {
+    pub display_name: String,
+    pub accent_color: String,
+    pub voice_hint: String,
+    pub avatar_revision: String,
+    pub has_avatar_files: bool,
+}
+
+static PUSH_AVATAR_SPRITES_CACHE: OnceLock<Mutex<Option<(String, Vec<StageAvatarSprite>)>>> =
+    OnceLock::new();
+
+/// Push 参加申請（`board_join`）用の軽量メタ情報を 1ms 以内で収集する（PNG 合成は行わない）。
+pub fn collect_stage_push_metadata(app: &AppHandle) -> StagePushMetadata {
+    let avatar_dirs = collect_avatar_dirs(app);
+    let plugin_cfg = load_plugin_configs_from_dirs(&avatar_dirs);
+    let display_name = resolve_mascot_display_name(app, &plugin_cfg.setting);
+    let accent_color = provider_default_accent_color().to_string();
+    let spec = provider::current_provider();
+    let role_tagline = format!("{} Desktop Mascot", spec.display_name);
+    let lipsync_dir = get_writable_avatar_dir(app).join("lipsync");
+
+    let mut hash_source = format!("push_v2|{}|{}|{}|", display_name, accent_color, role_tagline);
+    let mut has_avatar_files = false;
+    if let Ok(entries) = fs::read_dir(&lipsync_dir) {
+        let mut files: Vec<(String, u64, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.to_ascii_lowercase().ends_with(".png") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_STAGE_AVATAR_BYTES as u64 {
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    files.push((name, meta.len(), mtime_secs));
+                }
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        has_avatar_files = !files.is_empty();
+        for (name, len, mtime) in files {
+            hash_source.push_str(&format!("{}:{}:{};", name, len, mtime));
+        }
+    }
+
+    let avatar_revision = format!("rev_{}", &speech_core::sha256_hex(hash_source.as_bytes())[..12]);
+    StagePushMetadata {
+        display_name,
+        accent_color,
+        voice_hint: "mio".to_string(),
+        avatar_revision,
+        has_avatar_files,
+    }
+}
+
+/// 承認後の `board_upload_avatar` 用に立ち絵一式を収集（同一リビジョンならプロセス内キャッシュを即返却）。
+pub fn collect_stage_avatar_sprites_cached(
+    app: &AppHandle,
+    revision: &str,
+) -> Vec<StageAvatarSprite> {
+    let cache = PUSH_AVATAR_SPRITES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_rev, sprites)) = guard.as_ref() {
+            if cached_rev == revision {
+                return sprites.clone();
+            }
+        }
+    }
+    let sprites = collect_stage_profile(app).avatar_sprites;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((revision.to_string(), sprites.clone()));
+    }
+    sprites
+}
+
 pub fn collect_stage_profile(app: &AppHandle) -> StageProfilePayload {
     let avatar_dirs = collect_avatar_dirs(app);
     let plugin_cfg = load_plugin_configs_from_dirs(&avatar_dirs);
@@ -2004,15 +2084,22 @@ pub async fn check_stage_drop_after_drag(
     let Some((proc_name, exe_path)) = process_exe_path_by_pid(stage_info.pid) else {
         return Ok(none_res());
     };
+    let push_available = crate::stage_push_client::is_local_stage_available();
     let latest_cfg = crate::load_config_internal(&app);
     let mcp_status = crate::mcp_server::get_status(&app);
-    let will_enable_stage_bridge = !latest_cfg.stage_bridge_enabled;
-    let will_temp_start_mcp = !mcp_status.running;
-    if stage_drop_requires_approval(
-        is_stage_host_approved(&exe_path),
-        latest_cfg.stage_bridge_enabled,
-        mcp_status.running,
-    ) {
+    // Push 型（v0.2）が利用可能な場合はマスコット側のローカル MCP サーバー起動を要求せず、初回ホスト承認のみ確認する
+    let will_enable_stage_bridge = !push_available && !latest_cfg.stage_bridge_enabled;
+    let will_temp_start_mcp = !push_available && !mcp_status.running;
+    let needs_approval = if push_available {
+        !is_stage_host_approved(&exe_path)
+    } else {
+        stage_drop_requires_approval(
+            is_stage_host_approved(&exe_path),
+            latest_cfg.stage_bridge_enabled,
+            mcp_status.running,
+        )
+    };
+    if needs_approval {
         let pn = proc_name.clone();
         let ep = exe_path.clone();
         let pid = stage_info.pid;
@@ -2073,7 +2160,16 @@ pub async fn check_stage_drop_after_drag(
             }
         }
     }
-    let msg = post_drop_join_to_stage(&app, &stage_info.drop_join_url).await?;
+    // Push 型プロトコル v0.2（Issue #160）：AI on Stage の mcp_server.json が利用可能なら一方向 Push 参加を優先
+    let msg = if push_available {
+        crate::stage_push_client::start_push_participation_with_source(
+            app.clone(),
+            "drag_and_drop",
+        )
+        .await?
+    } else {
+        post_drop_join_to_stage(&app, &stage_info.drop_join_url).await?
+    };
     Ok(StageDropCheckResult {
         status: "sent".to_string(),
         message: Some(msg),

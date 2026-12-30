@@ -6854,7 +6854,8 @@ window.addEventListener('DOMContentLoaded', async () => {
       const res = await invoke('check_stage_drop_after_drag', { startX, startY });
       if (!res || res.status === 'none' || res.status === 'cancelled') return;
       if (res.status === 'sent' && res.message) {
-        if (typeof showMascotBubble === 'function') {
+        // Push D&D で既に舞台へ吸い込まれて非表示中なら単体バブルは出さない
+        if (!isStageParticipating && typeof showMascotBubble === 'function') {
           showMascotBubble(res.message);
         }
       }
