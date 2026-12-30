@@ -2070,9 +2070,41 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         return jsonrpc_tool_text(id, err_msg.to_string(), true);
     }
 
-    // 1. 入力欄・ログイン・チャレンジ確認
-    match run_bridge_action(&session, "check_health", &json!({}), 5000).await {
-        Ok(health) => {
+    // 1. 入力欄・ログイン・チャレンジ確認（5xx / ブラウザエラー画面検知時は安全ガード確認の上で1回のみ自動リロード・Issue #161）
+    let mut initial_health = run_bridge_action(&session, "check_health", &json!({}), 5000).await;
+    if initial_health.is_err() {
+        let cur_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+        if crate::is_browser_error_url(&cur_url) {
+            let synthetic = json!({
+                "session_state": "error",
+                "challenge": { "detected": false },
+                "r3_input": { "ok": false },
+                "page_diag": {
+                    "url_path": cur_url,
+                    "doc_title": "",
+                    "ready_state": "complete",
+                    "http_status": serde_json::Value::Null,
+                    "is_explicit_login": false,
+                    "page_error_kind": "chrome_error"
+                }
+            });
+            crate::append_recovery_log(
+                app,
+                "pre_send_health_not_ready",
+                &format!("trigger=mcp_send_message, {}", crate::format_page_diag_summary(&synthetic)),
+            );
+            if let Some(reload_res) =
+                crate::try_recover_session_from_server_error(app, &session, "pre_send_server_error", &synthetic).await
+            {
+                if reload_res.executed && reload_res.ready {
+                    initial_health = run_bridge_action(&session, "check_health", &json!({}), 5000).await;
+                }
+            }
+        }
+    }
+
+    match initial_health {
+        Ok(mut health) => {
             if let Some(ch) = health.get("challenge") {
                 if evaluate_challenge_from_bridge_value(app, ch) {
                     return jsonrpc_tool_text(
@@ -2082,12 +2114,63 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
                     );
                 }
             }
-            let input_ok = health
+            let mut input_ok = health
                 .get("r3_input")
                 .and_then(|v| v.get("ok"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !input_ok {
+                crate::append_recovery_log(
+                    app,
+                    "pre_send_health_not_ready",
+                    &format!("trigger=mcp_send_message, {}", crate::format_page_diag_summary(&health)),
+                );
+                if let Some(reload_res) =
+                    crate::try_recover_session_from_server_error(app, &session, "pre_send_server_error", &health).await
+                {
+                    if reload_res.executed && reload_res.ready {
+                        if let Ok(rechecked) = run_bridge_action(&session, "check_health", &json!({}), 5000).await {
+                            health = rechecked;
+                            if let Some(ch2) = health.get("challenge") {
+                                if evaluate_challenge_from_bridge_value(app, ch2) {
+                                    return jsonrpc_tool_text(
+                                        id,
+                                        safety::challenge_gate_status().format_mcp_error(),
+                                        true,
+                                    );
+                                }
+                            }
+                            input_ok = health
+                                .get("r3_input")
+                                .and_then(|v| v.get("ok"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        }
+                    }
+                }
+            }
+            if !input_ok {
+                let err_kind = health
+                    .get("page_diag")
+                    .and_then(|d| d.get("page_error_kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none");
+                if err_kind == "http_5xx" || err_kind == "chrome_error" {
+                    let status_note = health
+                        .get("page_diag")
+                        .and_then(|d| d.get("http_status"))
+                        .and_then(|v| v.as_u64())
+                        .map(|s| format!("HTTP {}", s))
+                        .unwrap_or_else(|| err_kind.to_string());
+                    return jsonrpc_tool_text(
+                        id,
+                        format!(
+                            "{} セッション画面がサーバー／通信エラー（{}）の状態のため未送信で中断しました。自動再読み込みで復旧できなかったか再試行クールダウン中です。セッション画面を開いて再読み込みをお試しください。",
+                            provider_name, status_note
+                        ),
+                        true,
+                    );
+                }
                 return jsonrpc_tool_text(
                     id,
                     format!(

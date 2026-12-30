@@ -483,6 +483,14 @@ pub struct UsageLimitInfo {
     pub remaining_percent: Option<u32>,
     pub reset_text: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_cache_fallback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fetch_skipped: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_avatar_name() -> String {
@@ -3559,6 +3567,8 @@ async fn get_usage_limit(
         remaining_percent,
         reset_text,
         updated_at: now_str.clone(),
+        from_cache_fallback: false,
+        fetch_skipped: false,
     };
 
     if info.used_percent.is_some() || info.remaining_percent.is_some() {
@@ -3587,13 +3597,28 @@ async fn get_usage_limit(
         return Ok(info);
     }
 
+    let is_explicit_login = res
+        .get("is_explicit_login")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let challenge_detected = res
+        .get("challenge_detected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let intentional_skip = is_usage_limit_intentional_skip(
+        debug_trace,
+        is_explicit_login,
+        challenge_detected,
+        safety::is_challenge_blocked(),
+    );
+
     if force {
         append_recovery_log(
             &app,
             "usage_limit_trace",
             &format!(
-                "force={}, visible={}, passive={}, trace={}, result=no_percent_fallback_to_prev",
-                force, is_session_visible, passive_only, debug_trace
+                "force={}, visible={}, passive={}, trace={}, intentional_skip={}, result=no_percent_fallback_to_prev",
+                force, is_session_visible, passive_only, debug_trace, intentional_skip
             ),
         );
     }
@@ -3603,11 +3628,15 @@ async fn get_usage_limit(
         if prev.used_percent.is_some() || prev.remaining_percent.is_some() {
             if prev.reset_text.contains("mp4") || prev.reset_text.contains("KB") {
                 prev.reset_text = "".to_string();
-                let fixed = prev.clone();
+                let mut fixed = prev.clone();
+                fixed.from_cache_fallback = false;
+                fixed.fetch_skipped = false;
                 update_config_internal(&app, |cfg| {
                     cfg.last_limit_info = Some(fixed);
                 });
             }
+            prev.fetch_skipped = intentional_skip;
+            prev.from_cache_fallback = force && !intentional_skip;
             return Ok(prev);
         }
     }
@@ -3619,6 +3648,8 @@ async fn get_usage_limit(
         remaining_percent: None,
         reset_text: "セッション画面の[設定>一般]で同期".to_string(),
         updated_at: now_str,
+        from_cache_fallback: false,
+        fetch_skipped: intentional_skip,
     };
     Ok(fallback)
 }
@@ -3814,6 +3845,304 @@ async fn force_resume_after_challenge(app: AppHandle) -> Result<ChallengeResumeR
         message: "確認画面停止を強制解除しました。セッション画面が正常な状態かご確認ください。".to_string(),
         state: cleared,
     })
+}
+
+const SERVER_ERROR_AUTO_RELOAD_COOLDOWN_SECS: u64 = 60;
+static LAST_SERVER_ERROR_AUTO_RELOAD_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServerErrorReloadDecision {
+    Reload { error_kind: String },
+    Skip(&'static str),
+}
+
+pub(crate) fn is_browser_error_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("chrome-error://")
+        || lower.starts_with("edge-error://")
+        || lower.starts_with("about:neterror")
+}
+
+/// 利用枠取得が意図的スキップ（生成中・可視中・ダイアログ表示中・ログイン画面・チャレンジ中）かを判定する。
+/// 意図的スキップ時は連続失敗カウントを増やさず、不要な自動リロードを防ぐ (Issue #161)。
+pub(crate) fn is_usage_limit_intentional_skip(
+    debug_trace: &str,
+    is_explicit_login: bool,
+    challenge_detected: bool,
+    challenge_blocked: bool,
+) -> bool {
+    if is_explicit_login || challenge_detected || challenge_blocked {
+        return true;
+    }
+    let t = debug_trace.trim();
+    t.starts_with("guard_skip(")
+        || t.starts_with("aborted_visible_")
+        || t.starts_with("dialog_open_fallback(")
+}
+
+/// 500 等の明確なサーバーエラー／ブラウザエラー画面に対する自動安全リロード可否を判定する (Issue #161)。
+/// 安全ガードを最優先で評価し、チャレンジ中・ログイン画面・フォアグラウンド表示中・入力欄生存時は絶対にリロードしない。
+pub(crate) fn decide_server_error_auto_reload(
+    challenge_blocked: bool,
+    health_challenged: bool,
+    session_state: &str,
+    is_explicit_login: bool,
+    input_ok: bool,
+    page_error_kind: &str,
+    is_foreground_active: bool,
+    in_cooldown: bool,
+) -> ServerErrorReloadDecision {
+    if challenge_blocked || health_challenged {
+        return ServerErrorReloadDecision::Skip("challenge_blocked");
+    }
+    if is_explicit_login || session_state == "logged_out" {
+        return ServerErrorReloadDecision::Skip("logged_out");
+    }
+    if is_foreground_active {
+        return ServerErrorReloadDecision::Skip("session_foreground_active");
+    }
+    if input_ok {
+        return ServerErrorReloadDecision::Skip("chat_input_ready");
+    }
+    if page_error_kind != "http_5xx" && page_error_kind != "chrome_error" {
+        return ServerErrorReloadDecision::Skip("not_server_error_page");
+    }
+    if in_cooldown {
+        return ServerErrorReloadDecision::Skip("cooldown_active");
+    }
+    ServerErrorReloadDecision::Reload {
+        error_kind: page_error_kind.to_string(),
+    }
+}
+
+/// `check_health` 結果から本文・クエリを一切含まない安全なページ診断文字列を組み立てる (Issue #161)。
+pub(crate) fn format_page_diag_summary(health: &serde_json::Value) -> String {
+    let provider_key = provider::current_provider().key;
+    let session_state = health
+        .get("session_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let input_ok = health
+        .get("r3_input")
+        .and_then(|v| v.get("ok"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let challenged = health
+        .get("challenge")
+        .and_then(|v| v.get("detected"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let diag = health.get("page_diag");
+    let url_path = diag
+        .and_then(|d| d.get("url_path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    let title = diag
+        .and_then(|d| d.get("doc_title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let http_status = diag
+        .and_then(|d| d.get("http_status"))
+        .and_then(|v| v.as_u64())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let error_kind = diag
+        .and_then(|d| d.get("page_error_kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    let is_explicit_login = diag
+        .and_then(|d| d.get("is_explicit_login"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let ready_state = diag
+        .and_then(|d| d.get("ready_state"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    format!(
+        "provider={}, session_state={}, input_ok={}, challenged={}, explicit_login={}, error_kind={}, http_status={}, ready_state={}, url_path={}, title={}",
+        provider_key,
+        session_state,
+        input_ok,
+        challenged,
+        is_explicit_login,
+        error_kind,
+        http_status,
+        ready_state,
+        url_path,
+        title
+    )
+}
+
+/// 5xx / ブラウザエラー画面検知時に 1 回限定の安全リロードを実行する (Issue #161)。
+pub(crate) async fn try_recover_session_from_server_error(
+    app: &AppHandle,
+    session: &WebviewWindow,
+    reason_prefix: &str,
+    health: &serde_json::Value,
+) -> Option<SessionReloadResult> {
+    let health_challenged = health
+        .get("challenge")
+        .and_then(|v| v.get("detected"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let session_state = health
+        .get("session_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ready");
+    let input_ok = health
+        .get("r3_input")
+        .and_then(|v| v.get("ok"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let diag = health.get("page_diag");
+    let is_explicit_login = diag
+        .and_then(|d| d.get("is_explicit_login"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let page_error_kind = diag
+        .and_then(|d| d.get("page_error_kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+
+    let is_visible = session.is_visible().unwrap_or(false);
+    let is_minimized = session.is_minimized().unwrap_or(false);
+    let is_focused = session.is_focused().unwrap_or(false);
+    let is_fg = is_session_foreground_active(is_visible, is_minimized, is_focused, false);
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last_secs = LAST_SERVER_ERROR_AUTO_RELOAD_EPOCH_SECS.load(Ordering::Acquire);
+    let in_cooldown = last_secs > 0 && now_secs.saturating_sub(last_secs) < SERVER_ERROR_AUTO_RELOAD_COOLDOWN_SECS;
+
+    match decide_server_error_auto_reload(
+        safety::is_challenge_blocked(),
+        health_challenged,
+        session_state,
+        is_explicit_login,
+        input_ok,
+        page_error_kind,
+        is_fg,
+        in_cooldown,
+    ) {
+        ServerErrorReloadDecision::Skip(skip_reason) => {
+            if page_error_kind == "http_5xx" || page_error_kind == "chrome_error" {
+                append_recovery_log(
+                    app,
+                    "server_error_auto_reload_skipped",
+                    &format!(
+                        "reason={}, skip={}, {}",
+                        reason_prefix,
+                        skip_reason,
+                        format_page_diag_summary(health)
+                    ),
+                );
+            }
+            None
+        }
+        ServerErrorReloadDecision::Reload { error_kind } => {
+            LAST_SERVER_ERROR_AUTO_RELOAD_EPOCH_SECS.store(now_secs, Ordering::Release);
+            append_recovery_log(
+                app,
+                "server_error_auto_reload_trigger",
+                &format!(
+                    "reason={}, {}",
+                    reason_prefix,
+                    format_page_diag_summary(health)
+                ),
+            );
+            let full_reason = format!("{}({})", reason_prefix, error_kind);
+            match reload_session_internal(app.clone(), full_reason, false, false).await {
+                Ok(res) => Some(res),
+                Err(e) => {
+                    append_recovery_log(
+                        app,
+                        "server_error_auto_reload_error",
+                        &format!("reason={}, err={}", reason_prefix, e),
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+async fn run_startup_session_health_and_recovery(app: &AppHandle, session: &WebviewWindow) {
+    let mut health_opt: Option<serde_json::Value> = None;
+    for attempt in 0..2 {
+        match run_bridge_action(session, "check_health", &serde_json::json!({}), 6000).await {
+            Ok(val) => {
+                let input_ok = val
+                    .get("r3_input")
+                    .and_then(|v| v.get("ok"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ready_state = val
+                    .get("page_diag")
+                    .and_then(|d| d.get("ready_state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("complete");
+                let error_kind = val
+                    .get("page_diag")
+                    .and_then(|d| d.get("page_error_kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none");
+                let should_break =
+                    input_ok || error_kind != "none" || ready_state == "complete" || attempt == 1;
+                health_opt = Some(val);
+                if should_break {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            Err(e) => {
+                let current_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+                if is_browser_error_url(&current_url) {
+                    health_opt = Some(serde_json::json!({
+                        "session_state": "error",
+                        "challenge": { "detected": false },
+                        "r3_input": { "ok": false },
+                        "page_diag": {
+                            "url_path": current_url,
+                            "doc_title": "",
+                            "ready_state": "complete",
+                            "http_status": serde_json::Value::Null,
+                            "is_explicit_login": false,
+                            "page_error_kind": "chrome_error"
+                        }
+                    }));
+                    break;
+                }
+                append_recovery_log(
+                    app,
+                    "startup_session_health_err",
+                    &format!("attempt={}, err={}", attempt + 1, e),
+                );
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            }
+        }
+    }
+
+    if let Some(health) = health_opt {
+        append_recovery_log(app, "startup_session_health", &format_page_diag_summary(&health));
+        if let Some(ch) = health.get("challenge") {
+            if evaluate_challenge_from_bridge_value(app, ch) {
+                return;
+            }
+        }
+        let session_state = health
+            .get("session_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ready");
+        if session_state == "logged_out" {
+            SESSION_WAS_LOGGED_OUT.store(true, Ordering::Release);
+            return;
+        }
+        let _ = try_recover_session_from_server_error(app, session, "startup_server_error", &health).await;
+    }
 }
 
 async fn verify_and_report_bridge_contract(app: &AppHandle, session: &WebviewWindow, context: &str) {
@@ -4666,6 +4995,28 @@ async fn reload_session_internal(
         });
     }
 
+    let is_server_error_reload = reason_str.starts_with("startup_server_error")
+        || reason_str.starts_with("pre_send_server_error");
+    let before_is_browser_err = is_browser_error_url(&before_url);
+
+    if !is_force && !is_server_error_reload && !before_is_browser_err && SESSION_WAS_LOGGED_OUT.load(Ordering::Acquire) {
+        append_recovery_log(
+            &app,
+            "reload_skipped",
+            &format!("reason={}, guard=session_logged_out, url={}", reason_str, before_url),
+        );
+        return Ok(SessionReloadResult {
+            executed: false,
+            success: false,
+            reason: reason_str,
+            skipped_reason: Some("session_logged_out".to_string()),
+            before_url: before_url.clone(),
+            after_url: before_url,
+            url_matched: true,
+            ready: false,
+        });
+    }
+
     if !is_force {
         let is_visible = session.is_visible().unwrap_or(false);
         let is_minimized = session.is_minimized().unwrap_or(false);
@@ -4691,86 +5042,90 @@ async fn reload_session_internal(
             });
         }
 
-        match run_bridge_action(&session, "inspect_reload_safety", &serde_json::json!({}), 3000).await {
-            Ok(val) => {
-                let doc_has_focus = val
-                    .get("hasFocus")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if is_session_foreground_active(is_visible, is_minimized, is_focused, doc_has_focus)
-                {
+        // WebView2 のブラウザエラーページ (chrome-error:// 等) かつ非表示時は下書き・生成中が存在し得ないため
+        // inspect_reload_safety 不可による足止めを回避して初期 URL へ安全復帰する (Issue #161)
+        if !(before_is_browser_err && !is_visible) {
+            match run_bridge_action(&session, "inspect_reload_safety", &serde_json::json!({}), 3000).await {
+                Ok(val) => {
+                    let doc_has_focus = val
+                        .get("hasFocus")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if is_session_foreground_active(is_visible, is_minimized, is_focused, doc_has_focus)
+                    {
+                        append_recovery_log(
+                            &app,
+                            "reload_skipped",
+                            &format!(
+                                "reason={}, guard=session_visible, doc_has_focus=true, url={}",
+                                reason_str, before_url
+                            ),
+                        );
+                        return Ok(SessionReloadResult {
+                            executed: false,
+                            success: false,
+                            reason: reason_str,
+                            skipped_reason: Some("session_visible".to_string()),
+                            before_url: before_url.clone(),
+                            after_url: before_url,
+                            url_matched: true,
+                            ready: false,
+                        });
+                    }
+                    if !allow_stale_generating_override
+                        && val.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false)
+                    {
+                        append_recovery_log(
+                            &app,
+                            "reload_skipped",
+                            &format!("reason={}, guard=session_generating, url={}", reason_str, before_url),
+                        );
+                        return Ok(SessionReloadResult {
+                            executed: false,
+                            success: false,
+                            reason: reason_str,
+                            skipped_reason: Some("session_generating".to_string()),
+                            before_url: before_url.clone(),
+                            after_url: before_url,
+                            url_matched: true,
+                            ready: false,
+                        });
+                    }
+                    if val.get("hasDraft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        append_recovery_log(
+                            &app,
+                            "reload_skipped",
+                            &format!("reason={}, guard=session_draft_present, url={}", reason_str, before_url),
+                        );
+                        return Ok(SessionReloadResult {
+                            executed: false,
+                            success: false,
+                            reason: reason_str,
+                            skipped_reason: Some("session_draft_present".to_string()),
+                            before_url: before_url.clone(),
+                            after_url: before_url,
+                            url_matched: true,
+                            ready: false,
+                        });
+                    }
+                }
+                Err(err) => {
                     append_recovery_log(
                         &app,
                         "reload_skipped",
-                        &format!(
-                            "reason={}, guard=session_visible, doc_has_focus=true, url={}",
-                            reason_str, before_url
-                        ),
+                        &format!("reason={}, guard=safety_check_unavailable ({}), url={}", reason_str, err, before_url),
                     );
                     return Ok(SessionReloadResult {
                         executed: false,
                         success: false,
                         reason: reason_str,
-                        skipped_reason: Some("session_visible".to_string()),
+                        skipped_reason: Some("safety_check_unavailable".to_string()),
                         before_url: before_url.clone(),
                         after_url: before_url,
                         url_matched: true,
                         ready: false,
                     });
                 }
-                if !allow_stale_generating_override
-                    && val.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false)
-                {
-                    append_recovery_log(
-                        &app,
-                        "reload_skipped",
-                        &format!("reason={}, guard=session_generating, url={}", reason_str, before_url),
-                    );
-                    return Ok(SessionReloadResult {
-                        executed: false,
-                        success: false,
-                        reason: reason_str,
-                        skipped_reason: Some("session_generating".to_string()),
-                        before_url: before_url.clone(),
-                        after_url: before_url,
-                        url_matched: true,
-                        ready: false,
-                    });
-                }
-                if val.get("hasDraft").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    append_recovery_log(
-                        &app,
-                        "reload_skipped",
-                        &format!("reason={}, guard=session_draft_present, url={}", reason_str, before_url),
-                    );
-                    return Ok(SessionReloadResult {
-                        executed: false,
-                        success: false,
-                        reason: reason_str,
-                        skipped_reason: Some("session_draft_present".to_string()),
-                        before_url: before_url.clone(),
-                        after_url: before_url,
-                        url_matched: true,
-                        ready: false,
-                    });
-                }
-            }
-            Err(err) => {
-                append_recovery_log(
-                    &app,
-                    "reload_skipped",
-                    &format!("reason={}, guard=safety_check_unavailable ({}), url={}", reason_str, err, before_url),
-                );
-                return Ok(SessionReloadResult {
-                    executed: false,
-                    success: false,
-                    reason: reason_str,
-                    skipped_reason: Some("safety_check_unavailable".to_string()),
-                    before_url: before_url.clone(),
-                    after_url: before_url,
-                    url_matched: true,
-                    ready: false,
-                });
             }
         }
     }
@@ -4785,10 +5140,10 @@ async fn reload_session_internal(
     if is_force {
         POST_LOGIN_AUTO_RETURN_COUNT.store(0, Ordering::Release);
     }
-    // 手動リロード時に Google 本人確認後の myaccount.google.com 等（本ドメイン外）へ留まっている場合は、
-    // プロバイダの開始 URL（https://gemini.google.com/app 等）へ明示的に戻す
+    // 手動リロード時の本ドメイン外復帰、またはブラウザエラーページ (chrome-error://) からの安全復帰時は
+    // プロバイダの開始 URL へ明示的に戻す
     let mut expected_target_url = before_url.clone();
-    if is_force && !is_on_provider_primary_domain(&before_url, spec) {
+    if before_is_browser_err || (is_force && !is_on_provider_primary_domain(&before_url, spec)) {
         let cfg = load_config_internal(&app);
         let home_url = resolve_session_start_url_for_spec(&cfg, spec);
         append_recovery_log(
@@ -4823,6 +5178,30 @@ async fn reload_session_internal(
         .unwrap_or(false);
     let mut after_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
     let mut url_matched = is_same_chat_url(&expected_target_url, &after_url);
+
+    // 5xx サーバーエラー自動リロードで同一 URL の再読み込みだけでは復旧しなかった場合（破損スレッド URL 等）は
+    // 1 回だけプロバイダ開始 URL へフォールバック遷移して復旧を試みる (Issue #161)
+    if !final_ready && is_server_error_reload {
+        let cfg = load_config_internal(&app);
+        let home_url = resolve_session_start_url_for_spec(&cfg, spec);
+        if !is_same_chat_url(&home_url, &after_url) {
+            append_recovery_log(
+                &app,
+                "reload_server_error_fallback_home",
+                &format!("reason={}, after_url={}, target={}", reason_str, after_url, home_url),
+            );
+            if let Ok(parsed_home) = home_url.parse::<tauri::Url>() {
+                if session.navigate(parsed_home).is_ok() {
+                    final_ready = wait_for_chat_ready(&session, Some(&home_url), 15000, true)
+                        .await
+                        .unwrap_or(false);
+                    after_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+                    expected_target_url = home_url;
+                    url_matched = is_same_chat_url(&expected_target_url, &after_url);
+                }
+            }
+        }
+    }
 
     if !url_matched && expected_target_url.starts_with("https://") {
         append_recovery_log(
@@ -8426,12 +8805,14 @@ pub fn run() {
                 });
             }
 
-            // セッションウィンドウをバックグラウンドで先行初期化＋12メソッド契約検証
+            // セッションウィンドウをバックグラウンドで先行初期化＋12メソッド契約検証＋起動時5xxヘルス診断 (Issue #161)
             if let Ok(session_win) = ensure_session_window(handle) {
                 let app_for_contract = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(4)).await;
                     verify_and_report_bridge_contract(&app_for_contract, &session_win, "startup").await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    run_startup_session_health_and_recovery(&app_for_contract, &session_win).await;
                 });
             }
 
@@ -9005,6 +9386,8 @@ mod tests {
             remaining_percent: Some(58),
             reset_text: "1週間の上限".to_string(),
             updated_at: "2026-11-12 22:00:00".to_string(),
+            from_cache_fallback: false,
+            fetch_skipped: false,
         };
         let mut lim2 = lim1.clone();
         lim2.updated_at = "2026-11-12 22:02:00".to_string();
@@ -10259,5 +10642,90 @@ mod tests {
         assert!(!is_valid_thread_id("../settings"));
         assert!(!is_valid_thread_id("id/with/slash"));
         assert!(!is_valid_thread_id("id with space"));
+    }
+
+    #[test]
+    fn test_issue161_server_error_auto_reload_guard_priority_and_logged_out_isolation() {
+        // 1. 最優先ガード: ChallengeGate / health_challenged 中は 5xx でも絶対にリロードしない
+        assert_eq!(
+            decide_server_error_auto_reload(true, false, "error", false, false, "http_5xx", false, false),
+            ServerErrorReloadDecision::Skip("challenge_blocked")
+        );
+        assert_eq!(
+            decide_server_error_auto_reload(false, true, "error", false, false, "http_5xx", false, false),
+            ServerErrorReloadDecision::Skip("challenge_blocked")
+        );
+
+        // 2. 第2優先ガード: 明示ログイン画面・logged_out は 5xx が混在していても絶対にリロードしない
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "logged_out", false, false, "http_5xx", false, false),
+            ServerErrorReloadDecision::Skip("logged_out")
+        );
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "error", true, false, "http_5xx", false, false),
+            ServerErrorReloadDecision::Skip("logged_out")
+        );
+
+        // 3. フォアグラウンド表示中・チャット入力欄生存中・非エラー画面・クールダウン中はリロードしない
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "error", false, false, "http_5xx", true, false),
+            ServerErrorReloadDecision::Skip("session_foreground_active")
+        );
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "ready", false, true, "http_5xx", false, false),
+            ServerErrorReloadDecision::Skip("chat_input_ready")
+        );
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "ready", false, false, "none", false, false),
+            ServerErrorReloadDecision::Skip("not_server_error_page")
+        );
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "error", false, false, "http_5xx", false, true),
+            ServerErrorReloadDecision::Skip("cooldown_active")
+        );
+
+        // 4. すべての安全ガードを通過した http_5xx / chrome_error のみリロード許可
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "error", false, false, "http_5xx", false, false),
+            ServerErrorReloadDecision::Reload {
+                error_kind: "http_5xx".to_string()
+            }
+        );
+        assert_eq!(
+            decide_server_error_auto_reload(false, false, "error", false, false, "chrome_error", false, false),
+            ServerErrorReloadDecision::Reload {
+                error_kind: "chrome_error".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_issue161_usage_limit_intentional_skip_and_cache_fallback_serde() {
+        // 意図的スキップ・ログイン画面・チャレンジ中は失敗カウント対象外
+        assert!(is_usage_limit_intentional_skip("guard_skip(passive=false,gen=true):cached", false, false, false));
+        assert!(is_usage_limit_intentional_skip("aborted_visible_limit_wait:cached", false, false, false));
+        assert!(is_usage_limit_intentional_skip("dialog_open_fallback(snap=test):cached", false, false, false));
+        assert!(is_usage_limit_intentional_skip("no_settings_btn(err=none):empty", true, false, false));
+        assert!(is_usage_limit_intentional_skip("no_settings_btn(err=none):empty", false, true, false));
+        assert!(is_usage_limit_intentional_skip("no_settings_btn(err=http_5xx):empty", false, false, true));
+
+        // 500 等で設定ボタン不在・モーダル未取得は実失敗扱い（カウント対象）
+        assert!(!is_usage_limit_intentional_skip("no_settings_btn(err=http_5xx,status=500):empty", false, false, false));
+        assert!(!is_usage_limit_intentional_skip("modal_no_limit(general=false):empty", false, false, false));
+
+        // ブラウザエラー URL 判定
+        assert!(is_browser_error_url("chrome-error://chromewebdata/"));
+        assert!(is_browser_error_url("edge-error://edgewebdata/"));
+        assert!(is_browser_error_url("about:neterror?e=dnsNotFound"));
+        assert!(!is_browser_error_url("https://muse.ai/?__pwa=1"));
+
+        // 旧 gadget_config.json からの後方互換デシリアライズ確認
+        let legacy_json = r#"{"plan_name":"無料プラン","used_percent":97,"remaining_percent":3,"reset_text":"","updated_at":"2026-12-30 14:30"}"#;
+        let parsed: UsageLimitInfo = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.from_cache_fallback);
+        assert!(!parsed.fetch_skipped);
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("from_cache_fallback"));
+        assert!(!serialized.contains("fetch_skipped"));
     }
 }

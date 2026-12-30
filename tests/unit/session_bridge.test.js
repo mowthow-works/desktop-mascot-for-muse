@@ -1328,4 +1328,31 @@ describe('bridge_core.js + muse_adapter.js DOM Scraping & Guardrails Suite', () 
       globalThis.fetch = origFetch;
     }
   });
+
+  it('Issue #161: checkHealth が 500 サーバーエラー画面を error/http_5xx として検知し、明示的なログイン画面やチャレンジ画面と確実に分離すること', async () => {
+    // 1. HTTP 500 エラー画面（入力欄なし・ログインフォームなし）
+    document.title = '500 Internal Server Error';
+    document.body.innerHTML = `<main><h1>500</h1><p>Internal Server Error</p></main>`;
+    const errHealth = await window.__MASCOT_BRIDGE__.checkHealth();
+    expect(errHealth.session_state).toBe('error');
+    expect(errHealth.r3_input.ok).toBe(false);
+    expect(errHealth.page_diag.page_error_kind).toBe('http_5xx');
+    expect(errHealth.page_diag.is_explicit_login).toBe(false);
+
+    // 2. 明示的なログイン画面（500 という文字が含まれてもログイン画面が優先され logged_out / none になること）
+    document.title = 'Muse にログイン';
+    document.body.innerHTML = `<main><input type="password" /><button>ログイン</button><p>500 Internal Server Error</p></main>`;
+    const loginHealth = await window.__MASCOT_BRIDGE__.checkHealth();
+    expect(loginHealth.session_state).toBe('logged_out');
+    expect(loginHealth.page_diag.is_explicit_login).toBe(true);
+    expect(loginHealth.page_diag.page_error_kind).toBe('none');
+
+    // 3. チャット入力欄が正常に存在する場合は http_5xx 誤爆しないこと
+    document.title = 'Muse';
+    document.body.innerHTML = `<main><textarea placeholder="メッセージ"></textarea><p>500 Internal Server Error のログ調査</p></main>`;
+    const okHealth = await window.__MASCOT_BRIDGE__.checkHealth();
+    expect(okHealth.session_state).toBe('ready');
+    expect(okHealth.r3_input.ok).toBe(true);
+    expect(okHealth.page_diag.page_error_kind).toBe('none');
+  });
 });

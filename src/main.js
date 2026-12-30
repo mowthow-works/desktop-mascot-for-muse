@@ -6615,13 +6615,19 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
   }
 
   let fetchedValid = false;
+  let fetchSkipped = false;
+  let fromCacheFallback = false;
   try {
     const limit = await invoke('get_usage_limit', { forceRefresh });
     if (limit) {
+      fetchSkipped = limit.fetch_skipped === true;
+      fromCacheFallback = limit.from_cache_fallback === true;
       planBadge.textContent = limit.plan_name || '無料プラン';
 
       if (limit.remaining_percent !== null && limit.remaining_percent !== undefined) {
-        fetchedValid = true;
+        if (!fetchSkipped && !fromCacheFallback) {
+          fetchedValid = true;
+        }
         const pct = limit.remaining_percent;
         limitPercentText.textContent = `残 ${pct}%`;
         limitProgressBar.style.width = `${pct}%`;
@@ -6657,7 +6663,7 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
           }
         }
       } else {
-        if (limit.used_percent !== null && limit.used_percent !== undefined) {
+        if (!fetchSkipped && !fromCacheFallback && limit.used_percent !== null && limit.used_percent !== undefined) {
           fetchedValid = true;
         }
         // すでに有効なパーセントが表示されている場合は '--%' で消さず維持
@@ -6681,7 +6687,9 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
     console.warn('loadUsageLimit error:', err);
   }
 
-  if (fetchedValid) {
+  if (fetchSkipped) {
+    // 意図的なスキップ（生成中・可視中・ログアウト・チャレンジ中等）は失敗カウントもリセットも行わない
+  } else if (fetchedValid) {
     if (consecutiveUsageLimitFailures > 0 || options.allowDuringReload) {
       invoke('log_session_recovery_event', {
         event: 'usage_limit_refetch_ok',
@@ -6694,11 +6702,12 @@ async function loadUsageLimit(forceRefresh = false, options = {}) {
     consecutiveUsageLimitFailures += 1;
     console.warn('[SessionRecovery] forced usage limit fetch failed', {
       consecutiveUsageLimitFailures,
-      hasAttemptedFallbackReloadInEpisode
+      hasAttemptedFallbackReloadInEpisode,
+      fromCacheFallback
     });
     invoke('log_session_recovery_event', {
       event: 'usage_limit_fetch_failed',
-      detail: `consecutive=${consecutiveUsageLimitFailures}, fallback_used=${hasAttemptedFallbackReloadInEpisode}`
+      detail: `consecutive=${consecutiveUsageLimitFailures}, fallback_used=${hasAttemptedFallbackReloadInEpisode}, from_cache_fallback=${fromCacheFallback}`
     }).catch(() => {});
 
     if (

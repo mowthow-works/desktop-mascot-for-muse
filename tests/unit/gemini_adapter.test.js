@@ -386,4 +386,25 @@ describe('bridge_core.js + gemini_adapter.js Stage 3 Suite (Issue #97)', () => {
     bridge.cleanup('nonce-new');
     expect(document.title).toBe('会話タイトル - Google Gemini');
   });
+
+  it('Issue #161: Gemini checkHealth が 500 サーバーエラーとログイン画面・通常画面を Muse DOM 非依存で分離判定すること', async () => {
+    // 1. Gemini 本ドメインでの 500 サーバーエラー画面
+    document.title = '500 Internal Server Error';
+    document.body.innerHTML = `<main><h1>500</h1><p>Internal Server Error</p></main>`;
+    const bridge500 = mountGeminiBridge('https://gemini.google.com/app');
+    const errHealth = await bridge500.checkHealth();
+    expect(errHealth.session_state).toBe('error');
+    expect(errHealth.r3_input.ok).toBe(false);
+    expect(errHealth.page_diag.page_error_kind).toBe('http_5xx');
+    expect(errHealth.page_diag.is_explicit_login).toBe(false);
+
+    // 2. Gemini の未ログイン画面（ログインボタンあり）は 500 扱いせず logged_out を維持
+    document.title = 'Google Gemini';
+    document.body.innerHTML = `<header><a href="https://accounts.google.com/ServiceLogin">ログイン</a></header><main><p>500 Internal Server Error</p></main>`;
+    const bridgeLogin = mountGeminiBridge('https://gemini.google.com/app');
+    const loginHealth = await bridgeLogin.checkHealth();
+    expect(loginHealth.session_state).toBe('logged_out');
+    expect(loginHealth.page_diag.is_explicit_login).toBe(true);
+    expect(loginHealth.page_diag.page_error_kind).toBe('none');
+  });
 });
