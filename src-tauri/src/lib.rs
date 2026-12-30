@@ -20,6 +20,7 @@ mod safety;
 pub mod speech_core;
 pub mod speech_host;
 mod stage_bridge;
+mod stage_push_client;
 mod tray_icon;
 
 const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
@@ -8058,6 +8059,20 @@ pub fn run() {
             let launch_other_label = format!("{} マスコットを起動", spec.other_provider_label);
             let item_launch_other =
                 MenuItem::with_id(handle, "launch_other_provider", &launch_other_label, true, None::<&str>)?;
+            let item_stage_push_join = MenuItem::with_id(
+                handle,
+                "stage_push_join",
+                "🎭 AI on Stage へ参加（Push）",
+                true,
+                None::<&str>,
+            )?;
+            let item_stage_push_leave = MenuItem::with_id(
+                handle,
+                "stage_push_leave",
+                "🚪 AI on Stage から退出",
+                true,
+                None::<&str>,
+            )?;
             let open_browser_label = format!("ブラウザで {} を開く", spec.display_name);
             let open_browser = MenuItem::with_id(handle, "open_browser", &open_browser_label, true, None::<&str>)?;
             let quit = MenuItem::with_id(handle, "quit", "終了", true, None::<&str>)?;
@@ -8072,6 +8087,8 @@ pub fn run() {
                     &reload_session_item,
                     &item_resume_challenge,
                     &item_launch_other,
+                    &item_stage_push_join,
+                    &item_stage_push_leave,
                     &item_settings,
                     &item_open_mascot_devtools,
                     &item_open_session_devtools,
@@ -8097,6 +8114,9 @@ pub fn run() {
                     "toggle_app" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            if stage_push_client::is_push_running() {
+                                stage_push_client::stop_push_participation(&app_clone, "user_manual_restore").await;
+                            }
                             stage_bridge::force_exit_stage_participation(&app_clone, "user_manual_restore");
                             let _ = toggle_minimize_restore(app_clone).await;
                         });
@@ -8131,6 +8151,18 @@ pub fn run() {
                     "launch_other_provider" => {
                         let _ = launch_other_provider(app.clone());
                     }
+                    "stage_push_join" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = stage_push_client::start_push_participation(app_clone).await;
+                        });
+                    }
+                    "stage_push_leave" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            stage_push_client::stop_push_participation(&app_clone, "tray_leave").await;
+                        });
+                    }
                     "open_settings" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -8152,6 +8184,9 @@ pub fn run() {
                     "toggle_mascot" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            if stage_push_client::is_push_running() {
+                                stage_push_client::stop_push_participation(&app_clone, "user_manual_restore").await;
+                            }
                             stage_bridge::force_exit_stage_participation(&app_clone, "user_manual_restore");
                             let _ = hide_session(app_clone.clone()).await;
                             restore_mascot_window(&app_clone, true).await;
@@ -8415,6 +8450,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             stage_bridge::open_stage_stall_notice,
             stage_bridge::check_stage_drop_after_drag,
+            stage_push_client::start_stage_push_participation,
+            stage_push_client::stop_stage_push_participation,
+            stage_push_client::get_stage_push_status,
             stage_bridge::approve_and_send_stage_drop_join,
             stage_bridge::revoke_stage_drop_approvals_cmd,
             get_provider_info,
