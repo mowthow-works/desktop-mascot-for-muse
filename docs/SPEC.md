@@ -472,6 +472,7 @@ IDLE 中のセリフを、固定の `quotes.json` だけでなく Muse 本人が
 | v2.1.0 | AI on Stage 連携（公開プロフィール `get_stage_profile`・音声レンダリング `render_speech`・`stage_manifest.json` 出力・舞台参加リース）および舞台参加中の送信停滞ワンクリック起こし導線（`wake_session` 能力申告・`/internal/stage/wake_session` 専用ローカル経路・`wait_state` 構造化応答・タスクバー点滅・小窓予備導線）を追加 (Issue #145, #149) |
 | v2.1.1 | Muse MCP 送信時限定の WebView2 インプロセス CDP フォーカスエミュレート（`Emulation.setFocusEmulationEnabled`、外部デバッグポートなし・OS フォーカス非奪取・RAII 解除漏れ防止ガード・ChallengeGate 除外・ログ観測）を導入 (Issue #153) |
 | v2.2.0 | AI on Stage Push 型プロトコル（v0.2）クライアントを実装し、マスコット側から舞台参加・プレビュー立ち絵1枚同梱＋バックグラウンド差分アップロード・WAV音声付き発言投稿・ターン待機/単一試行ガード・D&D即時非表示＆自動復帰・司会閉会合図パースに対応 (Issue #160) |
+| v2.2.1 | 非表示セッション画面の 500 サーバー／通信エラー自動検知・安全ガード最優先（ChallengeGate・ログイン画面・可視・生成中・下書きを保護）の 1 回限定自動安全リロード・利用枠キャッシュフォールバック時の失敗カウント無効化修正・本文非露出の起動時／エラー時診断ログ強化および専用エラー文言を実装 (Issue #161) |
 
 ---
 
