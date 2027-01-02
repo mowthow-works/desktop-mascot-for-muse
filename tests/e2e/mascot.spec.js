@@ -2344,4 +2344,161 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
       path: 'test-results/issue139_hydrogen.png',
     });
   });
+
+  test('Issue #163: ホスティング版 AI on Stage の複数会場登録・マスク表示・A→B 切替確認ダイアログが機能すること', async ({ page }) => {
+    const rawSecretA = 'secret_token_venue_alpha_99999';
+    const rawSecretB = 'secret_token_venue_beta_88888';
+
+    await page.addInitScript(({ secretA, secretB }) => {
+      window.__MOCK_STAGE_VENUES__ = [
+        {
+          id: 'venue_a',
+          name: '会場A',
+          url: 'https://stage-a.example.com/mcp',
+          host: 'stage-a.example.com',
+          token_masked: '••••••••（設定済み）',
+        },
+      ];
+      window.__MOCK_STAGE_PUSH_STATUS__ = {
+        running: true,
+        phase: 'observer',
+        venue_id: 'venue_a',
+        venue_name: '会場A',
+        is_remote: true,
+        approval_state: 'observer_approved',
+        can_post: false,
+        can_relay: false,
+        server_leave_confirmed: null,
+        hide_single_mascot: false,
+        connection_gen: 1,
+        last_message: '「会場A」で見学中です',
+      };
+
+      const origInvoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args) => {
+        window.__TAURI_INVOKED__.push({ cmd, args });
+        if (cmd === 'list_stage_venues') {
+          return window.__MOCK_STAGE_VENUES__;
+        }
+        if (cmd === 'get_stage_push_status') {
+          return window.__MOCK_STAGE_PUSH_STATUS__;
+        }
+        if (cmd === 'parse_stage_venue_invite_cmd') {
+          const text = String(args?.rawText || '');
+          const hasB = text.includes('stage-b.example.com');
+          return {
+            name: hasB ? '会場B' : null,
+            url: hasB ? 'https://stage-b.example.com/mcp' : null,
+            host: hasB ? 'stage-b.example.com' : null,
+            token: hasB ? secretB : null,
+            warnings: [],
+          };
+        }
+        if (cmd === 'upsert_stage_venue') {
+          const rec = {
+            id: args?.id || 'venue_b',
+            name: args?.name || '会場B',
+            url: args?.url || 'https://stage-b.example.com/mcp',
+            host: 'stage-b.example.com',
+            token_masked: '••••••••（設定済み）',
+          };
+          const idx = window.__MOCK_STAGE_VENUES__.findIndex((v) => v.id === rec.id);
+          if (idx >= 0) window.__MOCK_STAGE_VENUES__[idx] = rec;
+          else window.__MOCK_STAGE_VENUES__.push(rec);
+          return rec;
+        }
+        if (cmd === 'connect_remote_stage_venue') {
+          const v = window.__MOCK_STAGE_VENUES__.find((x) => x.id === args?.venueId);
+          window.__MOCK_STAGE_PUSH_STATUS__ = {
+            running: true,
+            phase: 'awaiting_approval',
+            venue_id: args?.venueId || null,
+            venue_name: v ? v.name : null,
+            is_remote: true,
+            approval_state: 'pending',
+            can_post: false,
+            can_relay: false,
+            server_leave_confirmed: true,
+            hide_single_mascot: !!args?.hideSingleMascot,
+            connection_gen: 2,
+            last_message: `「${v ? v.name : ''}」で参加承認を待っています…`,
+          };
+          return `「ラッキー」が「${v ? v.name : ''}」へ参加申請しました`;
+        }
+        if (cmd === 'stop_stage_push_participation') {
+          window.__MOCK_STAGE_PUSH_STATUS__ = {
+            ...window.__MOCK_STAGE_PUSH_STATUS__,
+            running: false,
+            phase: 'idle',
+            approval_state: 'idle',
+          };
+          return null;
+        }
+        return origInvoke(cmd, args);
+      };
+    }, { secretA: rawSecretA, secretB: rawSecretB });
+
+    await page.goto('/settings.html');
+
+    // 1. 事前開示・保存先注意が接続中も常時表示され、会場A（トークンはマスクのみ）が表示されること
+    const section = page.locator('#stage-hosted-venues-section');
+    await expect(section).toBeVisible();
+    await expect(section).toContainText('stage_venues.json');
+    await expect(section).toContainText('参照音声ファイル本体は送信しません');
+    await expect(page.locator('#stage-venues-list')).toContainText('会場A');
+    await expect(page.locator('#stage-venues-list')).toContainText('••••••••（設定済み）');
+    await expect(page.locator('#stage-venues-list')).not.toContainText(rawSecretA);
+    await expect(page.locator('#stage-venues-list')).not.toContainText('9999');
+
+    // 2. 招待文貼り付け → 抽出 → 保存で会場Bが登録され、生トークンが一覧DOMに露出しないこと
+    await page.locator('#stage-venue-form-details summary').click();
+    await page.locator('#stage-venue-invite-paste').fill(
+      `会場名: 会場B\n接続先: https://stage-b.example.com/mcp\nAuthorization: Bearer ${rawSecretB}`
+    );
+    await page.locator('#btn-stage-parse-invite').click();
+    await expect(page.locator('#stage-venue-name-input')).toHaveValue('会場B');
+    await expect(page.locator('#stage-venue-url-input')).toHaveValue('https://stage-b.example.com/mcp');
+    await expect(page.locator('#stage-venue-token-input')).toHaveValue(rawSecretB);
+    // 抽出後は平文トークンが招待文欄から即消去されること
+    await expect(page.locator('#stage-venue-invite-paste')).toHaveValue('');
+
+    await page.locator('#btn-stage-venue-save').click();
+    await expect(page.locator('#stage-venues-list')).toContainText('会場B');
+    await expect(page.locator('#stage-venues-list')).toContainText('••••••••（設定済み）');
+    await expect(page.locator('#stage-venues-list')).not.toContainText(rawSecretB);
+    await expect(page.locator('#stage-venues-list')).not.toContainText('8888');
+
+    // 3. 会場A接続中に会場Bへ接続 → 確認ダイアログをキャンセルすると切り替わらないこと
+    await page.locator('#stage-venue-join-message').fill('見学からお願いします');
+    await page.locator('#stage-venue-hide-mascot').check();
+
+    page.once('dialog', async (dialog) => {
+      expect(dialog.type()).toBe('confirm');
+      expect(dialog.message()).toContain('会場A');
+      expect(dialog.message()).toContain('会場B');
+      await dialog.dismiss();
+    });
+    const venueBConnectBtn = page.locator('#stage-venues-list > div', { hasText: '会場B' }).getByRole('button', { name: '🔀 切替' });
+    await venueBConnectBtn.click();
+
+    const cancelledConnectCalls = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.filter((c) => c.cmd === 'connect_remote_stage_venue')
+    );
+    expect(cancelledConnectCalls.length).toBe(0);
+
+    // 4. 確認ダイアログを OK すると connect_remote_stage_venue が会場B・ひと言・単体非表示指定付きで呼ばれること
+    page.once('dialog', async (dialog) => {
+      expect(dialog.type()).toBe('confirm');
+      await dialog.accept();
+    });
+    await venueBConnectBtn.click();
+
+    const confirmedCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'connect_remote_stage_venue' && c.args?.venueId === 'venue_b')
+    );
+    expect(confirmedCall).toBeTruthy();
+    expect(confirmedCall.args.joinMessage).toBe('見学からお願いします');
+    expect(confirmedCall.args.hideSingleMascot).toBe(true);
+    await expect(page.locator('#stage-push-status-badge')).toContainText('承認待ち');
+  });
 });

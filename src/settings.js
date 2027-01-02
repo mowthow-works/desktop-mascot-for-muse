@@ -290,6 +290,22 @@ const toggleMcpEnabled = document.getElementById('toggle-mcp-enabled');
 const toggleStageBridgeEnabled = document.getElementById('toggle-stage-bridge-enabled');
 const btnExportStageManifest = document.getElementById('btn-export-stage-manifest');
 const btnRevokeStageDropApprovals = document.getElementById('btn-revoke-stage-drop-approvals');
+const stagePushStatusBadge = document.getElementById('stage-push-status-badge');
+const stagePushStatusDetail = document.getElementById('stage-push-status-detail');
+const stageVenueJoinMessage = document.getElementById('stage-venue-join-message');
+const stageVenueHideMascot = document.getElementById('stage-venue-hide-mascot');
+const btnStagePushLeave = document.getElementById('btn-stage-push-leave');
+const btnStagePushReapply = document.getElementById('btn-stage-push-reapply');
+const stageVenuesListEl = document.getElementById('stage-venues-list');
+const stageVenueFormDetails = document.getElementById('stage-venue-form-details');
+const stageVenueInvitePaste = document.getElementById('stage-venue-invite-paste');
+const btnStageParseInvite = document.getElementById('btn-stage-parse-invite');
+const stageVenueEditId = document.getElementById('stage-venue-edit-id');
+const stageVenueNameInput = document.getElementById('stage-venue-name-input');
+const stageVenueUrlInput = document.getElementById('stage-venue-url-input');
+const stageVenueTokenInput = document.getElementById('stage-venue-token-input');
+const btnStageVenueSave = document.getElementById('btn-stage-venue-save');
+const btnStageVenueReset = document.getElementById('btn-stage-venue-reset');
 const inputMcpPort = document.getElementById('input-mcp-port');
 const inputMcpToken = document.getElementById('input-mcp-token');
 const btnRegenerateMcpToken = document.getElementById('btn-regenerate-mcp-token');
@@ -4521,6 +4537,323 @@ if (btnRevokeStageDropApprovals) {
     }
   });
 }
+
+// ==========================================
+// Issue #163: AI on Stage ホスティング版（外部会場登録・手動接続）
+// ==========================================
+let latestStagePushStatus = { running: false, phase: 'idle', venue_id: null, venue_name: null, connection_gen: 0 };
+let latestStageVenues = [];
+let latestAppliedConnectionGen = 0;
+let stageVenueOpSeq = 0;
+let stageVenueLastEditedHost = '';
+
+function extractStageUrlHostSafe(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '').trim()).hostname.toLowerCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+function formatStagePushPhaseBadge(st) {
+  if (!st) return '未接続';
+  switch (st.phase) {
+    case 'joining': return '申請中…';
+    case 'awaiting_approval': return '承認待ち';
+    case 'observer': return '見学承認（ロビー）';
+    case 'participating': return '発言可能（参加中）';
+    case 'rejected': return '拒否';
+    case 'revoked': return '承認取消 / 退出';
+    case 'closed': return '閉場';
+    case 'auth_error': return '認証エラー';
+    case 'error': return '停止（エラー）';
+    default: return '未接続';
+  }
+}
+
+function renderStagePushStatus(st) {
+  const next = st || { running: false, phase: 'idle', venue_id: null, venue_name: null, connection_gen: 0 };
+  const nextGen = Number(next.connection_gen || 0);
+  // 古い世代のスナップショットが新しいイベント状態を巻き戻さないよう破棄する
+  if (nextGen > 0 && nextGen < latestAppliedConnectionGen) {
+    return;
+  }
+  if (nextGen > latestAppliedConnectionGen) {
+    latestAppliedConnectionGen = nextGen;
+  }
+  latestStagePushStatus = next;
+  if (stagePushStatusBadge) {
+    const label = formatStagePushPhaseBadge(latestStagePushStatus);
+    stagePushStatusBadge.textContent = latestStagePushStatus.venue_name && latestStagePushStatus.phase !== 'idle'
+      ? `${latestStagePushStatus.venue_name}: ${label}`
+      : label;
+  }
+  if (stagePushStatusDetail && latestStagePushStatus.last_message) {
+    stagePushStatusDetail.textContent = latestStagePushStatus.last_message;
+  }
+  if (btnStagePushLeave) {
+    btnStagePushLeave.disabled = !latestStagePushStatus.running;
+  }
+  if (btnStagePushReapply) {
+    const canReapply = !latestStagePushStatus.running
+      && Boolean(latestStagePushStatus.venue_id)
+      && ['rejected', 'revoked', 'closed', 'auth_error', 'error'].includes(latestStagePushStatus.phase);
+    btnStagePushReapply.style.display = canReapply ? '' : 'none';
+  }
+  renderStageVenuesList(latestStageVenues);
+}
+
+function renderStageVenuesList(venues) {
+  latestStageVenues = Array.isArray(venues) ? venues : [];
+  if (!stageVenuesListEl) return;
+  stageVenuesListEl.innerHTML = '';
+  if (latestStageVenues.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'form-hint';
+    empty.textContent = '登録済みの外部会場はまだありません。下の「➕ 外部会場を登録」から招待文を貼り付けるか手入力で追加してください。';
+    stageVenuesListEl.appendChild(empty);
+    return;
+  }
+  for (const v of latestStageVenues) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.55); border:1px solid rgba(148,163,184,0.2);';
+
+    const info = document.createElement('div');
+    info.style.cssText = 'min-width:0; flex:1;';
+    const title = document.createElement('div');
+    title.style.cssText = 'font-weight:600; font-size:12.5px; color:#f8fafc;';
+    const isConnectedHere = latestStagePushStatus.running && latestStagePushStatus.venue_id === v.id;
+    title.textContent = isConnectedHere ? `● ${v.name}（接続中）` : v.name;
+
+    const meta = document.createElement('div');
+    meta.style.cssText = 'font-size:11px; color:#94a3b8; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+    meta.textContent = `${v.url}  |  トークン: ${v.token_masked}`;
+    info.appendChild(title);
+    info.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.style.cssText = 'display:flex; gap:6px; flex-shrink:0;';
+
+    const btnConnect = document.createElement('button');
+    btnConnect.type = 'button';
+    btnConnect.className = isConnectedHere ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm';
+    btnConnect.textContent = isConnectedHere ? '接続中' : (latestStagePushStatus.running ? '🔀 切替' : '🚀 参加');
+    btnConnect.disabled = isConnectedHere;
+    btnConnect.addEventListener('click', () => handleConnectStageVenue(v));
+
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'btn btn-secondary btn-sm';
+    btnEdit.textContent = '✏️ 編集';
+    btnEdit.addEventListener('click', () => {
+      if (stageVenueEditId) stageVenueEditId.value = v.id;
+      if (stageVenueNameInput) stageVenueNameInput.value = v.name;
+      if (stageVenueUrlInput) stageVenueUrlInput.value = v.url;
+      if (stageVenueTokenInput) stageVenueTokenInput.value = '';
+      stageVenueLastEditedHost = extractStageUrlHostSafe(v.url);
+      if (stageVenueFormDetails) stageVenueFormDetails.open = true;
+      showStatus(`「${v.name}」を編集中です（トークン更新時は新しいトークンを入力してください）。`, 'info');
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'btn btn-secondary btn-sm';
+    btnDel.textContent = '🗑️';
+    btnDel.title = 'この会場を削除';
+    btnDel.addEventListener('click', async () => {
+      if (!window.confirm(`外部会場「${v.name}」を登録から削除しますか？`)) return;
+      try {
+        await invoke('delete_stage_venue', { venueId: v.id });
+        await refreshStageVenuesAndStatus();
+        showStatus(`会場「${v.name}」を削除しました。`, 'success');
+      } catch (err) {
+        showStatus(`会場削除エラー: ${err}`, 'error');
+      }
+    });
+
+    actions.appendChild(btnConnect);
+    actions.appendChild(btnEdit);
+    actions.appendChild(btnDel);
+    row.appendChild(info);
+    row.appendChild(actions);
+    stageVenuesListEl.appendChild(row);
+  }
+}
+
+async function handleConnectStageVenue(venue) {
+  if (latestStagePushStatus.running && latestStagePushStatus.venue_id !== venue.id) {
+    const prevName = latestStagePushStatus.venue_name || '現在の会場';
+    const ok = window.confirm(
+      `現在接続中の「${prevName}」から退出して、「${venue.name}」へ切り替えますか？\n\n` +
+      'キャンセルすると現在の会場への接続を維持します。'
+    );
+    if (!ok) return;
+  }
+  const myOpSeq = ++stageVenueOpSeq;
+  try {
+    const joinMessage = stageVenueJoinMessage ? stageVenueJoinMessage.value.trim() : '';
+    const hideSingleMascot = Boolean(stageVenueHideMascot && stageVenueHideMascot.checked);
+    const msg = await invoke('connect_remote_stage_venue', {
+      venueId: venue.id,
+      displayName: null,
+      joinMessage: joinMessage || null,
+      hideSingleMascot,
+    });
+    if (myOpSeq === stageVenueOpSeq) {
+      showStatus(msg || `「${venue.name}」へ参加申請しました。`, 'success');
+    }
+    await refreshStageVenuesAndStatus();
+  } catch (err) {
+    if (myOpSeq === stageVenueOpSeq) {
+      showStatus(`会場接続エラー: ${err}`, 'error');
+    }
+    await refreshStageVenuesAndStatus();
+  }
+}
+
+async function refreshStageVenuesAndStatus() {
+  if (!stageVenuesListEl) return;
+  try {
+    const [venues, st] = await Promise.all([
+      invoke('list_stage_venues').catch(() => []),
+      invoke('get_stage_push_status').catch(() => null),
+    ]);
+    renderStageVenuesList(venues);
+    if (st) renderStagePushStatus(st);
+  } catch (_) {}
+}
+
+if (btnStageParseInvite) {
+  btnStageParseInvite.addEventListener('click', async () => {
+    const raw = stageVenueInvitePaste ? stageVenueInvitePaste.value.trim() : '';
+    if (!raw) {
+      showStatus('招待文を貼り付けてから抽出ボタンを押してください。', 'error');
+      return;
+    }
+    try {
+      const parsed = await invoke('parse_stage_venue_invite_cmd', { rawText: raw });
+      if (parsed && parsed.name && stageVenueNameInput) stageVenueNameInput.value = parsed.name;
+      if (parsed && parsed.url && stageVenueUrlInput) {
+        stageVenueUrlInput.value = parsed.url;
+        stageVenueLastEditedHost = extractStageUrlHostSafe(parsed.url);
+      }
+      if (parsed && parsed.token && stageVenueTokenInput) {
+        stageVenueTokenInput.value = parsed.token;
+        // 抽出後は平文トークンが招待文欄に残らないよう即クリアする
+        if (stageVenueInvitePaste) stageVenueInvitePaste.value = '';
+      }
+      const warnings = Array.isArray(parsed?.warnings) ? parsed.warnings : [];
+      if (parsed && (parsed.url || parsed.token)) {
+        const hostLabel = parsed.host ? `（ホスト: ${parsed.host}）` : '';
+        if (warnings.length > 0) {
+          showStatus(`⚠️ 抽出しました${hostLabel}。${warnings.join(' / ')}`, 'error');
+        } else {
+          showStatus(`招待文から抽出しました${hostLabel}。会場名・URL を確認して「💾 会場を保存」を押してください。`, 'success');
+        }
+      } else {
+        showStatus('HTTPS URL またはトークンを抽出できませんでした。手入力で確認してください。', 'error');
+      }
+    } catch (err) {
+      showStatus(`招待文の解析に失敗しました: ${err}`, 'error');
+    }
+  });
+}
+
+if (btnStageVenueSave) {
+  btnStageVenueSave.addEventListener('click', async () => {
+    const id = stageVenueEditId ? (stageVenueEditId.value.trim() || null) : null;
+    const name = stageVenueNameInput ? stageVenueNameInput.value.trim() : '';
+    const url = stageVenueUrlInput ? stageVenueUrlInput.value.trim() : '';
+    const token = stageVenueTokenInput ? (stageVenueTokenInput.value.trim() || null) : null;
+    try {
+      btnStageVenueSave.disabled = true;
+      const saved = await invoke('upsert_stage_venue', { id, name, url, token });
+      if (stageVenueEditId) stageVenueEditId.value = '';
+      if (stageVenueNameInput) stageVenueNameInput.value = '';
+      if (stageVenueUrlInput) stageVenueUrlInput.value = '';
+      if (stageVenueTokenInput) stageVenueTokenInput.value = '';
+      if (stageVenueInvitePaste) stageVenueInvitePaste.value = '';
+      await refreshStageVenuesAndStatus();
+      showStatus(`外部会場「${saved.name}」を保存しました。`, 'success');
+    } catch (err) {
+      showStatus(`会場保存エラー: ${err}`, 'error');
+    } finally {
+      btnStageVenueSave.disabled = false;
+    }
+  });
+}
+
+if (btnStageVenueReset) {
+  btnStageVenueReset.addEventListener('click', () => {
+    if (stageVenueEditId) stageVenueEditId.value = '';
+    if (stageVenueNameInput) stageVenueNameInput.value = '';
+    if (stageVenueUrlInput) stageVenueUrlInput.value = '';
+    if (stageVenueTokenInput) stageVenueTokenInput.value = '';
+    if (stageVenueInvitePaste) stageVenueInvitePaste.value = '';
+  });
+}
+
+if (stageVenueUrlInput) {
+  stageVenueUrlInput.addEventListener('input', () => {
+    const nextHost = extractStageUrlHostSafe(stageVenueUrlInput.value);
+    if (
+      stageVenueLastEditedHost
+      && nextHost
+      && nextHost !== stageVenueLastEditedHost
+      && stageVenueTokenInput
+      && stageVenueTokenInput.value
+    ) {
+      stageVenueTokenInput.value = '';
+      showStatus('URL のホストが変更されたため、安全のため入力中のトークンをクリアしました。新しいトークンを入力してください。', 'info');
+    }
+  });
+}
+
+if (btnStagePushLeave) {
+  btnStagePushLeave.addEventListener('click', async () => {
+    const myOpSeq = ++stageVenueOpSeq;
+    try {
+      btnStagePushLeave.disabled = true;
+      const confirmed = await invoke('stop_stage_push_participation');
+      await refreshStageVenuesAndStatus();
+      if (myOpSeq === stageVenueOpSeq) {
+        if (confirmed === false) {
+          showStatus(
+            'クライアント側の待機を停止しました（サーバーへの退出応答は未達。会場側ではタイムアウトまで在席表示が残る場合があります）。',
+            'error'
+          );
+        } else {
+          showStatus('会場から退出しました。', 'success');
+        }
+      }
+    } catch (err) {
+      if (myOpSeq === stageVenueOpSeq) {
+        showStatus(`退出エラー: ${err}`, 'error');
+      }
+    }
+  });
+}
+
+if (btnStagePushReapply) {
+  btnStagePushReapply.addEventListener('click', async () => {
+    const vid = latestStagePushStatus.venue_id;
+    const venue = latestStageVenues.find((v) => v.id === vid);
+    if (!venue) {
+      showStatus('再申請先の会場が見つかりません。会場一覧から選択してください。', 'error');
+      return;
+    }
+    await handleConnectStageVenue(venue);
+  });
+}
+
+if (typeof listen === 'function') {
+  try {
+    listen('stage:push_status', (event) => {
+      if (event && event.payload) renderStagePushStatus(event.payload);
+    });
+  } catch (_) {}
+}
+refreshStageVenuesAndStatus();
 
 async function refreshChallengeGateStatus() {
   if (!challengeGateStatusText) return;

@@ -866,6 +866,54 @@
               <p class="form-hint">マスコットを AI on Stage 上へドラッグ＆ドロップして初回承認した実行ファイルの記録（<code>stage_approved_hosts.json</code>）と、発行済みの短命トークンをすべて破棄します。次回ドロップ時は再度承認ダイアログが表示されます。</p>
             </div>
 
+            <!-- Issue #163: AI on Stage ホスティング版（外部会場登録・手動接続） -->
+            <div class="form-group full-width" id="stage-hosted-venues-section" style="margin-top: 12px; padding-top: 12px; border-top: 1px dashed rgba(255,255,255,0.14);">
+              <div class="mcp-snippet-header">
+                <label>🌐 AI on Stage ホスティング版（外部会場登録・手動接続）</label>
+                <span class="mcp-status-badge" id="stage-push-status-badge">未接続</span>
+              </div>
+              <p class="form-hint" id="stage-venue-disclosure-note">
+                起動時は外部会場へ自動接続しません。下の会場一覧から明示的に 1 会場を選んで接続してください。<br />
+                ※送信内容：見学承認後は立ち絵画像、発言許可後は返答テキストと生成音声のみ送信します（参照音声ファイル本体は送信しません）。登録情報（トークン含む）はローカル JSON（<code>stage_venues.json</code>）へ平文保存されます。このファイルを他人へ共有しないでください。
+              </p>
+              <p class="form-hint" id="stage-push-status-detail" style="margin-top:4px;"></p>
+
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin: 6px 0 10px 0;">
+                <input type="text" id="stage-venue-join-message" placeholder="任意：参加申請メッセージ（例: 見学で参加します！）" maxlength="200" style="flex:1; min-width:220px;">
+                <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; cursor:pointer;">
+                  <input type="checkbox" id="stage-venue-hide-mascot">
+                  <span>参加中は単体マスコットを隠す</span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-stage-push-leave" disabled>🚪 退出</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-stage-push-reapply" style="display:none;">🔄 再申請</button>
+              </div>
+
+              <div id="stage-venues-list" style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
+
+              <details id="stage-venue-form-details" style="background:rgba(15,23,42,0.45); border:1px solid rgba(148,163,184,0.2); border-radius:8px; padding:10px;">
+                <summary style="cursor:pointer; font-weight:600; font-size:12.5px;">➕ 外部会場を登録 / 編集・トークン更新</summary>
+                <div style="margin-top:8px; display:flex; flex-direction:column; gap:8px;">
+                  <div>
+                    <div class="mcp-snippet-header" style="margin-bottom:4px;">
+                      <label for="stage-venue-invite-paste" style="font-size:12px;">招待文を貼り付けて自動入力</label>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-stage-parse-invite">📋 招待文から抽出</button>
+                    </div>
+                    <textarea id="stage-venue-invite-paste" rows="3" placeholder="会場名・https://.../mcp・Bearer トークンを含む招待文をここに貼り付け" spellcheck="false" style="width:100%;"></textarea>
+                  </div>
+                  <input type="hidden" id="stage-venue-edit-id" value="">
+                  <div style="display:grid; grid-template-columns: 1fr 1.6fr; gap:8px;">
+                    <input type="text" id="stage-venue-name-input" placeholder="会場名（例: 友人の会場）" maxlength="48">
+                    <input type="text" id="stage-venue-url-input" placeholder="HTTPS MCP URL（例: https://stage.example.com/mcp）" spellcheck="false">
+                  </div>
+                  <div style="display:flex; gap:8px; align-items:center;">
+                    <input type="password" id="stage-venue-token-input" placeholder="個別参加トークン（編集時に変更しない場合は空欄可／ホスト変更時は必須）" autocomplete="off" spellcheck="false" style="flex:1;">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-stage-venue-save">💾 会場を保存</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-stage-venue-reset">クリア</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
             <div class="form-group full-width" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.12);">
               <div class="mcp-snippet-header">
                 <label>🛡️ 確認画面検知（ChallengeGate）緊急復帰</label>

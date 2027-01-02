@@ -10,8 +10,8 @@
 use crate::{mcp_server, provider, stage_bridge};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -20,12 +20,17 @@ use tokio::net::TcpStream;
 
 pub const PUSH_STAGE_PROTOCOL_VERSION: &str = "0.2";
 const HEARTBEAT_INTERVAL_APPROVED_SECS: u64 = 10;
+const HEARTBEAT_INTERVAL_OBSERVER_SECS: u64 = 5;
 const HEARTBEAT_INTERVAL_PENDING_MS: u64 = 500;
-const APPROVAL_WAIT_TIMEOUT_SECS: u64 = 60;
+const APPROVAL_WAIT_TIMEOUT_LOCAL_SECS: u64 = 60;
+const APPROVAL_WAIT_TIMEOUT_REMOTE_SECS: u64 = 600;
 const APPROVAL_LEASE_RENEW_INTERVAL_SECS: u64 = 10;
 const WAIT_FOR_TURN_SECS: u64 = 35;
 const MAX_PUSH_AUDIO_TOTAL_BYTES: usize = 9 * 1024 * 1024; // AI on Stage 上限 10MiB に対して余裕を持たせる
 const MAX_PUSH_AUDIO_TOTAL_MS: u64 = 58_000; // 上限 60s に対して余裕を持たせる
+const STAGE_VENUES_FILENAME: &str = "stage_venues.json";
+
+static NEXT_CONNECTION_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageConnectionTarget {
@@ -34,19 +39,110 @@ pub struct StageConnectionTarget {
     pub host: String,
     pub port: u16,
     pub path: String,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub venue_id: Option<String>,
+    #[serde(default)]
+    pub venue_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageApprovalState {
+    Idle,
+    Pending,
+    ObserverApproved,
+    SpeakerApproved,
+    Rejected,
+    Revoked,
+    Closed,
+}
+
+impl StageApprovalState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Pending => "pending",
+            Self::ObserverApproved => "observer_approved",
+            Self::SpeakerApproved => "speaker_approved",
+            Self::Rejected => "rejected",
+            Self::Revoked => "revoked",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageErrorAction {
+    RetryTransient,
+    StopPermanent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageVenueRecord {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StageVenueStore {
+    #[serde(default)]
+    pub venues: Vec<StageVenueRecord>,
+}
+
+/// UI・診断出力用の安全な会場情報（生トークンは絶対に含めない）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageVenuePublic {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub host: String,
+    pub token_masked: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ParsedStageVenueInvite {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub host: Option<String>,
+    pub token: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StagePushStatus {
     pub running: bool,
-    pub phase: String, // "idle" | "joining" | "awaiting_approval" | "participating" | "error"
+    pub phase: String, // "idle" | "joining" | "awaiting_approval" | "observer" | "participating" | "rejected" | "revoked" | "closed" | "auth_error" | "error"
     pub participant_id: Option<String>,
     pub session_id: Option<String>,
     pub last_message: Option<String>,
+    #[serde(default)]
+    pub venue_id: Option<String>,
+    #[serde(default)]
+    pub venue_name: Option<String>,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub approval_state: String,
+    #[serde(default)]
+    pub can_post: bool,
+    #[serde(default)]
+    pub can_relay: bool,
+    #[serde(default)]
+    pub server_leave_confirmed: Option<bool>,
+    #[serde(default)]
+    pub hide_single_mascot: bool,
+    #[serde(default)]
+    pub connection_gen: u64,
 }
 
 struct ActivePushHandle {
     cancel: Arc<AtomicBool>,
+    connection_gen: u64,
     status: StagePushStatus,
     target: Option<StageConnectionTarget>,
 }
@@ -55,12 +151,22 @@ impl Default for ActivePushHandle {
     fn default() -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
+            connection_gen: 0,
             status: StagePushStatus {
                 running: false,
                 phase: "idle".to_string(),
                 participant_id: None,
                 session_id: None,
                 last_message: None,
+                venue_id: None,
+                venue_name: None,
+                is_remote: false,
+                approval_state: "idle".to_string(),
+                can_post: false,
+                can_relay: false,
+                server_leave_confirmed: None,
+                hide_single_mascot: false,
+                connection_gen: 0,
             },
             target: None,
         }
@@ -70,6 +176,35 @@ impl Default for ActivePushHandle {
 fn push_state_mutex() -> &'static Mutex<ActivePushHandle> {
     static STATE: OnceLock<Mutex<ActivePushHandle>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(ActivePushHandle::default()))
+}
+
+/// 接続・会場切替・退出の非同期遷移を直列化し、A→B 切替中に C 接続が割り込んで上書きする競合を防ぐ。
+fn stage_transition_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// 現在の世代・キャンセル状態・最新権限（発言承認かつ投稿可能）がすべて揃っているか検証する。
+fn can_post_turn_with_state(
+    shared: &Mutex<(StageApprovalState, bool, bool, bool)>,
+    my_gen: u64,
+    cancel: &AtomicBool,
+) -> bool {
+    if cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
+        return false;
+    }
+    shared
+        .lock()
+        .ok()
+        .map(|g| g.0 == StageApprovalState::SpeakerApproved && g.1)
+        .unwrap_or(false)
+}
+
+fn is_current_generation(gen: u64) -> bool {
+    push_state_mutex()
+        .lock()
+        .map(|g| g.connection_gen == gen)
+        .unwrap_or(false)
 }
 
 pub fn get_push_status() -> StagePushStatus {
@@ -86,8 +221,11 @@ pub fn is_push_running() -> bool {
         .unwrap_or(false)
 }
 
-fn update_status(app: &AppHandle, f: impl FnOnce(&mut StagePushStatus)) {
+fn update_status_for_gen(app: &AppHandle, gen: u64, f: impl FnOnce(&mut StagePushStatus)) {
     let snap = if let Ok(mut g) = push_state_mutex().lock() {
+        if g.connection_gen != gen {
+            return;
+        }
         f(&mut g.status);
         Some(g.status.clone())
     } else {
@@ -96,6 +234,505 @@ fn update_status(app: &AppHandle, f: impl FnOnce(&mut StagePushStatus)) {
     if let Some(s) = snap {
         let _ = app.emit("stage:push_status", &s);
     }
+}
+
+/// トークンを UI 表示用に完全伏字化する（先頭・末尾を含め生トークンは一切返さない）。
+pub fn mask_venue_token(token: &str) -> String {
+    if token.trim().is_empty() {
+        return "(未設定)".to_string();
+    }
+    "••••••••（設定済み）".to_string()
+}
+
+/// ログ・エラー・UI 表示から参加トークンを確実に除去する。
+pub fn sanitize_error_without_token(err: &str, token: &str) -> String {
+    let t = token.trim();
+    if t.is_empty() {
+        return err.to_string();
+    }
+    err.replace(t, "[REDACTED_TOKEN]")
+}
+
+/// 外部会場から返った理由文（`rejection_reason` 等）を安全化（トークン除去・制御文字除去・長さ制限）する。
+fn sanitize_external_reason(reason: Option<String>, token: &str) -> Option<String> {
+    reason.and_then(|raw| {
+        let redacted = sanitize_error_without_token(&raw, token);
+        let cleaned: String = redacted
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        let trimmed = cleaned.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
+/// 通信先と同じ `reqwest::Url` パーサーで外部ホスティング版 AI on Stage の MCP URL を検証・正規化する。
+/// `https://` 必須・資格情報埋め込み禁止・`localhost` / ループバック IP（`127.0.0.0/8`, `::1`, 数値表記等）拒否。
+pub fn canonicalize_remote_stage_url(url: &str) -> Result<(String, String, u16, String), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("MCP URL を入力してください".to_string());
+    }
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("MCP URL に空白や改行を含めることはできません".to_string());
+    }
+    let mut parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "MCP URL の形式が不正です（https://... で入力してください）".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("外部会場の MCP URL は https:// で始まる必要があります".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("MCP URL にユーザー情報（@）を含めることはできません".to_string());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "MCP URL にホスト名がありません".to_string())?;
+    let host_unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let lower_host = host_unbracketed.to_ascii_lowercase();
+    if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+        return Err(
+            "ローカル会場は自動検出を使用してください（外部登録は公開 HTTPS ホスト用です）"
+                .to_string(),
+        );
+    }
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err(
+                "ローカル会場は自動検出を使用してください（外部登録は公開 HTTPS ホスト用です）"
+                    .to_string(),
+            );
+        }
+    }
+    let host_str = raw_host.to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if port == 0 {
+        return Err("ポート 0 は使用できません".to_string());
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        parsed.set_path("/mcp");
+    }
+    let path = parsed.path().to_string();
+    Ok((parsed.as_str().to_string(), host_str, port, path))
+}
+
+/// 外部ホスティング版 AI on Stage の MCP URL を検証する（`https://` 必須・資格情報埋め込み禁止）。
+pub fn validate_remote_stage_url(url: &str) -> Result<(String, u16, String), String> {
+    let (_, host, port, path) = canonicalize_remote_stage_url(url)?;
+    Ok((host, port, path))
+}
+
+/// 招待文テキストから会場名・HTTPS MCP URL・ホスト・個別参加トークンを抽出する。
+/// 複数 URL・複数トークン候補が混在する場合は誤抽出防止のため警告を返す。
+pub fn parse_stage_venue_invite(raw: &str) -> ParsedStageVenueInvite {
+    let mut out = ParsedStageVenueInvite::default();
+    let mut url_candidates: Vec<String> = Vec::new();
+    let mut token_candidates: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 1 行に複数 https:// がある場合もすべて収集して曖昧さを検知する
+        let mut search_from = 0usize;
+        while let Some(rel) = trimmed[search_from..].find("https://") {
+            let start = search_from + rel;
+            let cand = trimmed[start..]
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`' | ',' | '、' | '。')
+                })
+                .next()
+                .unwrap_or("")
+                .trim();
+            if validate_remote_stage_url(cand).is_ok()
+                && !url_candidates.iter().any(|u| u == cand)
+            {
+                url_candidates.push(cand.to_string());
+            }
+            search_from = start + "https://".len();
+        }
+
+        // 同一行内の全 Bearer トークン候補とラベル付きトークン候補をすべて収集する
+        let lower = trimmed.to_ascii_lowercase();
+        let mut bearer_from = 0usize;
+        while let Some(rel) = lower[bearer_from..].find("bearer ") {
+            let start = bearer_from + rel + 7;
+            let after = trimmed[start..]
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';'))
+                .next()
+                .unwrap_or("")
+                .trim();
+            if after.len() >= 12 && !token_candidates.iter().any(|t| t == after) {
+                token_candidates.push(after.to_string());
+            }
+            bearer_from = start;
+        }
+        for prefix in [
+            "トークン:",
+            "トークン：",
+            "参加トークン:",
+            "参加トークン：",
+            "token:",
+            "Token:",
+            "TOKEN:",
+        ] {
+            let mut p_from = 0usize;
+            while let Some(rel) = trimmed[p_from..].find(prefix) {
+                let start = p_from + rel + prefix.len();
+                let after = trimmed[start..]
+                    .trim_start()
+                    .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';'))
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if after.len() >= 12 && !token_candidates.iter().any(|t| t == after) {
+                    token_candidates.push(after.to_string());
+                }
+                p_from = start;
+            }
+        }
+
+        if out.name.is_none() {
+            for prefix in [
+                "会場名:",
+                "会場名：",
+                "会場:",
+                "会場：",
+                "venue:",
+                "Venue:",
+                "name:",
+                "Name:",
+            ] {
+                if let Some(pos) = trimmed.find(prefix) {
+                    let val = trimmed[pos + prefix.len()..]
+                        .trim()
+                        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+                        .trim();
+                    if !val.is_empty() && !val.starts_with("https://") {
+                        out.name = Some(val.chars().take(48).collect());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if token_candidates.is_empty() {
+        for line in raw.lines() {
+            let t = line.trim().trim_matches(|c| matches!(c, '`' | '"' | '\''));
+            if t.len() >= 24
+                && !t.contains("://")
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && !token_candidates.iter().any(|x| x == t)
+            {
+                token_candidates.push(t.to_string());
+            }
+        }
+    }
+
+    if !url_candidates.is_empty() {
+        let chosen = url_candidates
+            .iter()
+            .find(|u| u.contains("/mcp"))
+            .cloned()
+            .unwrap_or_else(|| url_candidates[0].clone());
+        if let Ok((host, _, _)) = validate_remote_stage_url(&chosen) {
+            out.host = Some(host);
+        }
+        out.url = Some(chosen);
+        if url_candidates.len() > 1 {
+            out.warnings.push(format!(
+                "複数の HTTPS URL が見つかりました（{}件）。保存前に会場名・ホスト・URL が正しいか必ず確認してください。",
+                url_candidates.len()
+            ));
+        }
+    }
+
+    if !token_candidates.is_empty() {
+        out.token = Some(token_candidates[0].clone());
+        if token_candidates.len() > 1 {
+            out.warnings.push(format!(
+                "複数のトークン候補が見つかりました（{}件）。保存前に参加トークンが正しいか必ず確認してください。",
+                token_candidates.len()
+            ));
+        }
+    }
+
+    if out.name.is_none() {
+        if let Some(ref h) = out.host {
+            out.name = Some(h.clone());
+        }
+    }
+    out
+}
+
+pub fn stage_venues_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(provider::resolve_provider_data_dir(app)?.join(STAGE_VENUES_FILENAME))
+}
+
+pub fn load_stage_venue_store_from(path: &Path) -> StageVenueStore {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return StageVenueStore::default();
+    };
+    serde_json::from_str::<StageVenueStore>(&raw).unwrap_or_default()
+}
+
+pub fn save_stage_venue_store_to(path: &Path, store: &StageVenueStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("stage_venues ディレクトリ作成失敗: {}", e))?;
+    }
+    let json = serde_json::to_string_pretty(store)
+        .map_err(|e| format!("stage_venues シリアライズ失敗: {}", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes())
+        .map_err(|e| format!("stage_venues 一時書き込み失敗: {}", e))?;
+    std::fs::rename(&tmp, path)
+        .or_else(|_| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        })
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("stage_venues 配置失敗: {}", e)
+        })
+}
+
+pub fn venue_record_to_public(rec: &StageVenueRecord) -> StageVenuePublic {
+    let host = validate_remote_stage_url(&rec.url)
+        .map(|(h, _, _)| h)
+        .unwrap_or_default();
+    StageVenuePublic {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        url: rec.url.clone(),
+        host,
+        token_masked: mask_venue_token(&rec.token),
+    }
+}
+
+/// 会場の追加または更新を行う。
+/// セキュリティ保護（Muse レビュー反映）：既存会場の URL ホストを変更する場合は、
+/// 別ホストへの旧トークン誤送信を防ぐため新しいトークンの入力を必須とする。
+pub fn upsert_stage_venue_in_store(
+    store: &mut StageVenueStore,
+    id_opt: Option<&str>,
+    name: &str,
+    url: &str,
+    token_opt: Option<&str>,
+) -> Result<StageVenuePublic, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("会場名を入力してください".to_string());
+    }
+    let clean_url = url.trim();
+    let (new_host, _, _) = validate_remote_stage_url(clean_url)?;
+    let new_token = token_opt.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    if let Some(target_id) = id_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(existing) = store.venues.iter_mut().find(|v| v.id == target_id) {
+            let old_host = validate_remote_stage_url(&existing.url)
+                .map(|(h, _, _)| h)
+                .unwrap_or_default();
+            if !old_host.eq_ignore_ascii_case(&new_host)
+                && (new_token.is_none() || new_token == Some(existing.token.as_str()))
+            {
+                return Err(
+                    "会場 URL のホストが変更されたため、別ホストへの旧トークン誤送信防止のため新しい参加トークンを入力してください"
+                        .to_string(),
+                );
+            }
+            existing.name = clean_name.to_string();
+            existing.url = clean_url.to_string();
+            if let Some(tok) = new_token {
+                existing.token = tok.to_string();
+            }
+            return Ok(venue_record_to_public(existing));
+        }
+    }
+
+    let tok = new_token.ok_or_else(|| "個別参加トークンを入力してください".to_string())?;
+    let rec = StageVenueRecord {
+        id: format!("venue_{}", uuid::Uuid::new_v4().simple()),
+        name: clean_name.to_string(),
+        url: clean_url.to_string(),
+        token: tok.to_string(),
+    };
+    let pub_rec = venue_record_to_public(&rec);
+    store.venues.push(rec);
+    Ok(pub_rec)
+}
+
+pub fn delete_stage_venue_in_store(store: &mut StageVenueStore, venue_id: &str) -> bool {
+    let before = store.venues.len();
+    store.venues.retain(|v| v.id != venue_id);
+    store.venues.len() != before
+}
+
+/// サーバー応答（`board_join` / `board_heartbeat`）から承認状態・権限・アバター要否を判定する。
+pub fn classify_stage_approval_state(
+    resp: &Value,
+) -> (StageApprovalState, Option<String>, Option<bool>, bool, bool) {
+    let can_post = resp
+        .get("permissions")
+        .and_then(|p| p.get("can_post"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let can_relay = resp
+        .get("permissions")
+        .and_then(|p| p.get("can_relay"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let avatar_needed = resp.get("avatar_needed").and_then(|b| b.as_bool());
+    let reason = resp
+        .get("rejection_reason")
+        .or_else(|| resp.get("reason"))
+        .or_else(|| resp.get("status_reason"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let explicit_status = resp
+        .get("approval_status")
+        .or_else(|| resp.get("approval_state"))
+        .or_else(|| resp.get("membership_status"))
+        .or_else(|| resp.get("venue_status"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    if let Some(st) = explicit_status.as_deref() {
+        match st {
+            "rejected" | "denied" => {
+                return (StageApprovalState::Rejected, reason, avatar_needed, false, false);
+            }
+            "revoked" | "kicked" | "removed" => {
+                return (StageApprovalState::Revoked, reason, avatar_needed, false, false);
+            }
+            "closed" | "venue_closed" | "ended" => {
+                return (StageApprovalState::Closed, reason, avatar_needed, false, false);
+            }
+            "pending" | "awaiting_approval" => {
+                return (StageApprovalState::Pending, reason, avatar_needed, false, false);
+            }
+            "observer_approved" | "approved_observer" | "observer" => {
+                let state = if can_post || can_relay {
+                    StageApprovalState::SpeakerApproved
+                } else {
+                    StageApprovalState::ObserverApproved
+                };
+                return (state, reason, avatar_needed, can_post, can_relay);
+            }
+            "speaker_approved" | "approved" | "active" => {
+                let state = if can_post || can_relay {
+                    StageApprovalState::SpeakerApproved
+                } else {
+                    StageApprovalState::ObserverApproved
+                };
+                return (state, reason, avatar_needed, can_post, can_relay);
+            }
+            _ => {}
+        }
+    }
+
+    let explicit_approved = resp
+        .get("approved")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let can_upload_avatar = resp
+        .get("permissions")
+        .and_then(|p| p.get("can_upload_avatar"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    if can_post || can_relay {
+        return (
+            StageApprovalState::SpeakerApproved,
+            reason,
+            avatar_needed,
+            can_post,
+            can_relay,
+        );
+    }
+    if explicit_approved || can_upload_avatar {
+        return (
+            StageApprovalState::ObserverApproved,
+            reason,
+            avatar_needed,
+            false,
+            false,
+        );
+    }
+
+    (StageApprovalState::Pending, reason, avatar_needed, false, false)
+}
+
+/// 通信エラー・MCP エラーが「一時断（自動復帰）」か「恒久停止（自動再試行停止）」かを分類する。
+pub fn classify_stage_error_action(err: &str) -> StageErrorAction {
+    let upper = err.to_ascii_uppercase();
+    for stop_key in [
+        "HTTP 400",
+        "HTTP 401",
+        "HTTP 403",
+        "HTTP 404",
+        "HTTP 405",
+        "HTTP 410",
+        "HTTP 422",
+        "AUTH_FAILED",
+        "UNAUTHORIZED",
+        "FORBIDDEN",
+        "TOKEN_INVALID",
+        "TOKEN_EXPIRED",
+        "TOKEN_REVOKED",
+        "SESSION_NOT_FOUND",
+        "REJECTED",
+        "APPROVAL_REJECTED",
+        "REVOKED",
+        "APPROVAL_REVOKED",
+        "KICKED",
+        "ADMIN_REMOVED",
+        "VENUE_CLOSED",
+        "STAGE_CLOSED",
+        "GENERATION_MISMATCH",
+        "STALE_GENERATION",
+        "REDIRECT_BLOCKED",
+    ] {
+        if upper.contains(stop_key) {
+            return StageErrorAction::StopPermanent;
+        }
+    }
+    StageErrorAction::RetryTransient
+}
+
+fn classify_permanent_error_phase(err: &str) -> &'static str {
+    let upper = err.to_ascii_uppercase();
+    if upper.contains("401")
+        || upper.contains("403")
+        || upper.contains("TOKEN_")
+        || upper.contains("UNAUTHORIZED")
+        || upper.contains("AUTH_FAILED")
+    {
+        return "auth_error";
+    }
+    if upper.contains("REJECTED") {
+        return "rejected";
+    }
+    if upper.contains("REVOKED") || upper.contains("KICKED") || upper.contains("ADMIN_REMOVED") {
+        return "revoked";
+    }
+    if upper.contains("CLOSED") {
+        return "closed";
+    }
+    "error"
 }
 
 /// ローカル AI on Stage の `mcp_server.json` パスを返す。
@@ -167,6 +804,9 @@ pub fn discover_local_stage_target() -> Result<StageConnectionTarget, String> {
         host,
         port,
         path: path_str,
+        is_remote: false,
+        venue_id: None,
+        venue_name: "ローカル AI on Stage".to_string(),
     })
 }
 
@@ -252,6 +892,75 @@ fn decode_http_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn remote_https_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| format!("HTTPS クライアント初期化失敗: {}", e))
+        })
+        .clone()
+}
+
+fn extract_jsonrpc_tool_result(v: &Value, tool_name: &str) -> Result<Value, String> {
+    if let Some(err_obj) = v.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("JSON-RPC error");
+        return Err(msg.to_string());
+    }
+    let result = v
+        .get("result")
+        .ok_or_else(|| format!("JSON-RPC result がありません ({})", tool_name))?;
+    if result.get("isError").and_then(|b| b.as_bool()) == Some(true) {
+        let code = result
+            .get("structuredContent")
+            .and_then(|sc| sc.get("code"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("TOOL_ERROR");
+        let msg = result
+            .get("structuredContent")
+            .and_then(|sc| sc.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| {
+                result
+                    .get("content")
+                    .and_then(|c| c.get(0))
+                    .and_then(|i| i.get("text"))
+                    .and_then(|t| t.as_str())
+            })
+            .unwrap_or("unknown tool error");
+        return Err(format!("{}: {}", code, msg));
+    }
+    Ok(result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| result.clone()))
+}
+
+fn parse_json_or_sse_body(body_str: &str) -> Result<Value, String> {
+    let trimmed = body_str.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(v);
+    }
+    for line in trimmed.lines().rev() {
+        let t = line.trim();
+        if let Some(data) = t.strip_prefix("data:") {
+            let d = data.trim();
+            if d.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<Value>(d) {
+                    return Ok(v);
+                }
+            }
+        }
+    }
+    Err("JSON-RPC 応答のパースに失敗しました".to_string())
+}
+
 async fn call_stage_mcp_tool(
     target: &StageConnectionTarget,
     tool_name: &str,
@@ -268,6 +977,57 @@ async fn call_stage_mcp_tool(
         }
     }))
     .map_err(|e| format!("JSON シリアライズ失敗: {}", e))?;
+
+    if target.is_remote {
+        let client = remote_https_client()?;
+        let token_clone = target.auth_token.clone();
+        let endpoint = target.endpoint_url.clone();
+        let tool_owned = tool_name.to_string();
+        let (status, body_text) = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            async move {
+                let resp = client
+                    .post(&endpoint)
+                    .header("Authorization", format!("Bearer {}", token_clone))
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .header("Accept", "application/json, text/event-stream")
+                    .body(body_json)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        sanitize_error_without_token(
+                            &format!("外部会場への HTTPS 接続失敗 ({}): {}", tool_owned, e),
+                            &token_clone,
+                        )
+                    })?;
+
+                let status = resp.status().as_u16();
+                if (300..400).contains(&status) {
+                    return Err(format!(
+                        "REDIRECT_BLOCKED: HTTP {} リダイレクトは資格情報保護のため拒否しました ({})",
+                        status, tool_owned
+                    ));
+                }
+                let text = resp.text().await.map_err(|e| {
+                    sanitize_error_without_token(
+                        &format!("外部会場の応答本文読込失敗 ({}): {}", tool_owned, e),
+                        &token_clone,
+                    )
+                })?;
+                Ok::<(u16, String), String>((status, text))
+            },
+        )
+        .await
+        .map_err(|_| format!("{} がタイムアウトしました（{}秒）", tool_name, timeout_secs))??;
+
+        if status >= 400 {
+            // 外部サーバーのエラー本文はトークン反射の恐れがあるためそのまま UI/ログへ流さない
+            return Err(format!("HTTP {} エラー ({})", status, tool_name));
+        }
+        let v = parse_json_or_sse_body(&body_text)?;
+        return extract_jsonrpc_tool_result(&v, tool_name)
+            .map_err(|e| sanitize_error_without_token(&e, &target.auth_token));
+    }
 
     let req_head = format!(
         "POST {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json; charset=utf-8\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -302,40 +1062,8 @@ async fn call_stage_mcp_tool(
     if status >= 400 {
         return Err(format!("HTTP {} エラー ({})", status, tool_name));
     }
-    if let Some(err_obj) = v.get("error") {
-        let msg = err_obj
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("JSON-RPC error");
-        return Err(msg.to_string());
-    }
-    let result = v
-        .get("result")
-        .ok_or_else(|| "JSON-RPC result がありません".to_string())?;
-    if result.get("isError").and_then(|b| b.as_bool()) == Some(true) {
-        let code = result
-            .get("structuredContent")
-            .and_then(|sc| sc.get("code"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("TOOL_ERROR");
-        let msg = result
-            .get("structuredContent")
-            .and_then(|sc| sc.get("message"))
-            .and_then(|m| m.as_str())
-            .or_else(|| {
-                result
-                    .get("content")
-                    .and_then(|c| c.get(0))
-                    .and_then(|i| i.get("text"))
-                    .and_then(|t| t.as_str())
-            })
-            .unwrap_or("unknown tool error");
-        return Err(format!("{}: {}", code, msg));
-    }
-    Ok(result
-        .get("structuredContent")
-        .cloned()
-        .unwrap_or_else(|| result.clone()))
+    extract_jsonrpc_tool_result(&v, tool_name)
+        .map_err(|e| sanitize_error_without_token(&e, &target.auth_token))
 }
 
 /// 発言本文から感情タグ付きセグメント（`(emotion, text)`）を抽出する。
@@ -582,40 +1310,124 @@ pub async fn start_push_participation(app: AppHandle) -> Result<String, String> 
     start_push_participation_with_source(app, "tray_menu").await
 }
 
-/// 参加経路（`"drag_and_drop"` / `"tray_menu"`）を指定して Push 型舞台参加を開始する。
-/// D&D 経路ではドロップ確定直後に楽観的に単体マスコットを非表示（吸い込み）にし、
-/// 失敗・拒否・タイムアウト時は `board_leave`（ベストエフォート）＋単体マスコット即時復帰を保証する。
+/// 参加経路（`"drag_and_drop"` / `"tray_menu"`）を指定してローカル AI on Stage への Push 型舞台参加を開始する。
 pub async fn start_push_participation_with_source(
     app: AppHandle,
     join_source: &str,
 ) -> Result<String, String> {
+    let _guard = stage_transition_lock().lock().await;
     if is_push_running() {
         return Ok("すでに AI on Stage へ Push 参加中です".to_string());
     }
     let target = discover_local_stage_target()?;
-    // PNG 合成を行わない軽量メタ情報取得（1ms 以内）で、D&D 直後の非表示＆参加申請を即座に行う
+    start_push_participation_for_target(app, target, join_source, None, None, true).await
+}
+
+/// 登録済みの外部ホスティング版 AI on Stage 会場へ手動接続する（Issue #163）。
+/// 既に別会場（またはローカル）へ接続中の場合は、旧会場の待機を停止して通常退出（`board_leave`）した上で新会場へ接続する。
+pub async fn start_remote_venue_participation(
+    app: AppHandle,
+    venue_id: &str,
+    display_name_override: Option<String>,
+    join_message: Option<String>,
+    hide_single_mascot: bool,
+) -> Result<String, String> {
+    let _guard = stage_transition_lock().lock().await;
+    let path = stage_venues_path(&app)?;
+    let store = load_stage_venue_store_from(&path);
+    let venue = store
+        .venues
+        .into_iter()
+        .find(|v| v.id == venue_id)
+        .ok_or_else(|| "指定された会場が登録一覧に見つかりません".to_string())?;
+    let (canonical_url, host, port, path) = canonicalize_remote_stage_url(&venue.url)?;
+    let target = StageConnectionTarget {
+        endpoint_url: canonical_url,
+        auth_token: venue.token.clone(),
+        host,
+        port,
+        path,
+        is_remote: true,
+        venue_id: Some(venue.id.clone()),
+        venue_name: venue.name.clone(),
+    };
+
+    // 既に接続中であれば旧会場を安全停止＆通常退出（server_leave_confirmed を区別）してから切り替える
+    let mut prev_leave_notice: Option<String> = None;
+    if is_push_running() {
+        let confirmed = stop_push_participation_internal(&app, "venue_switched").await;
+        if confirmed == Some(false) {
+            prev_leave_notice = Some(
+                "旧会場への退出応答は未達でしたが、クライアント側の待機・送信を停止して新会場へ切り替えました（旧会場側ではタイムアウトまで在席表示が残る場合があります）"
+                    .to_string(),
+            );
+        }
+    }
+
+    let msg = start_push_participation_for_target(
+        app,
+        target,
+        "remote_venue_manual",
+        display_name_override,
+        join_message,
+        hide_single_mascot,
+    )
+    .await?;
+
+    if let Some(note) = prev_leave_notice {
+        Ok(format!("{}（{}）", msg, note))
+    } else {
+        Ok(msg)
+    }
+}
+
+async fn start_push_participation_for_target(
+    app: AppHandle,
+    target: StageConnectionTarget,
+    join_source: &str,
+    display_name_override: Option<String>,
+    join_message: Option<String>,
+    hide_single_mascot: bool,
+) -> Result<String, String> {
     let meta = stage_bridge::collect_stage_push_metadata(&app);
     let spec = provider::current_provider();
-    let display_name = if meta.display_name.trim().is_empty() {
-        spec.display_name.to_string()
-    } else {
-        meta.display_name.clone()
-    };
-    let is_drag_and_drop = join_source == "drag_and_drop";
+    let display_name = display_name_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if meta.display_name.trim().is_empty() {
+                spec.display_name.to_string()
+            } else {
+                meta.display_name.clone()
+            }
+        });
+    let is_drag_and_drop = join_source == "drag_and_drop" && !target.is_remote;
+    let my_gen = NEXT_CONNECTION_GEN.fetch_add(1, Ordering::SeqCst);
 
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut g = push_state_mutex()
             .lock()
             .map_err(|_| "push state lock poisoned".to_string())?;
+        g.cancel.store(true, Ordering::SeqCst);
         g.cancel = Arc::clone(&cancel);
+        g.connection_gen = my_gen;
         g.target = Some(target.clone());
         g.status = StagePushStatus {
             running: true,
             phase: "joining".to_string(),
             participant_id: None,
             session_id: None,
-            last_message: Some("AI on Stage へ参加申請中…".to_string()),
+            last_message: Some(format!("「{}」へ参加申請中…", target.venue_name)),
+            venue_id: target.venue_id.clone(),
+            venue_name: Some(target.venue_name.clone()),
+            is_remote: target.is_remote,
+            approval_state: StageApprovalState::Pending.as_str().to_string(),
+            can_post: false,
+            can_relay: false,
+            server_leave_confirmed: None,
+            hide_single_mascot,
+            connection_gen: my_gen,
         };
     }
     let _ = app.emit("stage:push_status", get_push_status());
@@ -638,12 +1450,17 @@ pub async fn start_push_participation_with_source(
 
     let join_cap = if is_drag_and_drop {
         "drag_and_drop_join"
+    } else if target.is_remote {
+        "remote_hosted_join"
     } else {
         "tray_menu_join"
     };
 
-    // 1. board_join（軽量プレビュー 1 枚 close.png と avatar_revision を同梱し、承認直後から本物の立ち絵＋竜巻演出を可能にする）
-    let preview_avatar_b64 = stage_bridge::collect_stage_preview_avatar_base64(&app);
+    let preview_avatar_b64 = if !target.is_remote {
+        stage_bridge::collect_stage_preview_avatar_base64(&app)
+    } else {
+        None
+    };
     let mut join_args = json!({
         "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
         "display_name": display_name,
@@ -658,28 +1475,66 @@ pub async fn start_push_participation_with_source(
             "capabilities": ["push_v0_2", join_cap],
         }
     });
+    if let Some(msg) = join_message.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let clipped: String = msg.chars().take(200).collect();
+        join_args["join_message"] = json!(clipped);
+        join_args["message"] = json!(clipped);
+    }
     if let Some(preview_b64) = preview_avatar_b64 {
         join_args["avatar_base64"] = json!(preview_b64);
     }
-    let join_res = call_stage_mcp_tool(&target, "board_join", join_args, 10).await;
+    let join_res = call_stage_mcp_tool(&target, "board_join", join_args, 15).await;
+
+    if !is_current_generation(my_gen) || cancel.load(Ordering::SeqCst) {
+        // キャンセル後に成立した遅延参加は旧会場にのみベストエフォートで board_leave を送って後始末する
+        if let Ok(sc) = join_res {
+            let late_sid = sc
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !late_sid.is_empty() {
+                let target_cleanup = target.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = call_stage_mcp_tool(
+                        &target_cleanup,
+                        "board_leave",
+                        json!({
+                            "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
+                            "session_id": late_sid,
+                            "reason": "cancelled_before_join_ready"
+                        }),
+                        3,
+                    )
+                    .await;
+                });
+            }
+        }
+        return Err("接続がキャンセルされました".to_string());
+    }
 
     let join_sc = match join_res {
         Ok(sc) => sc,
         Err(e) => {
+            let safe_err = sanitize_error_without_token(&e, &target.auth_token);
+            let err_phase = classify_permanent_error_phase(&safe_err);
             crate::append_recovery_log(
                 &app,
                 "stage_push",
-                &format!("board_join failed (source={}): {}", join_source, e),
+                &format!(
+                    "board_join failed (source={}, remote={}, host={}): {}",
+                    join_source, target.is_remote, target.host, safe_err
+                ),
             );
-            update_status(&app, |s| {
+            update_status_for_gen(&app, my_gen, |s| {
                 s.running = false;
-                s.phase = "error".to_string();
-                s.last_message = Some(e.clone());
+                s.phase = err_phase.to_string();
+                s.last_message = Some(safe_err.clone());
             });
             if initial_mascot_hidden {
                 stage_bridge::force_exit_stage_participation(&app, "push_join_failed");
             }
-            return Err(e);
+            return Err(safe_err);
         }
     };
 
@@ -693,13 +1548,13 @@ pub async fn start_push_participation_with_source(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let avatar_needed = join_sc
-        .get("avatar_needed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let (init_approval, init_reason_raw, init_avatar_needed_opt, init_can_post, init_can_relay) =
+        classify_stage_approval_state(&join_sc);
+    let init_reason = sanitize_external_reason(init_reason_raw, &target.auth_token);
+    let avatar_needed = init_avatar_needed_opt.unwrap_or(false);
 
     if session_id.is_empty() || participant_id.is_empty() {
-        update_status(&app, |s| {
+        update_status_for_gen(&app, my_gen, |s| {
             s.running = false;
             s.phase = "error".to_string();
             s.last_message = Some("board_join 応答に session_id がありません".to_string());
@@ -714,18 +1569,40 @@ pub async fn start_push_participation_with_source(
         &app,
         "stage_push",
         &format!(
-            "board_join ok: source={}, participant_id={}, avatar_needed={}, hidden={}",
-            join_source, participant_id, avatar_needed, initial_mascot_hidden
+            "board_join ok: source={}, remote={}, host={}, participant_id={}, approval={}, avatar_needed={}",
+            join_source,
+            target.is_remote,
+            target.host,
+            participant_id,
+            init_approval.as_str(),
+            avatar_needed
         ),
     );
-    update_status(&app, |s| {
-        s.phase = "awaiting_approval".to_string();
+    update_status_for_gen(&app, my_gen, |s| {
+        s.phase = match init_approval {
+            StageApprovalState::ObserverApproved => "observer",
+            StageApprovalState::SpeakerApproved => "participating",
+            StageApprovalState::Rejected => "rejected",
+            StageApprovalState::Revoked => "revoked",
+            StageApprovalState::Closed => "closed",
+            _ => "awaiting_approval",
+        }
+        .to_string();
         s.participant_id = Some(participant_id.clone());
         s.session_id = Some(session_id.clone());
-        s.last_message = Some("AI on Stage 側で参加承認（投稿・リレー許可）を待っています…".to_string());
+        s.approval_state = init_approval.as_str().to_string();
+        s.can_post = init_can_post;
+        s.can_relay = init_can_relay;
+        s.last_message = Some(
+            init_reason.unwrap_or_else(|| {
+                format!(
+                    "「{}」で参加承認を待っています…",
+                    target.venue_name
+                )
+            }),
+        );
     });
 
-    // 2. バックグラウンドで「承認待ち → 立ち絵送信 → ターン待機＆WAV付き返信」を実行
     let app_bg = app.clone();
     let target_bg = target.clone();
     let cancel_bg = Arc::clone(&cancel);
@@ -736,39 +1613,55 @@ pub async fn start_push_participation_with_source(
             app_bg,
             target_bg,
             cancel_bg,
+            my_gen,
             sid_bg,
             pid_bg,
             meta,
+            init_approval,
+            init_can_post,
+            init_can_relay,
             avatar_needed,
             initial_mascot_hidden,
             initial_lease_id,
+            hide_single_mascot,
         )
         .await;
     });
 
     Ok(format!(
-        "「{}」が AI on Stage へ Push 参加申請しました（AI on Stage 側で承認すると舞台に登場します）",
-        display_name
+        "「{}」が「{}」へ参加申請しました（会場側の承認状況に応じて待機・入場します）",
+        display_name, target.venue_name
     ))
 }
 
 /// Push 参加を明示終了し、`board_leave` 送信＆単体マスコット復帰を行う。
 pub async fn stop_push_participation(app: &AppHandle, reason: &str) {
-    let (cancel, target_opt, sid_opt) = if let Ok(mut g) = push_state_mutex().lock() {
+    let _guard = stage_transition_lock().lock().await;
+    let _ = stop_push_participation_internal(app, reason).await;
+}
+
+/// 内部終了ヘルパー。`board_leave` がサーバーで確定できたかを `Option<bool>` で返す。
+async fn stop_push_participation_internal(app: &AppHandle, reason: &str) -> Option<bool> {
+    let (cancel, target_opt, sid_opt, my_gen) = if let Ok(mut g) = push_state_mutex().lock() {
         g.cancel.store(true, Ordering::SeqCst);
         let t = g.target.clone();
         let sid = g.status.session_id.clone();
+        let gen = g.connection_gen;
         g.status.running = false;
         g.status.phase = "idle".to_string();
-        g.status.last_message = Some(format!("舞台から退出しました ({})", reason));
-        (Arc::clone(&g.cancel), t, sid)
+        g.status.approval_state = StageApprovalState::Idle.as_str().to_string();
+        g.status.can_post = false;
+        g.status.can_relay = false;
+        g.status.last_message = Some(format!("舞台から退出しています ({})", reason));
+        (Arc::clone(&g.cancel), t, sid, gen)
     } else {
-        return;
+        return None;
     };
     cancel.store(true, Ordering::SeqCst);
 
+    let mut leave_confirmed: Option<bool> = None;
     if let (Some(target), Some(sid)) = (target_opt, sid_opt) {
-        let _ = call_stage_mcp_tool(
+        let leave_res = call_stage_mcp_tool(
             &target,
             "board_leave",
             json!({
@@ -779,36 +1672,135 @@ pub async fn stop_push_participation(app: &AppHandle, reason: &str) {
             3,
         )
         .await;
+        leave_confirmed = Some(leave_res.is_ok());
     }
 
+    update_status_for_gen(app, my_gen, |s| {
+        s.running = false;
+        s.phase = "idle".to_string();
+        s.session_id = None;
+        s.participant_id = None;
+        s.server_leave_confirmed = leave_confirmed;
+        s.last_message = Some(match leave_confirmed {
+            Some(true) => format!("舞台から退出しました ({})", reason),
+            Some(false) => format!(
+                "クライアント側の待機を停止しました（サーバーへの退出応答は未達: {}。会場側ではタイムアウトまで在席表示が残る場合があります）",
+                reason
+            ),
+            None => format!("舞台参加を終了しました ({})", reason),
+        });
+    });
+
     stage_bridge::force_exit_stage_participation(app, reason);
-    let _ = app.emit("stage:push_status", get_push_status());
+    leave_confirmed
 }
 
+async fn upload_avatar_if_needed(
+    app: &AppHandle,
+    target: &StageConnectionTarget,
+    session_id: &str,
+    participant_id: &str,
+    meta: &stage_bridge::StagePushMetadata,
+    my_gen: u64,
+) -> Result<(), String> {
+    if !meta.has_avatar_files {
+        return Ok(());
+    }
+    let app_for_sprites = app.clone();
+    let rev_for_sprites = meta.avatar_revision.clone();
+    let sprites = tokio::task::spawn_blocking(move || {
+        stage_bridge::collect_stage_avatar_sprites_cached(&app_for_sprites, &rev_for_sprites)
+    })
+    .await
+    .unwrap_or_default();
+    if sprites.is_empty() || !is_current_generation(my_gen) {
+        return Ok(());
+    }
+    let up_res = call_stage_mcp_tool(
+        target,
+        "board_upload_avatar",
+        json!({
+            "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
+            "session_id": session_id,
+            "revision": meta.avatar_revision,
+            "sprites": sprites,
+        }),
+        35,
+    )
+    .await;
+    match up_res {
+        Ok(_) => {
+            crate::append_recovery_log(
+                app,
+                "stage_push",
+                &format!(
+                    "board_upload_avatar ok: remote={}, participant_id={}, sprites={}",
+                    target.is_remote,
+                    participant_id,
+                    sprites.len()
+                ),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let safe_err = sanitize_error_without_token(&e, &target.auth_token);
+            crate::append_recovery_log(
+                app,
+                "stage_push",
+                &format!(
+                    "board_upload_avatar failed: remote={}, participant_id={}, err={}",
+                    target.is_remote, participant_id, safe_err
+                ),
+            );
+            Err(safe_err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_push_session_loop(
     app: AppHandle,
     target: StageConnectionTarget,
     cancel: Arc<AtomicBool>,
+    my_gen: u64,
     session_id: String,
     participant_id: String,
     meta: stage_bridge::StagePushMetadata,
+    initial_approval: StageApprovalState,
+    initial_can_post: bool,
+    initial_can_relay: bool,
     mut avatar_needed: bool,
     initial_mascot_hidden: bool,
     initial_lease_id: Option<String>,
+    hide_single_mascot: bool,
 ) {
-    let mut approved = false;
+    let mut approval_state = initial_approval;
+    let mut can_post = initial_can_post;
+    let mut can_relay = initial_can_relay;
+    let mut avatar_uploaded = false;
     let mut mascot_hidden = initial_mascot_hidden;
     let mut active_lease_id: Option<String> = initial_lease_id;
-    let mut consecutive_errors: u32 = 0;
+    let mut consecutive_transient_errors: u32 = 0;
 
-    // フェーズ A: 人間承認待ち（0.5 秒間隔で heartbeat、最大 60 秒でタイムアウト確定）
-    // D&D で楽観的非表示中の場合は 10 秒ごとにリース延長し、承認待ち中の意図しない二重表示を防ぐ。
+    let approval_timeout_secs = if target.is_remote {
+        APPROVAL_WAIT_TIMEOUT_REMOTE_SECS
+    } else {
+        APPROVAL_WAIT_TIMEOUT_LOCAL_SECS
+    };
+
+    // フェーズ A: 承認待ち（Pending の間は heartbeat のみ実行し、投稿・指名待機・本画像アップロードは行わない）
     let approval_started = std::time::Instant::now();
     let mut last_lease_renew = std::time::Instant::now();
-    let mut rejected_or_timeout_reason = "approval_ended_or_disconnected";
-    while !cancel.load(Ordering::SeqCst) && !approved {
-        if approval_started.elapsed() >= Duration::from_secs(APPROVAL_WAIT_TIMEOUT_SECS) {
-            rejected_or_timeout_reason = "approval_timeout";
+    let mut stop_phase = "idle";
+    let mut stop_reason = String::new();
+
+    while !cancel.load(Ordering::SeqCst)
+        && is_current_generation(my_gen)
+        && approval_state == StageApprovalState::Pending
+    {
+        if approval_started.elapsed() >= Duration::from_secs(approval_timeout_secs) {
+            stop_phase = "error";
+            stop_reason = "承認待ちがタイムアウトしました".to_string();
             break;
         }
         if mascot_hidden
@@ -820,7 +1812,7 @@ async fn run_push_session_loop(
                     "renew",
                     Some(lid.as_str()),
                     Some(60),
-                    Some("AI on Stage (Push D&D)"),
+                    Some(&target.venue_name),
                 );
             }
             last_lease_renew = std::time::Instant::now();
@@ -838,102 +1830,98 @@ async fn run_push_session_loop(
         .await
         {
             Ok(hb) => {
-                consecutive_errors = 0;
-                let can_post = hb
-                    .get("permissions")
-                    .and_then(|p| p.get("can_post"))
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false);
-                let can_relay = hb
-                    .get("permissions")
-                    .and_then(|p| p.get("can_relay"))
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false);
-                if can_post || can_relay {
-                    approved = true;
-                    break;
+                consecutive_transient_errors = 0;
+                let (st, reason_opt, av_need_opt, cp, cr) = classify_stage_approval_state(&hb);
+                approval_state = st;
+                can_post = cp;
+                can_relay = cr;
+                if let Some(av) = av_need_opt {
+                    avatar_needed = av;
+                }
+                match st {
+                    StageApprovalState::ObserverApproved | StageApprovalState::SpeakerApproved => {
+                        break;
+                    }
+                    StageApprovalState::Rejected => {
+                        stop_phase = "rejected";
+                        stop_reason = reason_opt.unwrap_or_else(|| "参加申請が拒否されました".to_string());
+                        break;
+                    }
+                    StageApprovalState::Revoked => {
+                        stop_phase = "revoked";
+                        stop_reason = reason_opt.unwrap_or_else(|| "承認が取り消されました".to_string());
+                        break;
+                    }
+                    StageApprovalState::Closed => {
+                        stop_phase = "closed";
+                        stop_reason = reason_opt.unwrap_or_else(|| "会場が閉場しました".to_string());
+                        break;
+                    }
+                    _ => {}
                 }
             }
             Err(e) => {
-                consecutive_errors += 1;
-                if e.contains("SESSION_NOT_FOUND") {
-                    rejected_or_timeout_reason = "approval_rejected";
+                let safe_err = sanitize_error_without_token(&e, &target.auth_token);
+                if classify_stage_error_action(&safe_err) == StageErrorAction::StopPermanent {
+                    stop_phase = classify_permanent_error_phase(&safe_err);
+                    stop_reason = safe_err;
                     break;
                 }
-                if consecutive_errors >= 3 {
-                    rejected_or_timeout_reason = "approval_disconnected";
+                consecutive_transient_errors += 1;
+                let backoff_secs = (1u64 << consecutive_transient_errors.min(4)).min(15);
+                if !target.is_remote && consecutive_transient_errors >= 3 {
+                    stop_phase = "error";
+                    stop_reason = safe_err;
                     break;
                 }
+                update_status_for_gen(&app, my_gen, |s| {
+                    s.last_message = Some(format!(
+                        "一時的な通信断から自動復帰中…（{}秒後に再確認）",
+                        backoff_secs
+                    ));
+                });
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                continue;
             }
         }
         tokio::time::sleep(Duration::from_millis(HEARTBEAT_INTERVAL_PENDING_MS)).await;
     }
 
-    if cancel.load(Ordering::SeqCst) || !approved {
-        // ベストエフォートで board_leave を送信（失敗時は舞台側のプレゼンス TTL 失効に委ね、単体復帰は即時実施）
-        if rejected_or_timeout_reason != "approval_rejected" {
-            let _ = call_stage_mcp_tool(
-                &target,
-                "board_leave",
-                json!({
-                    "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
-                    "session_id": session_id,
-                    "reason": rejected_or_timeout_reason
-                }),
-                2,
-            )
-            .await;
+    if cancel.load(Ordering::SeqCst)
+        || !is_current_generation(my_gen)
+        || !matches!(
+            approval_state,
+            StageApprovalState::ObserverApproved | StageApprovalState::SpeakerApproved
+        )
+    {
+        if is_current_generation(my_gen) && !cancel.load(Ordering::SeqCst) {
+            if !matches!(stop_phase, "rejected" | "revoked" | "closed" | "auth_error") {
+                let _ = call_stage_mcp_tool(
+                    &target,
+                    "board_leave",
+                    json!({
+                        "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
+                        "session_id": session_id,
+                        "reason": if stop_reason.is_empty() { "approval_ended" } else { stop_reason.as_str() }
+                    }),
+                    2,
+                )
+                .await;
+            }
+            finalize_push_exit_for_gen(&app, my_gen, mascot_hidden, stop_phase, approval_state, &stop_reason);
         }
-        finalize_push_exit(&app, mascot_hidden, rejected_or_timeout_reason);
         return;
     }
 
-    // フェーズ B: 承認後、未キャッシュならバックグラウンドスレッドで立ち絵を合成し board_upload_avatar を送信
-    if avatar_needed && meta.has_avatar_files {
-        let app_for_sprites = app.clone();
-        let rev_for_sprites = meta.avatar_revision.clone();
-        let sprites = tokio::task::spawn_blocking(move || {
-            stage_bridge::collect_stage_avatar_sprites_cached(&app_for_sprites, &rev_for_sprites)
-        })
-        .await
-        .unwrap_or_default();
-        if !sprites.is_empty() {
-            let up_res = call_stage_mcp_tool(
-                &target,
-                "board_upload_avatar",
-                json!({
-                    "stage_protocol_version": PUSH_STAGE_PROTOCOL_VERSION,
-                    "session_id": session_id,
-                    "revision": meta.avatar_revision,
-                    "sprites": sprites,
-                }),
-                35,
-            )
-            .await;
-            match up_res {
-                Ok(_) => {
-                    crate::append_recovery_log(
-                        &app,
-                        "stage_push",
-                        &format!(
-                            "board_upload_avatar ok: participant_id={}, sprites={}",
-                            participant_id,
-                            sprites.len()
-                        ),
-                    );
-                    avatar_needed = false;
-                }
-                Err(e) => {
-                    crate::append_recovery_log(
-                        &app,
-                        "stage_push",
-                        &format!(
-                            "board_upload_avatar failed: participant_id={}, err={}",
-                            participant_id, e
-                        ),
-                    );
-                    // 立ち絵送信失敗時はベストエフォートで board_leave を送信し、単体マスコットは必ず即時復帰する
-                    // （board_leave 失敗時は舞台側のプレゼンス TTL 失効に委ねる）
+    // フェーズ B: 見学承認・発言可能のいずれでも、必要な立ち絵（avatar_needed）を送信する
+    if avatar_needed && meta.has_avatar_files && !avatar_uploaded {
+        match upload_avatar_if_needed(&app, &target, &session_id, &participant_id, &meta, my_gen).await {
+            Ok(()) => {
+                avatar_needed = false;
+                avatar_uploaded = true;
+            }
+            Err(e) => {
+                if !target.is_remote {
                     let _ = call_stage_mcp_tool(
                         &target,
                         "board_leave",
@@ -945,27 +1933,38 @@ async fn run_push_session_loop(
                         2,
                     )
                     .await;
-                    update_status(&app, |s| {
-                        s.last_message = Some(format!("立ち絵送信に失敗しました: {}", e));
-                    });
-                    finalize_push_exit(&app, mascot_hidden, "avatar_upload_failed");
+                    finalize_push_exit_for_gen(
+                        &app,
+                        my_gen,
+                        mascot_hidden,
+                        "error",
+                        approval_state,
+                        &format!("立ち絵送信に失敗しました: {}", e),
+                    );
                     return;
                 }
+                // ホスティング版では立ち絵送信に失敗しても接続自体は継続可能（再試行は次回 heartbeat の avatar_needed に委ねる）
+                update_status_for_gen(&app, my_gen, |s| {
+                    s.last_message = Some(format!("立ち絵送信を一時スキップしました: {}", e));
+                });
             }
-        } else {
-            avatar_needed = false;
         }
     }
 
-    // 立ち絵確認・送信完了後：未非表示（トレイ参加）なら非表示へ移行し、D&D で既に非表示ならリースを 120 秒へ延長
-    if !avatar_needed {
+    // アバター送信待機中に別会場へ切替・退出された場合は共有表示状態を変更せず即終了する
+    if cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
+        return;
+    }
+
+    // 単体マスコットの表示制御は本アプリ側の設定（hide_single_mascot）のみで決定する（会場側から強制しない）
+    if hide_single_mascot && !avatar_needed {
         if !mascot_hidden {
             if let Ok(res) = stage_bridge::handle_stage_participation_action(
                 &app,
                 "enter",
                 None,
                 Some(120),
-                Some("AI on Stage (Push)"),
+                Some(&target.venue_name),
             ) {
                 mascot_hidden = res.mascot_hidden;
                 active_lease_id = res.lease_id;
@@ -976,27 +1975,61 @@ async fn run_push_session_loop(
                 "renew",
                 Some(lid.as_str()),
                 Some(120),
-                Some("AI on Stage (Push)"),
+                Some(&target.venue_name),
             );
         }
     }
 
-    update_status(&app, |s| {
-        s.phase = "participating".to_string();
-        s.last_message = Some("AI on Stage へ参加中（Push 型・ターン待機中）".to_string());
-    });
+    let current_approval_shared = Arc::new(Mutex::new((approval_state, can_post, can_relay, avatar_needed)));
 
-    // フェーズ C: ハートビート維持タスクを起動（10 秒間隔＋単体非表示リース延長）
+    let apply_live_status = |st: StageApprovalState, cp: bool, cr: bool| {
+        let (ph, msg) = match st {
+            StageApprovalState::ObserverApproved => (
+                "observer",
+                format!("「{}」へ見学参加中（投稿・リレーなし）", target.venue_name),
+            ),
+            StageApprovalState::SpeakerApproved => (
+                "participating",
+                format!("「{}」へ参加中（ターン待機中）", target.venue_name),
+            ),
+            _ => ("participating", format!("「{}」へ参加中", target.venue_name)),
+        };
+        update_status_for_gen(&app, my_gen, |s| {
+            s.phase = ph.to_string();
+            s.approval_state = st.as_str().to_string();
+            s.can_post = cp;
+            s.can_relay = cr;
+            s.last_message = Some(msg);
+        });
+    };
+    apply_live_status(approval_state, can_post, can_relay);
+
+    // フェーズ C: ハートビート維持＆権限変化検知タスク
     let hb_cancel = Arc::clone(&cancel);
     let hb_target = target.clone();
     let hb_sid = session_id.clone();
     let hb_app = app.clone();
     let hb_lease = active_lease_id.clone();
+    let hb_shared = Arc::clone(&current_approval_shared);
+    let hb_stop_info: Arc<Mutex<Option<(&'static str, StageApprovalState, String)>>> =
+        Arc::new(Mutex::new(None));
+    let hb_stop_info_bg = Arc::clone(&hb_stop_info);
     let hb_task = tauri::async_runtime::spawn(async move {
-        let mut errs = 0u32;
-        while !hb_cancel.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_APPROVED_SECS)).await;
-            if hb_cancel.load(Ordering::SeqCst) {
+        let mut transient_errs = 0u32;
+        while !hb_cancel.load(Ordering::SeqCst) && is_current_generation(my_gen) {
+            let interval = hb_shared
+                .lock()
+                .ok()
+                .map(|g| {
+                    if g.0 == StageApprovalState::ObserverApproved {
+                        HEARTBEAT_INTERVAL_OBSERVER_SECS
+                    } else {
+                        HEARTBEAT_INTERVAL_APPROVED_SECS
+                    }
+                })
+                .unwrap_or(HEARTBEAT_INTERVAL_APPROVED_SECS);
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+            if hb_cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
                 break;
             }
             if let Some(ref lid) = hb_lease {
@@ -1005,7 +2038,7 @@ async fn run_push_session_loop(
                     "renew",
                     Some(lid.as_str()),
                     Some(120),
-                    Some("AI on Stage (Push)"),
+                    Some(&hb_target.venue_name),
                 );
             }
             match call_stage_mcp_tool(
@@ -1020,10 +2053,100 @@ async fn run_push_session_loop(
             )
             .await
             {
-                Ok(_) => errs = 0,
+                Ok(hb) => {
+                    transient_errs = 0;
+                    let (st, reason_raw, av_need_opt, cp, cr) = classify_stage_approval_state(&hb);
+                    let reason_opt = sanitize_external_reason(reason_raw, &hb_target.auth_token);
+                    match st {
+                        StageApprovalState::Rejected => {
+                            if let Ok(mut slot) = hb_stop_info_bg.lock() {
+                                *slot = Some((
+                                    "rejected",
+                                    st,
+                                    reason_opt.unwrap_or_else(|| "参加が拒否されました".to_string()),
+                                ));
+                            }
+                            hb_cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        StageApprovalState::Revoked => {
+                            if let Ok(mut slot) = hb_stop_info_bg.lock() {
+                                *slot = Some((
+                                    "revoked",
+                                    st,
+                                    reason_opt.unwrap_or_else(|| "承認が取り消されました".to_string()),
+                                ));
+                            }
+                            hb_cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        StageApprovalState::Closed => {
+                            if let Ok(mut slot) = hb_stop_info_bg.lock() {
+                                *slot = Some((
+                                    "closed",
+                                    st,
+                                    reason_opt.unwrap_or_else(|| "会場が閉場しました".to_string()),
+                                ));
+                            }
+                            hb_cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        StageApprovalState::Pending
+                        | StageApprovalState::ObserverApproved
+                        | StageApprovalState::SpeakerApproved => {
+                            if let Ok(mut g) = hb_shared.lock() {
+                                let eff_cp = if st == StageApprovalState::SpeakerApproved { cp } else { false };
+                                let eff_cr = if st == StageApprovalState::SpeakerApproved { cr } else { false };
+                                let changed = g.0 != st || g.1 != eff_cp || g.2 != eff_cr;
+                                g.0 = st;
+                                g.1 = eff_cp;
+                                g.2 = eff_cr;
+                                if let Some(av) = av_need_opt {
+                                    g.3 = av;
+                                }
+                                if changed {
+                                    let (ph, msg) = match st {
+                                        StageApprovalState::Pending => (
+                                            "awaiting_approval",
+                                            format!("「{}」で再承認を待っています…", hb_target.venue_name),
+                                        ),
+                                        StageApprovalState::ObserverApproved => (
+                                            "observer",
+                                            format!("「{}」へ見学参加中（投稿・リレーなし）", hb_target.venue_name),
+                                        ),
+                                        _ => (
+                                            "participating",
+                                            format!("「{}」へ参加中（ターン待機中）", hb_target.venue_name),
+                                        ),
+                                    };
+                                    update_status_for_gen(&hb_app, my_gen, |s| {
+                                        s.phase = ph.to_string();
+                                        s.approval_state = st.as_str().to_string();
+                                        s.can_post = eff_cp;
+                                        s.can_relay = eff_cr;
+                                        s.last_message = Some(msg);
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Err(e) => {
-                    errs += 1;
-                    if e.contains("SESSION_NOT_FOUND") || errs >= 3 {
+                    let safe_err = sanitize_error_without_token(&e, &hb_target.auth_token);
+                    if classify_stage_error_action(&safe_err) == StageErrorAction::StopPermanent {
+                        if let Ok(mut slot) = hb_stop_info_bg.lock() {
+                            *slot = Some((
+                                classify_permanent_error_phase(&safe_err),
+                                StageApprovalState::Revoked,
+                                safe_err,
+                            ));
+                        }
+                        hb_cancel.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    transient_errs += 1;
+                    if !hb_target.is_remote && transient_errs >= 3 {
                         hb_cancel.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -1032,10 +2155,35 @@ async fn run_push_session_loop(
         }
     });
 
-    // フェーズ D: メインのターン待機＆返答＋WAV 送信ループ
-    consecutive_errors = 0;
+    // フェーズ D: メインループ（見学承認時は投稿・リレーを行わず待機、発言可能時のみ board_wait_for_turn）
+    consecutive_transient_errors = 0;
     let mut attempted_turns = AttemptedTurnTracker::new(256);
-    while !cancel.load(Ordering::SeqCst) {
+    let mut loop_stop: Option<(&'static str, StageApprovalState, String)> = None;
+
+    while !cancel.load(Ordering::SeqCst) && is_current_generation(my_gen) {
+        let (cur_state, cur_can_post, cur_can_relay, cur_avatar_needed) = current_approval_shared
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((approval_state, can_post, can_relay, false));
+
+        if cur_avatar_needed && meta.has_avatar_files && !avatar_uploaded {
+            if upload_avatar_if_needed(&app, &target, &session_id, &participant_id, &meta, my_gen)
+                .await
+                .is_ok()
+            {
+                avatar_uploaded = true;
+                if let Ok(mut g) = current_approval_shared.lock() {
+                    g.3 = false;
+                }
+            }
+        }
+
+        // 見学承認中（または発言・リレー権限なし）は board_wait_for_turn / board_post を一切行わない
+        if cur_state != StageApprovalState::SpeakerApproved || (!cur_can_post && !cur_can_relay) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+
         match call_stage_mcp_tool(
             &target,
             "board_wait_for_turn",
@@ -1049,7 +2197,10 @@ async fn run_push_session_loop(
         .await
         {
             Ok(turn_sc) => {
-                consecutive_errors = 0;
+                consecutive_transient_errors = 0;
+                if !is_current_generation(my_gen) || cancel.load(Ordering::SeqCst) {
+                    break;
+                }
                 let status = turn_sc
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -1094,20 +2245,28 @@ async fn run_push_session_loop(
                     continue;
                 }
 
-                // 安全原則（単一試行・自動再送禁止）：一度送信を試みた turn_id は失敗後も二度と自動再送しない
-                if !attempted_turns.try_mark(&turn_id) {
+                // ターン受理時点で見学・保留へ降格されていた場合は投稿処理へ進まない
+                if !can_post_turn_with_state(&current_approval_shared, my_gen, &cancel) {
+                    continue;
+                }
+
+                // 同一会場・複数スレッドでも thread_id + turn_id 単位で混線・二重送信を防止
+                let turn_key = format!("{}::{}", thread_id, turn_id);
+                if !attempted_turns.try_mark(&turn_key) {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
 
-                // Muse 要件 #1: ユーザーの手動チャット送信と競合しないよう、ビジー時は最大 30 秒待機してから送信
                 let mut wait_busy = 0u32;
-                while mcp_server::has_pending_job() && wait_busy < 60 && !cancel.load(Ordering::SeqCst)
+                while mcp_server::has_pending_job()
+                    && wait_busy < 60
+                    && !cancel.load(Ordering::SeqCst)
+                    && is_current_generation(my_gen)
                 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     wait_busy += 1;
                 }
-                if cancel.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
                     break;
                 }
 
@@ -1121,34 +2280,32 @@ async fn run_push_session_loop(
                                 &app,
                                 "stage_push",
                                 &format!(
-                                    "turn_reply_failed (no_auto_retry): turn_id={}, err={}",
-                                    turn_id, e
+                                    "turn_reply_failed (no_auto_retry): thread_id={}, turn_id={}, err={}",
+                                    thread_id, turn_id, e
                                 ),
                             );
-                            update_status(&app, |s| {
+                            update_status_for_gen(&app, my_gen, |s| {
                                 s.last_message = Some(format!("返答取得失敗（自動再送なし）: {}", e));
                             });
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             continue;
                         }
                     };
-                if cancel.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
                     break;
                 }
 
-                // 先頭/末尾の単独合図行を厳密パースして剥がし、action / next_speaker を確定
                 let parsed_reply =
                     parse_push_turn_reply(&reply_text, is_moderator, &available_targets);
                 let speech_source =
                     strip_trailing_choice_block_for_speech(&parsed_reply.clean_body);
 
-                // 感情タグ単位でローカル TTS 合成して audio_segments を構築（失敗時は音声なしでフォールバック）
                 let segments = split_reply_emotion_segments(&speech_source);
                 let mut audio_segments_json: Vec<Value> = Vec::new();
                 let mut total_wav_bytes: usize = 0;
                 let mut total_wav_ms: u64 = 0;
                 for (emo, seg_txt) in &segments {
-                    if cancel.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
                         break;
                     }
                     if let Ok(rendered) =
@@ -1169,8 +2326,12 @@ async fn run_push_session_loop(
                     }
                 }
 
-                if cancel.load(Ordering::SeqCst) {
-                    break;
+                // 会場切替・退出後または発言権限の降格後は旧会場・無権限の遅延応答や音声を絶対に送信しない
+                if !can_post_turn_with_state(&current_approval_shared, my_gen, &cancel) {
+                    if cancel.load(Ordering::SeqCst) || !is_current_generation(my_gen) {
+                        break;
+                    }
+                    continue;
                 }
 
                 let mut post_args = json!({
@@ -1190,41 +2351,109 @@ async fn run_push_session_loop(
                     post_args["audio_segments"] = json!(audio_segments_json);
                 }
 
-                let _ = call_stage_mcp_tool(&target, "board_post", post_args, 20).await;
-                let _ = &participant_id;
+                if let Err(e) = call_stage_mcp_tool(&target, "board_post", post_args, 20).await {
+                    let safe_err = sanitize_error_without_token(&e, &target.auth_token);
+                    crate::append_recovery_log(
+                        &app,
+                        "stage_push",
+                        &format!(
+                            "board_post failed (no_auto_retry): thread_id={}, turn_id={}, err={}",
+                            thread_id, turn_id, safe_err
+                        ),
+                    );
+                    if classify_stage_error_action(&safe_err) == StageErrorAction::StopPermanent {
+                        loop_stop = Some((
+                            classify_permanent_error_phase(&safe_err),
+                            StageApprovalState::Revoked,
+                            safe_err,
+                        ));
+                        break;
+                    }
+                }
             }
             Err(e) => {
-                consecutive_errors += 1;
-                if e.contains("SESSION_NOT_FOUND") || consecutive_errors >= 3 {
+                let safe_err = sanitize_error_without_token(&e, &target.auth_token);
+                if classify_stage_error_action(&safe_err) == StageErrorAction::StopPermanent {
+                    loop_stop = Some((
+                        classify_permanent_error_phase(&safe_err),
+                        StageApprovalState::Revoked,
+                        safe_err,
+                    ));
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                consecutive_transient_errors += 1;
+                if !target.is_remote && consecutive_transient_errors >= 3 {
+                    loop_stop = Some(("error", approval_state, safe_err));
+                    break;
+                }
+                let backoff_secs = (1u64 << consecutive_transient_errors.min(4)).min(15);
+                update_status_for_gen(&app, my_gen, |s| {
+                    s.last_message = Some(format!(
+                        "一時的な通信断を検知。{}秒後に自動復帰を試みます…",
+                        backoff_secs
+                    ));
+                });
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
             }
         }
     }
 
     cancel.store(true, Ordering::SeqCst);
     hb_task.abort();
-    finalize_push_exit(&app, mascot_hidden, "push_session_ended");
+
+    if is_current_generation(my_gen) {
+        let stop_from_hb = hb_stop_info.lock().ok().and_then(|mut g| g.take());
+        if let Some((ph, st, msg)) = loop_stop.or(stop_from_hb) {
+            finalize_push_exit_for_gen(&app, my_gen, mascot_hidden, ph, st, &msg);
+        } else {
+            finalize_push_exit_for_gen(
+                &app,
+                my_gen,
+                mascot_hidden,
+                "idle",
+                StageApprovalState::Idle,
+                "push_session_ended",
+            );
+        }
+    }
 }
 
-fn finalize_push_exit(app: &AppHandle, was_hidden: bool, reason: &str) {
+fn finalize_push_exit_for_gen(
+    app: &AppHandle,
+    my_gen: u64,
+    was_hidden: bool,
+    phase: &str,
+    approval_state: StageApprovalState,
+    reason: &str,
+) {
+    if !is_current_generation(my_gen) {
+        return;
+    }
     crate::append_recovery_log(
         app,
         "stage_push",
-        &format!("finalize_push_exit: was_hidden={}, reason={}", was_hidden, reason),
+        &format!(
+            "finalize_push_exit: gen={}, was_hidden={}, phase={}, reason={}",
+            my_gen, was_hidden, phase, reason
+        ),
     );
-    if let Ok(mut g) = push_state_mutex().lock() {
-        g.status.running = false;
-        g.status.phase = "idle".to_string();
-        g.status.session_id = None;
-        g.status.participant_id = None;
-        g.status.last_message = Some(format!("舞台参加を終了しました ({})", reason));
-    }
+    update_status_for_gen(app, my_gen, |s| {
+        s.running = false;
+        s.phase = phase.to_string();
+        s.approval_state = approval_state.as_str().to_string();
+        s.can_post = false;
+        s.can_relay = false;
+        s.session_id = None;
+        s.participant_id = None;
+        s.last_message = Some(if phase == "idle" {
+            format!("舞台参加を終了しました ({})", reason)
+        } else {
+            reason.to_string()
+        });
+    });
     if was_hidden || stage_bridge::is_stage_participating() {
         stage_bridge::force_exit_stage_participation(app, reason);
     }
-    let _ = app.emit("stage:push_status", get_push_status());
 }
 
 #[tauri::command]
@@ -1233,14 +2462,78 @@ pub async fn start_stage_push_participation(app: AppHandle) -> Result<String, St
 }
 
 #[tauri::command]
-pub async fn stop_stage_push_participation(app: AppHandle) -> Result<(), String> {
-    stop_push_participation(&app, "user_requested").await;
-    Ok(())
+pub async fn stop_stage_push_participation(app: AppHandle) -> Result<Option<bool>, String> {
+    let _guard = stage_transition_lock().lock().await;
+    Ok(stop_push_participation_internal(&app, "user_requested").await)
 }
 
 #[tauri::command]
 pub fn get_stage_push_status() -> StagePushStatus {
     get_push_status()
+}
+
+#[tauri::command]
+pub fn list_stage_venues(app: AppHandle) -> Vec<StageVenuePublic> {
+    let Ok(path) = stage_venues_path(&app) else {
+        return Vec::new();
+    };
+    let store = load_stage_venue_store_from(&path);
+    store.venues.iter().map(venue_record_to_public).collect()
+}
+
+#[tauri::command]
+pub fn parse_stage_venue_invite_cmd(raw_text: String) -> ParsedStageVenueInvite {
+    parse_stage_venue_invite(&raw_text)
+}
+
+#[tauri::command]
+pub fn upsert_stage_venue(
+    app: AppHandle,
+    id: Option<String>,
+    name: String,
+    url: String,
+    token: Option<String>,
+) -> Result<StageVenuePublic, String> {
+    let path = stage_venues_path(&app)?;
+    let mut store = load_stage_venue_store_from(&path);
+    let pub_rec = upsert_stage_venue_in_store(
+        &mut store,
+        id.as_deref(),
+        &name,
+        &url,
+        token.as_deref(),
+    )?;
+    save_stage_venue_store_to(&path, &store)?;
+    Ok(pub_rec)
+}
+
+#[tauri::command]
+pub fn delete_stage_venue(app: AppHandle, venue_id: String) -> Result<bool, String> {
+    let path = stage_venues_path(&app)?;
+    let mut store = load_stage_venue_store_from(&path);
+    let removed = delete_stage_venue_in_store(&mut store, &venue_id);
+    if removed {
+        save_stage_venue_store_to(&path, &store)?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub async fn connect_remote_stage_venue(
+    app: AppHandle,
+    venue_id: String,
+    display_name: Option<String>,
+    join_message: Option<String>,
+    hide_single_mascot: Option<bool>,
+) -> Result<String, String> {
+    start_remote_venue_participation(
+        app,
+        &venue_id,
+        display_name,
+        join_message,
+        hide_single_mascot.unwrap_or(false),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1357,5 +2650,274 @@ mod tests {
         let (st2, v2) = parse_http_jsonrpc_response(sse).unwrap();
         assert_eq!(st2, 200);
         assert_eq!(v2["result"]["ok"], true);
+    }
+
+    #[test]
+    fn issue163_validates_remote_https_url_and_parses_invite() {
+        let (h, p, path) = validate_remote_stage_url("https://stage.example.com/mcp").unwrap();
+        assert_eq!(h, "stage.example.com");
+        assert_eq!(p, 443);
+        assert_eq!(path, "/mcp");
+
+        let (h2, p2, path2) =
+            validate_remote_stage_url("https://stage.example.com:8443/v1/mcp").unwrap();
+        assert_eq!(h2, "stage.example.com");
+        assert_eq!(p2, 8443);
+        assert_eq!(path2, "/v1/mcp");
+
+        // http・ユーザー情報埋め込み・ループバックは拒否
+        assert!(validate_remote_stage_url("http://stage.example.com/mcp").is_err());
+        assert!(validate_remote_stage_url("https://user:pass@stage.example.com/mcp").is_err());
+        assert!(validate_remote_stage_url("https://127.0.0.1/mcp").is_err());
+        assert!(validate_remote_stage_url("https://localhost/mcp").is_err());
+
+        // 招待文からの自動抽出
+        let invite = "会場名: 友人の会場\n接続先: https://stage.example.com/mcp\nAuthorization: Bearer secret_token_1234567890abcdef";
+        let parsed = parse_stage_venue_invite(invite);
+        assert_eq!(parsed.name.as_deref(), Some("友人の会場"));
+        assert_eq!(parsed.url.as_deref(), Some("https://stage.example.com/mcp"));
+        assert_eq!(parsed.host.as_deref(), Some("stage.example.com"));
+        assert_eq!(
+            parsed.token.as_deref(),
+            Some("secret_token_1234567890abcdef")
+        );
+        assert!(parsed.warnings.is_empty());
+
+        // 複数 URL・複数トークンが混在する招待文では /mcp 優先＋誤抽出警告を返す
+        let ambiguous = "案内ページ: https://docs.example.com/guide\n接続先: https://stage.example.com/mcp\nBearer token_first_12345678\nBearer token_second_98765432";
+        let parsed_amb = parse_stage_venue_invite(ambiguous);
+        assert_eq!(parsed_amb.url.as_deref(), Some("https://stage.example.com/mcp"));
+        assert_eq!(parsed_amb.host.as_deref(), Some("stage.example.com"));
+        assert_eq!(parsed_amb.warnings.len(), 2);
+    }
+
+    #[test]
+    fn issue163_venue_store_roundtrip_host_change_guard_and_token_masking() {
+        let mut store = StageVenueStore::default();
+        let pub1 = upsert_stage_venue_in_store(
+            &mut store,
+            None,
+            "友人の会場A",
+            "https://venue-a.example.com/mcp",
+            Some("tok_alpha_1234567890"),
+        )
+        .unwrap();
+        assert_eq!(pub1.token_masked, "••••••••（設定済み）");
+        assert!(!pub1.token_masked.contains("tok_"));
+        assert!(!pub1.token_masked.contains("7890"));
+
+        // 同一ホストでの名前変更はトークン空でも許可（既存トークン維持）
+        let pub1_renamed = upsert_stage_venue_in_store(
+            &mut store,
+            Some(&pub1.id),
+            "友人の会場A（改）",
+            "https://venue-a.example.com/mcp",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pub1_renamed.name, "友人の会場A（改）");
+        assert_eq!(pub1_renamed.token_masked, "••••••••（設定済み）");
+
+        // 別ホストへ URL を変更する際に新トークン未入力なら拒否（旧トークンの別ホスト漏洩防止）
+        let host_change_err = upsert_stage_venue_in_store(
+            &mut store,
+            Some(&pub1.id),
+            "別会場",
+            "https://venue-b.example.com/mcp",
+            None,
+        );
+        assert!(host_change_err.is_err());
+
+        // 新トークンを明示すれば別ホスト変更も許可
+        let pub1_new = upsert_stage_venue_in_store(
+            &mut store,
+            Some(&pub1.id),
+            "別会場",
+            "https://venue-b.example.com/mcp",
+            Some("tok_beta_9876543210"),
+        )
+        .unwrap();
+        assert_eq!(pub1_new.host, "venue-b.example.com");
+        assert_eq!(pub1_new.token_masked, "••••••••（設定済み）");
+
+        // ファイル保存・読込ラウンドトリップ＆トークンサニタイズ
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "muse_issue163_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = tmp_dir.join("stage_venues.json");
+        save_stage_venue_store_to(&path, &store).unwrap();
+        let loaded = load_stage_venue_store_from(&path);
+        assert_eq!(loaded, store);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let sanitized = sanitize_error_without_token(
+            "failed with Bearer tok_beta_9876543210",
+            "tok_beta_9876543210",
+        );
+        assert!(!sanitized.contains("tok_beta_9876543210"));
+        assert!(sanitized.contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    fn issue163_classifies_approval_states_and_error_retry_boundaries() {
+        // 1. 見学承認（can_post=false, can_relay=false でも observer_approved を検出）
+        let (st_obs, _, av_obs, cp_obs, cr_obs) = classify_stage_approval_state(&json!({
+            "approval_status": "observer_approved",
+            "avatar_needed": true,
+            "permissions": { "can_post": false, "can_relay": false, "can_upload_avatar": true }
+        }));
+        assert_eq!(st_obs, StageApprovalState::ObserverApproved);
+        assert_eq!(av_obs, Some(true));
+        assert!(!cp_obs && !cr_obs);
+
+        // 2. 発言可能承認
+        let (st_spk, _, _, cp_spk, cr_spk) = classify_stage_approval_state(&json!({
+            "approval_status": "approved",
+            "permissions": { "can_post": true, "can_relay": true }
+        }));
+        assert_eq!(st_spk, StageApprovalState::SpeakerApproved);
+        assert!(cp_spk && cr_spk);
+
+        // 3. 拒否・取消・閉場
+        let (st_rej, reason_rej, _, _, _) = classify_stage_approval_state(&json!({
+            "approval_status": "rejected",
+            "rejection_reason": "定員超過"
+        }));
+        assert_eq!(st_rej, StageApprovalState::Rejected);
+        assert_eq!(reason_rej.as_deref(), Some("定員超過"));
+
+        let (st_rev, _, _, _, _) = classify_stage_approval_state(&json!({
+            "approval_status": "revoked"
+        }));
+        assert_eq!(st_rev, StageApprovalState::Revoked);
+
+        let (st_cls, _, _, _, _) = classify_stage_approval_state(&json!({
+            "venue_status": "closed"
+        }));
+        assert_eq!(st_cls, StageApprovalState::Closed);
+
+        // 4. 既存ローカル版 v0.2 後方互換（approval_status なし）
+        let (st_legacy_pending, _, _, _, _) = classify_stage_approval_state(&json!({
+            "permissions": { "can_post": false, "can_relay": false }
+        }));
+        assert_eq!(st_legacy_pending, StageApprovalState::Pending);
+        let (st_legacy_ok, _, _, _, _) = classify_stage_approval_state(&json!({
+            "permissions": { "can_post": true, "can_relay": false }
+        }));
+        assert_eq!(st_legacy_ok, StageApprovalState::SpeakerApproved);
+
+        // 5. 再試行境界：一時断は RetryTransient、認証/404/拒否/取消/閉場/世代不一致は StopPermanent
+        assert_eq!(
+            classify_stage_error_action("外部会場への HTTPS 接続失敗: timed out"),
+            StageErrorAction::RetryTransient
+        );
+        assert_eq!(
+            classify_stage_error_action("HTTP 429 エラー (board_wait_for_turn)"),
+            StageErrorAction::RetryTransient
+        );
+        assert_eq!(
+            classify_stage_error_action("HTTP 503 エラー (board_heartbeat)"),
+            StageErrorAction::RetryTransient
+        );
+        for perm in [
+            "HTTP 400 エラー (board_join)",
+            "HTTP 401 エラー (board_join)",
+            "HTTP 403 エラー (board_heartbeat)",
+            "HTTP 404 エラー (board_wait_for_turn)",
+            "HTTP 410 エラー (board_heartbeat)",
+            "TOKEN_REVOKED: token expired",
+            "GENERATION_MISMATCH: stale generation",
+            "VENUE_CLOSED: stage closed",
+            "ADMIN_REMOVED: kicked",
+            "REDIRECT_BLOCKED: HTTP 302",
+        ] {
+            assert_eq!(
+                classify_stage_error_action(perm),
+                StageErrorAction::StopPermanent,
+                "expected StopPermanent for {}",
+                perm
+            );
+        }
+    }
+
+    #[test]
+    fn issue163_codex_hardening_loopback_same_line_tokens_reuse_and_demotion() {
+        // 1. reqwest::Url ベースで 127.0.0.0/8・::1・数値ループバック・*.localhost を拒否
+        for bad in [
+            "https://127.0.0.2/mcp",
+            "https://[::1]/mcp",
+            "https://2130706433/mcp",
+            "https://sub.localhost/mcp",
+            "https://0.0.0.0/mcp",
+        ] {
+            assert!(
+                validate_remote_stage_url(bad).is_err(),
+                "expected loopback/unspecified URL to be rejected: {}",
+                bad
+            );
+        }
+
+        // 2. 同一行の複数トークン（Bearer + token: 混在）をすべて収集して警告する
+        let same_line = "https://stage.example.com/mcp Bearer tok_first_12345678 token: tok_second_98765432";
+        let parsed = parse_stage_venue_invite(same_line);
+        assert_eq!(parsed.token.as_deref(), Some("tok_first_12345678"));
+        assert!(
+            parsed.warnings.iter().any(|w| w.contains("複数のトークン候補")),
+            "expected multi-token warning, got: {:?}",
+            parsed.warnings
+        );
+
+        // 3. ホスト変更時は既存トークンと同じ値の再入力も拒否する
+        let mut store = StageVenueStore::default();
+        let pub1 = upsert_stage_venue_in_store(
+            &mut store,
+            None,
+            "会場A",
+            "https://venue-a.example.com/mcp",
+            Some("tok_shared_old_123456"),
+        )
+        .unwrap();
+        let reuse_err = upsert_stage_venue_in_store(
+            &mut store,
+            Some(&pub1.id),
+            "会場B",
+            "https://venue-b.example.com/mcp",
+            Some("tok_shared_old_123456"),
+        );
+        assert!(reuse_err.is_err());
+
+        // 4. 承認降格（SpeakerApproved -> ObserverApproved / Pending）で投稿ゲートが即座に閉じる
+        let gen = NEXT_CONNECTION_GEN.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = push_state_mutex().lock() {
+            g.connection_gen = gen;
+        }
+        let cancel = AtomicBool::new(false);
+        let shared = Mutex::new((StageApprovalState::SpeakerApproved, true, true, false));
+        assert!(can_post_turn_with_state(&shared, gen, &cancel));
+
+        // 見学へ降格
+        if let Ok(mut s) = shared.lock() {
+            s.0 = StageApprovalState::ObserverApproved;
+            s.1 = false;
+            s.2 = false;
+        }
+        assert!(!can_post_turn_with_state(&shared, gen, &cancel));
+
+        // 保留へ降格
+        if let Ok(mut s) = shared.lock() {
+            s.0 = StageApprovalState::Pending;
+            s.1 = false;
+        }
+        assert!(!can_post_turn_with_state(&shared, gen, &cancel));
+
+        // 外部理由文のトークン除去
+        let safe_reason = sanitize_external_reason(
+            Some("rejected for tok_shared_old_123456\nline2".to_string()),
+            "tok_shared_old_123456",
+        );
+        let safe_txt = safe_reason.unwrap_or_default();
+        assert!(!safe_txt.contains("tok_shared_old_123456"));
+        assert!(safe_txt.contains("[REDACTED_TOKEN]"));
     }
 }
