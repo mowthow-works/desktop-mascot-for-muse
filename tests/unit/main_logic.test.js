@@ -5035,4 +5035,74 @@ describe('Issue #94: マスコット状態でのチャット名表示（吹き�
     expect(mascotBubble.classList.contains('hidden')).toBe(false);
     expect(mascotBubbleText.textContent).toContain('ただいま、デスクトップに戻ったよ！');
   });
+
+  it('Issue #162: おやすみ時間帯判定の境界（日跨ぎ・start===end・不正値）と自動つぶやき抑止・直接タッチ許可が正しく機能すること', async () => {
+    // 1. parseClockMinutes / isQuietHoursAt の純粋ロジック検証
+    const src = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf-8');
+    const startIdx = src.indexOf('function parseClockMinutes(');
+    const endIdx = src.indexOf('function isWithinTimeRanges(');
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const helperCode = `${src.slice(startIdx, endIdx)}\nreturn { parseClockMinutes, isQuietHoursAt };`;
+    const { isQuietHoursAt } = new Function(helperCode)();
+
+    const at = (h, m) => new Date(2027, 0, 2, h, m, 0);
+    // 日跨ぎ 22:00-07:00
+    expect(isQuietHoursAt('22:00', '07:00', at(21, 59))).toBe(false);
+    expect(isQuietHoursAt('22:00', '07:00', at(22, 0))).toBe(true);
+    expect(isQuietHoursAt('22:00', '07:00', at(23, 30))).toBe(true);
+    expect(isQuietHoursAt('22:00', '07:00', at(0, 0))).toBe(true);
+    expect(isQuietHoursAt('22:00', '07:00', at(6, 59))).toBe(true);
+    expect(isQuietHoursAt('22:00', '07:00', at(7, 0))).toBe(false);
+    expect(isQuietHoursAt('22:00', '07:00', at(12, 0))).toBe(false);
+
+    // 同日範囲 01:00-05:00
+    expect(isQuietHoursAt('01:00', '05:00', at(0, 59))).toBe(false);
+    expect(isQuietHoursAt('01:00', '05:00', at(1, 0))).toBe(true);
+    expect(isQuietHoursAt('01:00', '05:00', at(4, 59))).toBe(true);
+    expect(isQuietHoursAt('01:00', '05:00', at(5, 0))).toBe(false);
+
+    // start === end は無効扱い (false)
+    expect(isQuietHoursAt('00:00', '00:00', at(0, 0))).toBe(false);
+    expect(isQuietHoursAt('22:00', '22:00', at(22, 0))).toBe(false);
+
+    // 不正値は安全側 false
+    expect(isQuietHoursAt('', '07:00', at(23, 0))).toBe(false);
+    expect(isQuietHoursAt('25:00', '07:00', at(23, 0))).toBe(false);
+    expect(isQuietHoursAt('22:99', '07:00', at(23, 0))).toBe(false);
+    expect(isQuietHoursAt('invalid', '07:00', at(23, 0))).toBe(false);
+
+    // 2. おやすみ時間帯 (23:30) における main.js 結合挙動:
+    //    自動つぶやき・ライブつぶやき消費・自動ウェイクは抑止され、直接チャット返信は通常通り表示されること
+    vi.setSystemTime(new Date(2027, 0, 2, 23, 30, 0));
+    const { invokeMock, state } = bootMascotForChatTitle({ initialChatTitle: 'テスト会話' });
+    const mascotBubble = document.getElementById('mascot-bubble');
+    const mascotBubbleText = document.getElementById('mascot-bubble-text');
+
+    state.messages = [
+      { role: 'user', text: 'こんばんは' },
+      { role: 'assistant', text: '初期メッセージ' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(150);
+    mascotBubble.classList.add('hidden');
+    invokeMock.mockClear();
+
+    // アイドル監視タイマーが進んでも、23:30（おやすみ時間帯）なので自動つぶやき・ライブウェイクは発火しない
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(invokeMock).not.toHaveBeenCalledWith('send_live_quotes_wake', expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('try_claim_monologue_bubble_turn', expect.anything());
+    expect(mascotBubble.classList.contains('hidden')).toBe(true);
+
+    // 一方、ユーザーとの直接チャット返信は 23:30 でも通常通り表示される
+    state.messages = [
+      ...state.messages,
+      { role: 'user', text: '起きてる？' },
+      { role: 'assistant', text: 'うん、直接の返信はちゃんと返すよ！' },
+    ];
+    document.getElementById('btn-refresh-all').click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(mascotBubble.classList.contains('hidden')).toBe(false);
+    expect(mascotBubbleText.textContent).toContain('うん、直接の返信はちゃんと返すよ！');
+  });
 });

@@ -3329,6 +3329,11 @@ async function executeTtsSynthesis(cleaned, endpointUrl, timeoutSec, volumeRatio
 }
 
 function speakBubbleText(text, kind = 'message', options = {}) {
+  // Issue #162: おやすみ時間帯に自動つぶやき（独り言・ライブつぶやき）の発話を抑止する（直接タッチ・チャット返信は通す）
+  if (options && options.isAutoMonologue && isInQuietHours()) {
+    setMascotTtsStatus('idle');
+    return;
+  }
   const ttsCfg = pluginSettings && pluginSettings.tts;
   if (!ttsCfg || ttsCfg.enabled !== true) {
     setMascotTtsStatus('idle');
@@ -3943,6 +3948,7 @@ function applyMascotBubbleAppearance(kind) {
 
 function playLupinTyping(text, options = [], meta = {}) {
   if (isStageParticipating) return;
+  if (meta && meta.isAutoMonologue && isInQuietHours()) return;
   if (!mascotBubble || !mascotBubbleText) return;
   const rawCleanedText = cleanMascotMessageText(text);
   if (!rawCleanedText) return;
@@ -4026,7 +4032,10 @@ function playLupinTyping(text, options = [], meta = {}) {
 
   // ひとりごと（quote）および明示的確定トリガー時は非同期でTTS読み上げ (Issue #72, #74)
   if (!(meta && meta.skipTts) && (kind === 'quote' || (meta && meta.speakOnCommit))) {
-    speakBubbleText(rawCleanedText, kind, { committedByTimer: Boolean(meta && meta.committedByTimer) });
+    speakBubbleText(rawCleanedText, kind, {
+      committedByTimer: Boolean(meta && meta.committedByTimer),
+      isAutoMonologue: Boolean(meta && meta.isAutoMonologue),
+    });
   } else if (meta && meta.skipTts && kind === 'message' && pluginSettings?.tts?.enabled === true) {
     setMascotTtsStatus('preparing', '準備中…', '返信の確定を待機中…');
   } else {
@@ -5378,10 +5387,8 @@ async function maybeTriggerLiveQuotesWake() {
     return;
   }
 
-  // 7. 現在時刻がおやすみ時間帯（quiet_hours_start 〜 quiet_hours_end）に含まれない
-  const qStart = (lq.quiet_hours_start || '22:00').trim() || '22:00';
-  const qEnd = (lq.quiet_hours_end || '07:00').trim() || '07:00';
-  if (isWithinTimeRanges([`${qStart}-${qEnd}`])) {
+  // 7. 現在時刻がおやすみ時間帯（quiet_hours_start 〜 quiet_hours_end）に含まれない (Issue #162)
+  if (isInQuietHours()) {
     return;
   }
 
@@ -5719,6 +5726,43 @@ function getVideoConfig(fileName) {
   };
 }
 
+function parseClockMinutes(hhmm) {
+  if (typeof hhmm !== 'string') return null;
+  const m = hhmm.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const min = parseInt(m[2], 10);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return h * 60 + min;
+}
+
+// Issue #162: おやすみ時間帯判定（日跨ぎ対応・start===end は無効・不正値は安全側 false）
+function isQuietHoursAt(startStr, endStr, now = new Date()) {
+  const startMin = parseClockMinutes(startStr);
+  const endMin = parseClockMinutes(endStr);
+  if (startMin === null || endMin === null) return false;
+  if (startMin === endMin) return false;
+  const curMin = now.getHours() * 60 + now.getMinutes();
+  if (startMin < endMin) {
+    return curMin >= startMin && curMin < endMin;
+  }
+  // 日跨ぎ (例: 22:00 〜 07:00 → 22:00〜23:59 または 00:00〜06:59)
+  return curMin >= startMin || curMin < endMin;
+}
+
+function isInQuietHours(now = new Date()) {
+  const lq = pluginSettings && pluginSettings.live_quotes;
+  const qStart = typeof lq?.quiet_hours_start === 'string' && lq.quiet_hours_start.trim()
+    ? lq.quiet_hours_start.trim()
+    : '22:00';
+  const qEnd = typeof lq?.quiet_hours_end === 'string' && lq.quiet_hours_end.trim()
+    ? lq.quiet_hours_end.trim()
+    : '07:00';
+  return isQuietHoursAt(qStart, qEnd, now);
+}
+
 function isWithinTimeRanges(timeRanges) {
   if (!Array.isArray(timeRanges) || timeRanges.length === 0) return true;
   const now = new Date();
@@ -6010,7 +6054,12 @@ function checkIdleAction() {
     setAvatarState(selected.item.stateKey, { durationMs, lockDuration: true, force: true });
 
     // 4. セリフ表示（quote_probability に応じて表示＋マルチマスコット 45 秒共有クールダウン間引き）
-    if (document.body.classList.contains('mode-mascot') && Math.random() <= selected.cfg.quote_probability) {
+    // Issue #162: おやすみ時間帯は自動つぶやき（ライブつぶやき消費・独り言表示・発話）を抑止する
+    if (
+      document.body.classList.contains('mode-mascot') &&
+      !isInQuietHours() &&
+      Math.random() <= selected.cfg.quote_probability
+    ) {
       const quote = pickRandomIdleQuote(selected.cfg.quotes);
       if (quote) {
         claimMonologueAndShow(quote, durationMs);
@@ -6020,7 +6069,7 @@ function checkIdleAction() {
     const durationMs = Math.max(1, pluginSettings.default_action_duration_sec || 30) * 1000;
     const randomAction = Math.random() < 0.5 ? 'waking' : 'working';
     setAvatarState(randomAction, { durationMs, lockDuration: true, force: true });
-    if (document.body.classList.contains('mode-mascot')) {
+    if (document.body.classList.contains('mode-mascot') && !isInQuietHours()) {
       const quote = pickRandomIdleQuote();
       if (quote) {
         claimMonologueAndShow(quote, durationMs);
@@ -6033,9 +6082,10 @@ function checkIdleAction() {
 // クールダウンは「吹き出し表示時」に消費する。後続の TTS 合成が HTTP 204（無音スキップ）となった場合でも、
 // 吹き出しテキスト自体はデスクトップに表示されるため、クールダウン消費済みとして扱う。
 function claimMonologueAndShow(quote, durationMs) {
+  if (isInQuietHours()) return;
   const cooldownEnabled = pluginSettings?.monologue_cooldown_enabled !== false;
   if (!cooldownEnabled) {
-    playLupinTyping(quote, [], { kind: 'quote' });
+    playLupinTyping(quote, [], { kind: 'quote', isAutoMonologue: true });
     return;
   }
   const displayMs = Math.max(3000, Number(pluginSettings?.bubble_display_duration_sec || 30) * 1000);
@@ -6047,9 +6097,9 @@ function claimMonologueAndShow(quote, durationMs) {
     })
   )
     .then((allowed) => {
-      // 未モック環境 (undefined) は互換のため許可、明示的 false のときのみ間引きスキップ
-      if (allowed === false) return;
-      playLupinTyping(quote, [], { kind: 'quote' });
+      // 未モック環境 (undefined) は互換のため許可、明示的 false またはおやすみ時間突入時はスキップ
+      if (allowed === false || isInQuietHours()) return;
+      playLupinTyping(quote, [], { kind: 'quote', isAutoMonologue: true });
     })
     .catch(() => {
       // 通信失敗時は安全側（間引きスキップ）
